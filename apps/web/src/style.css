@@ -50,6 +50,7 @@ dd {
   margin: var(--space-4) 0 0;
   overflow-wrap: anywhere;
   font-family: var(--font-family-mono);
+  font-size: var(--text-size-body-s);
   line-height: 1.5;
   user-select: all;
 }

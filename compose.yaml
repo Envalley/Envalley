@@ -1,2 +1,13 @@
-# Product-owned development overrides.
-services: {}
+services:
+  hub:
+    command: ["cargo", "run", "--locked", "--offline", "--", "serve", "/var/lib/envalley"]
+    volumes:
+      - type: bind
+        source: ${DEVKIT_PROJECT_ROOT:?}/.local-data
+        target: /var/lib/envalley
+        bind:
+          create_host_path: false
+          selinux: z
+  web:
+    tmpfs:
+      - /workspace/.local-data:mode=000
