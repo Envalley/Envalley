@@ -1,60 +1,99 @@
-use std::io;
+mod store;
 
-use app_hub::router;
+use std::{
+    env::{self, VarError},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    path::Path,
+    process::ExitCode,
+};
+
+use anyhow::{Context, Result, bail};
+use app_hub::{Status, router};
+use axum::Router;
+use store::Store;
 use tokio::{
     net::TcpListener,
     signal::unix::{SignalKind, signal},
 };
 
-#[tokio::main]
-async fn main() -> io::Result<()> {
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> ExitCode {
+    match run().await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("envalley-hub: {error:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run() -> Result<()> {
+    let mut args = env::args_os().skip(1);
+    let usage = "Usage: envalley-hub <init|serve> DIR";
+    let action = args.next().context(usage)?;
+    let dir = args.next().filter(|s| !s.is_empty()).context(usage)?;
+    if args.next().is_some() {
+        bail!(usage);
+    }
+    let dir = Path::new(&dir);
+    match action.to_str() {
+        Some("init") => {
+            Store::init(dir).with_context(|| format!("Cannot initialize {}", dir.display()))?;
+            println!("Initialized {}", dir.display());
+            Ok(())
+        }
+        Some("serve") => {
+            let addr = listen_address()?;
+            let (store, status) = Store::open(dir).with_context(|| {
+                format!(
+                    "Cannot open store at {}. Check the directory and permissions",
+                    dir.display()
+                )
+            })?;
+            serve(addr, router(status), store).await
+        }
+        _ => bail!(usage),
+    }
+}
+
+fn listen_address() -> Result<SocketAddr> {
+    let host = match env::var("HOST") {
+        Err(VarError::NotPresent) => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        value => value
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .context("Set HOST to an IP address")?,
+    };
+    let port = match env::var("PORT") {
+        Err(VarError::NotPresent) => 8080,
+        value => value
+            .ok()
+            .filter(|v| v.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|v| v.parse().ok())
+            .context("Set PORT to a decimal number in 0..65535")?,
+    };
+    Ok(SocketAddr::new(host, port))
+}
+
+async fn serve(addr: SocketAddr, routes: Router, store: Store) -> Result<()> {
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut terminate = signal(SignalKind::terminate())?;
-    let host = match std::env::var("HOST") {
-        Ok(host) => host,
-        Err(std::env::VarError::NotPresent) => "0.0.0.0".into(),
-        Err(_) => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "HOST must be UTF-8",
-            ));
-        }
-    };
-    if host.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "HOST must not be empty",
-        ));
-    }
-    let port = match std::env::var("PORT") {
-        Ok(raw) if !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()) => raw
-            .parse::<u16>()
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "PORT must be 0..65535"))?,
-        Ok(_) => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "PORT must be 0..65535",
-            ));
-        }
-        Err(std::env::VarError::NotPresent) => 8080,
-        Err(_) => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "PORT must be UTF-8",
-            ));
-        }
-    };
-    let listener = TcpListener::bind((host.as_str(), port)).await?;
-    let name = env!("CARGO_PKG_NAME");
-    let address = listener.local_addr()?;
-    println!("{name} listening on http://{address}");
-
-    axum::serve(listener, router())
+    let listener = TcpListener::bind(addr)
+        .await
+        .with_context(|| format!("Cannot bind {addr}. Check HOST and PORT"))?;
+    println!("Listening on http://{}", listener.local_addr()?);
+    axum::serve(listener, routes)
         .with_graceful_shutdown(async move {
             tokio::select! {
                 _ = interrupt.recv() => {},
                 _ = terminate.recv() => {},
             }
+            println!("Shutting down");
         })
-        .await
+        .await?;
+    store.close()
 }
+
+#[cfg(test)]
+#[path = "../tests/support/mod.rs"]
+mod support;

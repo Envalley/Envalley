@@ -1,70 +1,50 @@
-//! A small HTTP API shared by the standalone and mixed-project examples.
+//! HTTP answers describe this process and its store at successful startup.
 
-use axum::{Json, Router, extract::Query, routing::get};
-use serde::{Deserialize, Serialize};
+use axum::{
+    Json, Router,
+    http::{StatusCode, Uri, header},
+    response::{IntoResponse, Response},
+    routing::get,
+};
+use serde::Serialize;
 
-#[derive(Deserialize)]
-struct GreetingQuery {
-    name: Option<String>,
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Status {
+    pub store_id: String,
+    pub run_id: String,
 }
 
-#[derive(Serialize)]
-struct Greeting {
-    message: String,
-}
-
-#[derive(Serialize)]
-struct Health {
-    status: &'static str,
-}
-
-/// Build a greeting from an optional human-provided name.
-///
-/// ```
-/// use app_hub::greeting;
-///
-/// assert_eq!(greeting(Some(" Ada ")), "Hello, Ada!");
-/// assert_eq!(greeting(None), "Hello, world!");
-/// ```
-pub fn greeting(name: Option<&str>) -> String {
-    let name = name.map(str::trim).filter(|value| !value.is_empty());
-    format!("Hello, {}!", name.unwrap_or("world"))
-}
-
-/// Construct the API without binding a socket, so routing can be tested in process.
-pub fn router() -> Router {
+pub fn router(status: Status) -> Router {
     Router::new()
-        .route("/health", get(health))
-        .route("/api/greeting", get(greet))
+        .route(
+            "/api/status",
+            get(move || async move { ([(header::CACHE_CONTROL, "no-store")], Json(status)) })
+                .fallback(|| async {
+                    (
+                        [(header::ALLOW, "GET, HEAD")],
+                        api_error(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed"),
+                    )
+                }),
+        )
+        .fallback(|uri: Uri| async move {
+            if uri.path() == "/api" || uri.path().starts_with("/api/") {
+                api_error(StatusCode::NOT_FOUND, "not_found")
+            } else {
+                StatusCode::NOT_FOUND.into_response()
+            }
+        })
 }
 
-async fn health() -> Json<Health> {
-    Json(Health { status: "ok" })
-}
-
-async fn greet(Query(query): Query<GreetingQuery>) -> Json<Greeting> {
-    Json(Greeting {
-        message: greeting(query.name.as_deref()),
-    })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::greeting;
-
-    #[test]
-    fn defaults_missing_and_blank_names() {
-        assert_eq!(greeting(None), "Hello, world!");
-        assert_eq!(greeting(Some(" \t\n")), "Hello, world!");
+fn api_error(status: StatusCode, code: &'static str) -> Response {
+    #[derive(Serialize)]
+    struct Error {
+        error: &'static str,
     }
-
-    #[test]
-    fn trims_names_without_losing_unicode() {
-        assert_eq!(greeting(Some("  世界  ")), "Hello, 世界!");
-    }
-
-    #[test]
-    fn treats_name_as_literal_text() {
-        assert_eq!(greeting(Some("<Ada & Bob>")), "Hello, <Ada & Bob>!");
-    }
+    (
+        status,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(Error { error: code }),
+    )
+        .into_response()
 }

@@ -1,87 +1,98 @@
-use app_hub::router;
-
+use app_hub::{Status, router};
 use axum::{
     body::{Body, to_bytes},
-    http::{Request, StatusCode, header},
+    http::{HeaderMap, Request, StatusCode, header},
 };
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
-async fn get_json(uri: &str) -> (StatusCode, Value) {
-    let response = router()
-        .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
-        .await
-        .unwrap();
-    assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
-    let status = response.status();
-    let body = to_bytes(response.into_body(), 4096).await.unwrap();
-    (status, serde_json::from_slice(&body).unwrap())
+fn example() -> Value {
+    serde_json::from_str(include_str!("../../../fixtures/status.json")).unwrap()
 }
 
-#[tokio::test]
-async fn health_is_json_and_successful() {
-    assert_eq!(
-        get_json("/health").await,
-        (StatusCode::OK, json!({ "status": "ok" }))
-    );
-}
-
-#[tokio::test]
-async fn greeting_uses_default_and_decodes_names() {
-    assert_eq!(
-        get_json("/api/greeting").await,
-        (StatusCode::OK, json!({ "message": "Hello, world!" }))
-    );
-    assert_eq!(
-        get_json("/api/greeting?name=%20Ada%20%26%20Bob%20").await,
-        (StatusCode::OK, json!({ "message": "Hello, Ada & Bob!" }))
-    );
-    assert_eq!(
-        get_json("/api/greeting?name=%E4%B8%96%E7%95%8C").await,
-        (StatusCode::OK, json!({ "message": "Hello, 世界!" }))
-    );
-    assert_eq!(
-        get_json("/api/greeting?name=%20%20").await,
-        (StatusCode::OK, json!({ "message": "Hello, world!" }))
-    );
-}
-
-#[tokio::test]
-async fn rejects_duplicate_name_parameters() {
-    let response = router()
+async fn request(method: &str, path: &str, expected: StatusCode) -> (HeaderMap, Vec<u8>) {
+    let status = Status {
+        store_id: "0123456789abcdef0123456789abcdef".into(),
+        run_id: "fedcba9876543210fedcba9876543210".into(),
+    };
+    let response = router(status)
         .oneshot(
             Request::builder()
-                .uri("/api/greeting?name=Ada&name=Bob")
+                .method(method)
+                .uri(path)
+                .header(header::ACCEPT, "text/html")
+                .header(header::ORIGIN, "http://localhost:9000")
                 .body(Body::empty())
                 .unwrap(),
         )
         .await
         .unwrap();
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(response.status(), expected, "{method} {path}");
+    let (parts, body) = response.into_parts();
+    assert!(
+        !parts
+            .headers
+            .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+    );
+    if expected == StatusCode::METHOD_NOT_ALLOWED {
+        assert_eq!(parts.headers[header::ALLOW], "GET, HEAD");
+    }
+    (
+        parts.headers,
+        to_bytes(body, usize::MAX).await.unwrap().to_vec(),
+    )
 }
 
 #[tokio::test]
-async fn rejects_unknown_routes_and_unsupported_methods() {
-    let not_found = router()
-        .oneshot(
-            Request::builder()
-                .uri("/missing")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(not_found.status(), StatusCode::NOT_FOUND);
-
-    let method = router()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/api/greeting")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(method.status(), StatusCode::METHOD_NOT_ALLOWED);
+async fn api_responses_are_json_and_never_cached() {
+    for (method, path, code, body) in [
+        ("GET", "/api/status", StatusCode::OK, example()),
+        ("GET", "/api/status?foo", StatusCode::OK, example()),
+        (
+            "GET",
+            "/api",
+            StatusCode::NOT_FOUND,
+            json!({"error":"not_found"}),
+        ),
+        (
+            "GET",
+            "/api/",
+            StatusCode::NOT_FOUND,
+            json!({"error":"not_found"}),
+        ),
+        (
+            "GET",
+            "/api/status/",
+            StatusCode::NOT_FOUND,
+            json!({"error":"not_found"}),
+        ),
+        (
+            "POST",
+            "/api/missing",
+            StatusCode::NOT_FOUND,
+            json!({"error":"not_found"}),
+        ),
+        (
+            "POST",
+            "/api/status",
+            StatusCode::METHOD_NOT_ALLOWED,
+            json!({"error":"method_not_allowed"}),
+        ),
+        (
+            "OPTIONS",
+            "/api/status",
+            StatusCode::METHOD_NOT_ALLOWED,
+            json!({"error":"method_not_allowed"}),
+        ),
+    ] {
+        let (headers, bytes) = request(method, path, code).await;
+        assert_eq!(headers[header::CONTENT_TYPE], "application/json");
+        assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+        assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), body);
+        if method == "GET" {
+            let (head, bytes) = request("HEAD", path, code).await;
+            assert_eq!(head, headers);
+            assert!(bytes.is_empty());
+        }
+    }
 }
