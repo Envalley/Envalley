@@ -1,0 +1,153 @@
+{
+  "services": {
+    "hub": {
+      "image": "${DEVKIT_RUST_IMAGE:-devkit-unprepared-rust}",
+      "init": true,
+      "user": "${DEVKIT_UID:?}:${DEVKIT_GID:?}",
+      "working_dir": "/workspace/apps/hub",
+      "command": [
+        "cargo",
+        "run",
+        "--manifest-path",
+        "/workspace/Cargo.toml",
+        "--locked",
+        "--offline",
+        "-p",
+        "path+file:///workspace/apps/hub#app-hub@0.1.0"
+      ],
+      "environment": {
+        "HOME": "/tmp/devkit-home",
+        "NPM_CONFIG_UPDATE_NOTIFIER": "false",
+        "CARGO_HOME": "/cache/cargo",
+        "CARGO_TARGET_DIR": "/workspace/target",
+        "RUSTUP_AUTO_INSTALL": "0"
+      },
+      "volumes": [
+        {
+          "type": "bind",
+          "source": "${DEVKIT_PROJECT_ROOT:?}",
+          "target": "/workspace",
+          "read_only": true,
+          "bind": {
+            "create_host_path": false,
+            "selinux": "z"
+          }
+        },
+        {
+          "type": "bind",
+          "source": "${DEVKIT_PROJECT_ROOT:?}/target",
+          "target": "/workspace/target",
+          "read_only": false,
+          "bind": {
+            "create_host_path": false,
+            "selinux": "z"
+          }
+        },
+        {
+          "type": "bind",
+          "source": "${DEVKIT_CARGO_CACHE_DIR:?}",
+          "target": "/cache/cargo",
+          "read_only": true,
+          "bind": {
+            "create_host_path": false,
+            "selinux": "z"
+          }
+        }
+      ],
+      "env_file": [
+        ".devkit/runtime/api.env"
+      ],
+      "ports": [
+        "127.0.0.1:${DEVKIT_PORT_HUB:-0}:8080"
+      ]
+    },
+    "web": {
+      "image": "${DEVKIT_NODE_IMAGE:?}",
+      "init": true,
+      "user": "${DEVKIT_UID:?}:${DEVKIT_GID:?}",
+      "working_dir": "/workspace/apps/web",
+      "command": [
+        "/devkit/bin/pnpm",
+        "run",
+        "dev"
+      ],
+      "environment": {
+        "HOME": "/tmp/devkit-home",
+        "NPM_CONFIG_UPDATE_NOTIFIER": "false",
+        "DEVKIT_API_TARGET": "http://hub:8080",
+        "VITE_API_ENABLED": "true",
+        "PATH": "/devkit/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        "XDG_CACHE_HOME": "/tmp/devkit-xdg-cache",
+        "NPM_CONFIG_CACHE": "/tmp/devkit-npm-cache",
+        "PNPM_CONFIG_PM_ON_FAIL": "ignore",
+        "PNPM_CONFIG_RUNTIME": "false",
+        "PNPM_CONFIG_RUNTIME_ON_FAIL": "ignore",
+        "PNPM_CONFIG_IGNORE_PNPMFILE": "true"
+      },
+      "volumes": [
+        {
+          "type": "bind",
+          "source": "${DEVKIT_PROJECT_ROOT:?}",
+          "target": "/workspace",
+          "read_only": true,
+          "bind": {
+            "create_host_path": false,
+            "selinux": "z"
+          }
+        },
+        {
+          "type": "bind",
+          "source": "${DEVKIT_PROJECT_ROOT:?}/node_modules",
+          "target": "/workspace/node_modules",
+          "read_only": false,
+          "bind": {
+            "create_host_path": false,
+            "selinux": "z"
+          }
+        },
+        {
+          "type": "bind",
+          "source": "${DEVKIT_PROJECT_ROOT:?}/apps/web/node_modules",
+          "target": "/workspace/apps/web/node_modules",
+          "read_only": false,
+          "bind": {
+            "create_host_path": false,
+            "selinux": "z"
+          }
+        },
+        {
+          "type": "bind",
+          "source": "${DEVKIT_PROJECT_ROOT:?}/apps/web/dist",
+          "target": "/workspace/apps/web/dist",
+          "read_only": false,
+          "bind": {
+            "create_host_path": false,
+            "selinux": "z"
+          }
+        },
+        {
+          "type": "bind",
+          "source": "${DEVKIT_PNPM_PATH:?}",
+          "target": "/devkit/bin/pnpm",
+          "read_only": true,
+          "bind": {
+            "create_host_path": false,
+            "selinux": "z"
+          }
+        }
+      ],
+      "depends_on": {
+        "hub": {
+          "condition": "service_started",
+          "required": true
+        }
+      },
+      "tmpfs": [
+        "/tmp:mode=1777"
+      ],
+      "ports": [
+        "127.0.0.1:${DEVKIT_PORT_WEB:-0}:5173"
+      ]
+    }
+  }
+}

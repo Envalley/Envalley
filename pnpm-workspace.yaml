@@ -1,0 +1,7 @@
+packages:
+- apps/web
+nodeLinker: isolated
+packageImportMethod: hardlink
+verifyDepsBeforeRun: false
+minimumReleaseAgeExclude:
+- "@docouno/env@0.6.0"
