@@ -1,29 +1,32 @@
-export async function greet(
-  name: string,
-  fetcher: typeof fetch = fetch,
-): Promise<{ message: string }> {
-  const query = new URLSearchParams({ name });
-  const response = await fetcher(`/api/greeting?${query.toString()}`, {
-    headers: { accept: 'application/json' },
-    signal: AbortSignal.timeout(5000),
+export interface HubStatus {
+  storeId: string;
+  runId: string;
+}
+
+function isId(value: unknown): value is string {
+  return typeof value === 'string' && /^[0-9a-f]{32}$/.test(value);
+}
+
+export async function getStatus(signal: AbortSignal): Promise<HubStatus> {
+  const response = await fetch('/api/status', {
+    signal,
+    cache: 'no-store',
+    headers: { Accept: 'application/json' },
   });
-  if (!response.ok) {
-    throw new Error(`API request failed (${response.status}).`);
+  const type = response.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase();
+  if (response.status !== 200 || type !== 'application/json') {
+    throw new Error('Unexpected Hub response');
   }
-  let value: unknown;
-  try {
-    value = await response.json();
-  } catch {
-    throw new Error('API returned invalid JSON.');
-  }
+  const data: unknown = await response.json();
   if (
-    !value ||
-    typeof value !== 'object' ||
-    !('message' in value) ||
-    typeof value.message !== 'string' ||
-    !value.message
+    !data ||
+    typeof data !== 'object' ||
+    !('storeId' in data) ||
+    !('runId' in data) ||
+    !isId(data.storeId) ||
+    !isId(data.runId)
   ) {
-    throw new Error('API returned an invalid greeting.');
+    throw new Error('Invalid Hub status');
   }
-  return { message: value.message };
+  return { storeId: data.storeId, runId: data.runId };
 }

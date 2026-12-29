@@ -1,75 +1,132 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
+import {
+  Alert,
+  AlertActions,
+  AlertTitle,
+  Badge,
+  Button,
+  Card,
+  CardBody,
+  CardHeader,
+  CardTitle,
+  Divider,
+  Spinner,
+  Text,
+  UnicaProvider,
+  getUnicaRootProps,
+  type ThemeConfig,
+} from '@docouno/unica';
+import { getStatus, type HubStatus } from './api.js';
 
-export interface ClientApi {
-  greet(name: string): Promise<{ message: string }>;
-}
+const theme = { preset: 'frost-light' } satisfies ThemeConfig;
 
-type RemoteState = { phase: 'idle' | 'loading' } | { phase: 'ready' | 'error'; message: string };
+export function ClientApp() {
+  const [status, setStatus] = useState<HubStatus | 'loading' | 'error'>('loading');
 
-export function ClientApp({ api, platform }: { api?: ClientApi; platform: string }) {
-  const [name, setName] = useState('world');
-  const [count, setCount] = useState(0);
-  const [remote, setRemote] = useState<RemoteState>({ phase: 'idle' });
-  const request = useRef(0);
-  useEffect(
-    () => () => {
-      request.current += 1;
-    },
-    [],
-  );
-
-  function requestGreeting() {
-    if (!api) {
+  useEffect(() => {
+    if (status !== 'loading') {
       return;
     }
-    const current = ++request.current;
-    setRemote({ phase: 'loading' });
-    api.greet(name).then(
-      (reply) => {
-        if (request.current === current) {
-          setRemote({ phase: 'ready', message: reply.message });
+
+    const controller = new AbortController();
+    const { signal } = controller;
+    const timeout = setTimeout(() => {
+      controller.abort();
+      setStatus('error');
+    }, 5000);
+
+    getStatus(signal).then(
+      (data) => {
+        if (!signal.aborted) {
+          setStatus(data);
         }
       },
-      (error: unknown) => {
-        if (request.current === current) {
-          setRemote({
-            phase: 'error',
-            message: error instanceof Error ? error.message : 'API request failed.',
-          });
+      () => {
+        if (!signal.aborted) {
+          setStatus('error');
         }
       },
     );
-  }
+    return () => {
+      clearTimeout(timeout);
+      controller.abort();
+    };
+  }, [status]);
 
   return (
-    <main>
-      <p className="eyebrow">Devkit · {platform}</p>
-      <h1>A small app, ready to change.</h1>
-      <p>One interface for local interaction and an optional API connection.</p>
-      <section className="card" aria-label="Local interaction">
-        <label htmlFor="name">Name</label>
-        <input
-          id="name"
-          value={name}
-          maxLength={80}
-          onChange={(event) => setName(event.target.value)}
-        />
-        <output data-testid="local-greeting">Hello, {name.trim() || 'world'}!</output>
-        <button type="button" onClick={() => setCount((value) => value + 1)}>
-          Increment
-        </button>
-        <span data-testid="count">Clicks: {count}</span>
-      </section>
-      {api && (
-        <section className="api-panel" aria-label="API greeting">
-          <h2>API connection</h2>
-          <button type="button" onClick={requestGreeting} disabled={remote.phase === 'loading'}>
-            {remote.phase === 'loading' ? 'Requesting…' : 'Ask API'}
-          </button>
-          {remote.phase === 'ready' && <p role="status">{remote.message}</p>}
-          {remote.phase === 'error' && <p role="alert">{remote.message}</p>}
-        </section>
-      )}
-    </main>
+    <UnicaProvider theme={theme}>
+      <main {...getUnicaRootProps({ theme })}>
+        <div className="panel">
+          <div className="wordmark">
+            <svg aria-hidden="true" width="32" height="28" viewBox="0 0 32 28">
+              <path fill="currentColor" d="M0 3h7l9 15 9-15h7L18 26h-4z" />
+              <path fill="currentColor" d="M11 3h10l-5 8z" />
+            </svg>
+            <Text as="span" size="body-l" weight="bold">
+              Envalley
+            </Text>
+          </div>
+          <Card size="l">
+            <CardHeader>
+              <div className="heading">
+                <CardTitle as="h1" size="heading-l">
+                  Hub status
+                </CardTitle>
+                <div role="status" className="connection">
+                  {status === 'loading' && (
+                    <>
+                      <Spinner size="s" tone="accent" />
+                      <Text as="span" size="body-s" color="secondary">
+                        Checking Hub…
+                      </Text>
+                    </>
+                  )}
+                  {typeof status === 'object' && (
+                    <Badge status="success" dot>
+                      Connected
+                    </Badge>
+                  )}
+                </div>
+              </div>
+            </CardHeader>
+            {typeof status === 'object' && (
+              <CardBody>
+                <Divider />
+                <dl>
+                  <div>
+                    <dt>
+                      <Text as="span" size="body-s" color="secondary" weight="medium">
+                        Store ID
+                      </Text>
+                    </dt>
+                    <dd>{status.storeId}</dd>
+                  </div>
+                  <div>
+                    <dt>
+                      <Text as="span" size="body-s" color="secondary" weight="medium">
+                        Run ID
+                      </Text>
+                    </dt>
+                    <dd>{status.runId}</dd>
+                  </div>
+                </dl>
+              </CardBody>
+            )}
+            {status === 'error' && (
+              <CardBody>
+                <Alert status="danger">
+                  <AlertTitle>Could not load Hub status.</AlertTitle>
+                  <AlertActions>
+                    <Button size="s" onClick={() => setStatus('loading')}>
+                      Retry
+                    </Button>
+                  </AlertActions>
+                </Alert>
+              </CardBody>
+            )}
+          </Card>
+        </div>
+      </main>
+    </UnicaProvider>
   );
 }
