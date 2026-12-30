@@ -281,7 +281,12 @@ export function Workspace({
           </div>
         )}
         <span className="unica-visually-hidden" role="status">
-          {secret?.title ?? ''}
+          {secret?.title ??
+            (pane.kind === 'missing'
+              ? pane.available
+                ? 'Your access to that space changed. Select it again or choose another space.'
+                : 'You no longer have access to that space. Select another one.'
+              : '')}
         </span>
         {secret && <Reveal client={client} secret={secret} />}
         {pane.kind === 'manage' ? (
@@ -289,7 +294,7 @@ export function Workspace({
         ) : (
           <fieldset className="stack" disabled={busy} aria-busy={busy}>
             {pane.kind === 'missing' && (
-              <div role="status" ref={view.notice ? undefined : feedback} tabIndex={-1}>
+              <div ref={view.notice ? undefined : feedback} tabIndex={-1}>
                 <Text>
                   {pane.available
                     ? 'Your access to that space changed. Select it again or choose another space.'

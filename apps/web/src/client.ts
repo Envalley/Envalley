@@ -384,9 +384,14 @@ export class Client {
 
   private locksBlocked(invited = this.invitation !== null) {
     const prefix = this.blockedPrefix();
+    const closeOthers =
+      this.staleSession && this.ownsMarker()
+        ? 'Close any other open windows for this address. '
+        : '';
     this.blockedBy = { kind: 'locks', invited };
     this.problem(
       prefix +
+        closeOthers +
         (invited
           ? 'Use a browser with Web Locks on HTTPS or localhost, then open the invitation link again.'
           : 'Use a browser with Web Locks on HTTPS or localhost.'),
@@ -1404,9 +1409,7 @@ export class Client {
         this.resetContext(owns);
       }
       this.staleSession = true;
-      if (recheck) {
-        this.recheck({ notice: changed });
-      } else if (owns && !this.syncInvalidated) {
+      if (owns && (recheck || !this.syncInvalidated)) {
         const connection = this.connection;
         const marker = this.generation;
         const lockSignal = this.begin();
@@ -1429,13 +1432,19 @@ export class Client {
                 }
                 return;
               }
-              this.syncInvalidated = true;
+              if (!recheck && !lockSignal.aborted) {
+                this.syncInvalidated = true;
+              }
               if (!this.invalidateMarker()) {
                 return;
               }
             }
             if (this.current(lockSignal)) {
-              this.problem(unavailable);
+              if (recheck) {
+                this.recheck({ notice: changed });
+              } else {
+                this.problem(unavailable);
+              }
             }
           })
           .catch((lockError: unknown) => {
@@ -1451,6 +1460,8 @@ export class Client {
               this.problem(explain(lockError, unavailable).text);
             }
           });
+      } else if (recheck) {
+        this.recheck({ notice: changed });
       } else {
         this.problem(unavailable);
       }

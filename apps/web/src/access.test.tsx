@@ -807,7 +807,7 @@ it.each([
       await screen.findByRole('button', { name: 'Retry' });
       click('Retry');
     }
-    await screen.findByText(/no longer have access to that space/);
+    await screen.findByText(/no longer have access to that space/, { selector: 'p' });
     await screen.findAllByText(
       active ? /That access is still active/ : /That access is no longer active/,
     );
@@ -1217,6 +1217,8 @@ it.each([
     page();
     await screen.findByText('Actor ID');
     const select = button('Research (shared)');
+    const live = document.querySelector<HTMLElement>('.unica-visually-hidden[role="status"]');
+    expect(live).not.toBeNull();
     select.focus();
     navigating = true;
     await user.keyboard('{Enter}');
@@ -1229,14 +1231,15 @@ it.each([
         ? Response.json({ items: [personal] })
         : Response.json({ error: 'not_found' }, { status: 404 }),
     );
+    const expectedText =
+      missing === 'readmitted'
+        ? /Your access to that space changed\. Select it again/
+        : /no longer have access/;
     const announcement = (
-      await screen.findByText(
-        missing === 'readmitted'
-          ? /Your access to that space changed\. Select it again/
-          : /no longer have access/,
-      )
-    ).closest('[role="status"]');
+      await screen.findByText(expectedText, { selector: 'p, span:not(.unica-visually-hidden)' })
+    ).closest<HTMLElement>('div[tabindex="-1"]');
     expect(announcement).not.toBeNull();
+    expect(live?.textContent).toMatch(expectedText);
     expect(document.activeElement).toBe(
       moved ? button('Account') : missing === 'readmitted' ? select : announcement,
     );
@@ -1257,7 +1260,9 @@ it.each([
       });
       hidden(true);
       hidden(false);
-      await screen.findByText(/Your access to that space changed\. Select it again/);
+      await screen.findByText(/Your access to that space changed\. Select it again/, {
+        selector: 'p',
+      });
       expect(reopened).toBe(false);
       expect(screen.queryByLabelText('Token name')).toBeNull();
       click(team.name + ' (shared)');
@@ -5414,7 +5419,10 @@ it.each([
   'logout-403-null-marker-hub-switch',
   'failed-recheck-false-invalidates-sibling',
   'failed-recheck-false-hidden-under-lock',
+  'failed-recheck-false-unhide-under-lock',
+  'failed-recheck-false-locks-denied-warn-others',
   'failed-recheck-false-contended-sibling-swap',
+  'navigate-401-hidden-under-lock',
   'sibling-relogin-503-retry',
   'logout-403-then-401',
   'logout-401-external-marker-swap',
@@ -6149,6 +6157,97 @@ it.each([
       expect(localStorage.getItem(marker)).not.toBe(colleagueMarker);
       expect(second.snapshot().kind).toBe('waiting');
       hidden(false);
+      return;
+    }
+
+    if (mode === 'navigate-401-hidden-under-lock') {
+      const hidden = visibilityChange();
+      const { first, second, revealed, markerBefore } = await openRevealedPair();
+      const lockSpy = vi.spyOn(navigator.locks, 'request');
+      const gate = Promise.withResolvers<void>();
+      const heldLock = navigator.locks.request(marker, {}, () => gate.promise);
+      const locksBefore = lockSpy.mock.calls.length;
+      failAccountRead = 'unauthenticated';
+      act(() => second.navigate({ kind: 'account' }));
+      await vi.waitFor(() => expect(lockSpy.mock.calls.length).toBeGreaterThan(locksBefore));
+      // Hiding second while waiting for the Web Lock on recheck=true must NOT cancel marker invalidation.
+      hidden(true);
+      gate.resolve();
+      await heldLock;
+      await navigator.locks.request(marker, {}, () => Promise.resolve());
+      expect(localStorage.getItem(marker)).not.toBe(markerBefore);
+      expect(second.snapshot().kind).toBe('waiting');
+      await expect(first.copy(revealed)).rejects.toThrow('Access changed');
+      expect(copy.mock.calls.length).toBe(0);
+      expectSecretHidden(secret);
+      return;
+    }
+
+    if (mode === 'failed-recheck-false-unhide-under-lock') {
+      const hidden = visibilityChange();
+      const second = open();
+      await vi.waitFor(() => expect(second.snapshot().kind).toBe('dashboard'));
+      active = colleague;
+      const firstMarker = 'colleague-unhide-lock-1';
+      localStorage.setItem(marker, firstMarker);
+      holdNextSpaces = true;
+      act(() => {
+        window.dispatchEvent(new StorageEvent('storage', { key: marker }));
+      });
+      await vi.waitFor(() => expect(spacesHeld).toBe(true));
+      const lockSpy = vi.spyOn(navigator.locks, 'request');
+      const gate = Promise.withResolvers<void>();
+      const heldLock = navigator.locks.request(marker, {}, () => gate.promise);
+      const locksBefore = lockSpy.mock.calls.length;
+      pendingSpaces.resolve(unverified());
+      await vi.waitFor(() => expect(lockSpy.mock.calls.length).toBeGreaterThan(locksBefore));
+      // hide()+unhide() while Lock #1 waits resets syncInvalidated; Lock #1 must NOT clobber that reset.
+      hidden(true);
+      pendingSpaces = Promise.withResolvers<Response>();
+      spacesHeld = false;
+      currentStatus = hubB;
+      active = colleagueB;
+      hidden(false);
+      gate.resolve();
+      await heldLock;
+      await vi.waitFor(() => expect(spacesHeld).toBe(true));
+      const secondMarker = localStorage.getItem(marker);
+      expect(secondMarker).not.toBe(firstMarker);
+      // Sibling opens on secondMarker under hubB and reveals a token; next 401 (recheck=false) must still invalidate secondMarker.
+      const first = new Client(null);
+      stop.push(first.connect(hubB, vi.fn(), sessionMarker()));
+      await vi.waitFor(() => expect(first.snapshot().kind).toBe('dashboard'));
+      pendingSpaces.resolve(unverified());
+      await vi.waitFor(() =>
+        expect(safeView(second.snapshot())).toMatchObject({ kind: 'problem', retry: true }),
+      );
+      expect(localStorage.getItem(marker)).not.toBe(secondMarker);
+      return;
+    }
+
+    if (mode === 'failed-recheck-false-locks-denied-warn-others') {
+      const second = open();
+      await vi.waitFor(() => expect(second.snapshot().kind).toBe('dashboard'));
+      active = colleague;
+      localStorage.setItem(marker, 'colleague-locks-denied');
+      holdNextSpaces = true;
+      act(() => {
+        window.dispatchEvent(new StorageEvent('storage', { key: marker }));
+      });
+      await vi.waitFor(() => expect(spacesHeld).toBe(true));
+      vi.spyOn(navigator.locks, 'request').mockRejectedValueOnce(
+        new DOMException('Denied', 'SecurityError'),
+      );
+      pendingSpaces.resolve(unverified());
+      await vi.waitFor(() =>
+        expect(safeView(second.snapshot())).toEqual({
+          kind: 'problem',
+          message:
+            'Close any other open windows for this address. Use a browser with Web Locks on HTTPS or localhost.',
+          retry: false,
+          canSignOut: false,
+        }),
+      );
       return;
     }
 
