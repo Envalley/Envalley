@@ -41,13 +41,13 @@ function Wordmark() {
 
 function Access({ client }: { client: Client }) {
   const view = useSyncExternalStore(client.subscribe, client.snapshot);
-  const keyboardRemoval = useRef(false);
+  const restoreFocus = useRef(false);
   const feedback = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
-    if (!keyboardRemoval.current || (view.kind === 'dashboard' && view.busy)) {
+    if (!restoreFocus.current || (view.kind === 'dashboard' && view.busy)) {
       return;
     }
-    keyboardRemoval.current = false;
+    restoreFocus.current = false;
     // Disabling or removing a focused button can leave focus on the body.
     // Respect any new focus chosen while the request was in flight.
     if (document.activeElement === document.body) {
@@ -64,10 +64,11 @@ function Access({ client }: { client: Client }) {
       <div
         className="signed-in"
         onClickCapture={(event) => {
-          keyboardRemoval.current =
+          restoreFocus.current =
             event.detail === 0 &&
             event.target instanceof Element &&
-            event.target.closest('button[data-remove]') === document.activeElement;
+            event.target.closest('button[data-remove], button[data-space]') ===
+              document.activeElement;
         }}
       >
         <header className="heading">

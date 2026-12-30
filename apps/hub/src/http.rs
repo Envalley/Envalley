@@ -19,11 +19,15 @@ use crate::{
     security::Purpose,
 };
 
+const SESSION: &str = "/api/session";
+const ACCEPT_INVITATION: &str = "/api/invitations/accept";
+const COOKIE_PREFIX: &str = "__Host-envalley-";
+
 #[derive(Clone)]
 struct App {
     access: Access,
     origin: String,
-    cookie: String,
+    store_id: String,
 }
 
 struct Input<'a> {
@@ -66,7 +70,7 @@ pub(crate) fn routes(hub: &Hub) -> Router {
     let delete = |action, f: Parse| route(MethodFilter::DELETE, action, f);
     Router::new()
         .route(
-            "/api/session",
+            SESSION,
             get("get_session", |_| Ok(Command::Session))
                 .merge(post("sign_in", |r| Ok(Command::SignIn(r.json()?))))
                 .merge(delete("sign_out", |_| Ok(Command::SignOut))),
@@ -137,7 +141,7 @@ pub(crate) fn routes(hub: &Hub) -> Router {
             delete("revoke_automation", |r| Ok(r.team(Team::Revoke(r.id())))),
         )
         .route(
-            "/api/invitations/accept",
+            ACCEPT_INVITATION,
             post("accept_invitation", |r| Ok(Command::Accept(r.json()?))),
         )
         .layer(DefaultBodyLimit::max(16 * 1024))
@@ -159,7 +163,7 @@ pub(crate) fn routes(hub: &Hub) -> Router {
         .with_state(App {
             access: hub.access.clone(),
             origin: hub.origin.clone(),
-            cookie: format!("__Host-envalley-{}", hub.status().store_id),
+            store_id: hub.status().store_id.clone(),
         })
 }
 
@@ -170,12 +174,19 @@ fn one<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
 }
 
 impl App {
-    fn credentials(&self, headers: &HeaderMap, read: bool) -> Result<Credentials> {
+    fn credentials(&self, req: &Request) -> Result<Credentials> {
+        let headers = req.headers();
+        let read = matches!(*req.method(), Method::GET | Method::HEAD);
+        // Guest writes have no store-specific session cookie to bind them
+        // to the installation the browser expects at this origin.
+        let guest =
+            req.method() == Method::POST && matches!(req.uri().path(), SESSION | ACCEPT_INVITATION);
         let host = self.origin.split_once("://").unwrap().1;
         if one(headers, "host") != Some(host)
             || ((!read || headers.contains_key(header::ORIGIN))
                 && one(headers, "origin") != Some(&self.origin))
             || (!read && one(headers, "x-envalley-request") != Some("1"))
+            || (guest && one(headers, "x-envalley-store") != Some(&self.store_id))
         {
             return Err(FORBIDDEN);
         }
@@ -184,7 +195,7 @@ impl App {
         for value in headers.get_all(header::COOKIE) {
             for pair in value.to_str().map_err(|_| AMBIGUOUS)?.split(';') {
                 if let Some((name, value)) = pair.trim().split_once('=')
-                    && name == self.cookie
+                    && name.strip_prefix(COOKIE_PREFIX) == Some(&self.store_id)
                     && cookie.replace(value).is_some()
                 {
                     return Err(AMBIGUOUS);
@@ -216,10 +227,7 @@ impl App {
     }
 
     async fn parse(&self, req: Request, parse: Parse) -> Result<(Credentials, Command)> {
-        let credentials = self.credentials(
-            req.headers(),
-            matches!(*req.method(), Method::GET | Method::HEAD),
-        )?;
+        let credentials = self.credentials(&req)?;
         let json = matches!(*req.method(), Method::POST | Method::PUT);
         if json
             && !one(req.headers(), "content-type").is_some_and(|v| {
@@ -315,8 +323,8 @@ impl App {
 
     fn set_cookie(&self, value: &str, ttl: u64) -> String {
         format!(
-            "{}={value}; Path=/; Max-Age={ttl}; Secure; HttpOnly; SameSite=Lax",
-            self.cookie
+            "{COOKIE_PREFIX}{}={value}; Path=/; Max-Age={ttl}; Secure; HttpOnly; SameSite=Lax",
+            self.store_id
         )
     }
 }

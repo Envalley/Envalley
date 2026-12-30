@@ -60,7 +60,15 @@ function spaceLabel(space: Space) {
   return space.name + (space.kind === 'personal' ? ' (private)' : ' (shared)');
 }
 
-function Tokens({ client, spaces, tokens }: { client: Client; spaces: Space[]; tokens: Token[] }) {
+function Tokens({
+  client,
+  names,
+  tokens,
+}: {
+  client: Client;
+  names: ReadonlyMap<string, string>;
+  tokens: Token[];
+}) {
   if (!tokens.length) {
     return (
       <Text color="muted" size="body-s">
@@ -68,7 +76,6 @@ function Tokens({ client, spaces, tokens }: { client: Client; spaces: Space[]; t
       </Text>
     );
   }
-  const names = new Map(spaces.map((item) => [item.id, spaceLabel(item)]));
   const rows = distinctLabels(
     tokens,
     ({ name, spaceId }) => 'Revoke token ' + name + ' in ' + (names.get(spaceId) ?? spaceId),
@@ -168,6 +175,8 @@ export function Workspace({
   feedback: Ref<HTMLDivElement>;
 }) {
   const { session, spaces, pane, secret, busy } = view;
+  const choices = distinctLabels(spaces, spaceLabel);
+  const names = new Map(choices.map(({ item, label }) => [item.id, label]));
   return (
     <div className="workspace">
       <aside>
@@ -175,9 +184,10 @@ export function Workspace({
           <Text weight="medium" color="muted" size="body-s">
             Your spaces
           </Text>
-          {distinctLabels(spaces, spaceLabel).map(({ item: space, label }) => (
+          {choices.map(({ item: space, label }) => (
             <Button
               key={space.id}
+              data-space=""
               tone="neutral"
               variant="ghost"
               aria-current={pane.kind === 'space' && pane.space.id === space.id}
@@ -234,7 +244,9 @@ export function Workspace({
         ) : (
           <fieldset className="stack" disabled={busy} aria-busy={busy}>
             {pane.kind === 'missing' && (
-              <Text>You no longer have access to that space. Select another one.</Text>
+              <div role="status" ref={view.notice ? undefined : feedback} tabIndex={-1}>
+                <Text>You no longer have access to that space. Select another one.</Text>
+              </div>
             )}
             {pane.kind === 'space' && (
               <>
@@ -253,12 +265,12 @@ export function Workspace({
                   detail={
                     <>
                       Use the API as <bdi>{session.login}</bdi> in{' '}
-                      <bdi>{spaceLabel(pane.space)}</bdi> only.
+                      <bdi>{names.get(pane.space.id) ?? spaceLabel(pane.space)}</bdi> only.
                     </>
                   }
                 >
                   <Create client={client} kind="token" label="Token" />
-                  <Tokens client={client} spaces={spaces} tokens={pane.tokens} />
+                  <Tokens client={client} names={names} tokens={pane.tokens} />
                 </Section>
               </>
             )}
@@ -268,7 +280,7 @@ export function Workspace({
                   title="Personal API tokens"
                   detail="Choose a space to create a token for it."
                 >
-                  <Tokens client={client} spaces={spaces} tokens={pane.tokens} />
+                  <Tokens client={client} names={names} tokens={pane.tokens} />
                 </Section>
                 <Keys client={client} keys={pane.keys} login={session.login} />
                 <Section

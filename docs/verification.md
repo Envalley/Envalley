@@ -108,7 +108,8 @@ synthetic logins in the browser, independent client and stopped-store checks.
    the second profile and confirm the fragment disappears. Cancel the link
    before submission. Expect rejection. Issue a new link, confirm its origin
    and accept it once. Sign in as the member and verify their personal space
-   and Studio. Add the same login to **Workshop** using **Add existing**.
+   and Studio. In the administrator profile, create **Workshop** and add
+   the same login using **Add existing**.
 2. Compare the shared space and actor IDs in both profiles. The shared ID
    matches and actor IDs differ. A member has no administrative controls.
    Use [the documented HTTP calls](openapi.yaml) to confirm that the other

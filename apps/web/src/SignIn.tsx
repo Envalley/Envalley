@@ -16,6 +16,9 @@ import {
 } from '@docouno/unica';
 import type { Client, Notice } from './client.js';
 
+const passwordFormat =
+  'Use 15–256 characters after Unicode normalization (NFC). No line breaks or null characters.';
+
 export function Message({ notice }: { notice: Notice | null }) {
   return (
     notice && (
@@ -86,7 +89,7 @@ export function PasswordForm({ client, login }: { client: Client; login?: string
       {login && (
         <>
           <input type="hidden" name="login" autoComplete="username" value={login} />
-          <FormField label="Current password">
+          <FormField label="Current password" description={passwordFormat}>
             <Input required type="password" name="current" autoComplete="current-password" />
           </FormField>
         </>
@@ -174,7 +177,7 @@ export function SignIn({
             }}
           >
             <LoginField initial={login} />
-            <FormField label="Password">
+            <FormField label="Password" description={passwordFormat}>
               <Input type="password" name="password" required autoComplete="current-password" />
             </FormField>
             <Button type="submit" width="full" size="l">

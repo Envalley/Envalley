@@ -181,6 +181,7 @@ it('confirms the secure cookie before loading Personal and sends the current CSR
   const login = calls.find((call) => call.route === 'POST /session')?.init;
   expect(login?.headers).toMatchObject({
     'X-Envalley-Request': '1',
+    'X-Envalley-Store': status.storeId,
     'Content-Type': 'application/json',
   });
   expect(login?.headers).not.toHaveProperty('X-CSRF-Token');
@@ -1015,24 +1016,53 @@ it('cancels the previous space read and never replaces an account with its late 
   expect(screen.queryByText(team.id)).toBeNull();
 });
 
-it('refreshes available spaces when a direct read no longer succeeds', async () => {
-  let removed = false;
-  serve((name) => {
-    if (name === 'GET /spaces/' + team.id) {
-      removed = true;
-      return Response.json({ error: 'not_found' }, { status: 404 });
+it.each([
+  { missing: 'list', moved: false },
+  { missing: 'direct', moved: false },
+  { missing: 'direct', moved: true },
+])(
+  'announces a disappearing space on $missing read and preserves user focus, moved $moved',
+  async ({ missing, moved }) => {
+    const user = userEvent.setup();
+    const delayed = Promise.withResolvers<Response>();
+    let navigating = false;
+    let removed = false;
+    serve((name) => {
+      if (name === 'GET /spaces' && navigating && missing === 'list') {
+        return delayed.promise;
+      }
+      if (name === 'GET /spaces/' + team.id) {
+        removed = true;
+        return delayed.promise;
+      }
+      if (name === 'GET /spaces' && removed) {
+        return Response.json({ items: [personal] });
+      }
+    });
+    page();
+    await screen.findByText('Actor ID');
+    const select = button('Research (shared)');
+    select.focus();
+    navigating = true;
+    await user.keyboard('{Enter}');
+    expect(document.activeElement).toBe(select);
+    if (moved) {
+      button('Account').focus();
     }
-    if (name === 'GET /spaces' && removed) {
-      return Response.json({ items: [personal] });
-    }
-  });
-  page();
-  await screen.findByText('Actor ID');
-  click('Research (shared)');
-  await screen.findByText(/no longer have access/);
-  expect(screen.queryByRole('button', { name: team.name + ' (shared)' })).toBeNull();
-  expect(screen.queryByLabelText('Token name')).toBeNull();
-});
+    delayed.resolve(
+      missing === 'list'
+        ? Response.json({ items: [personal] })
+        : Response.json({ error: 'not_found' }, { status: 404 }),
+    );
+    const announcement = (await screen.findByText(/no longer have access/)).closest(
+      '[role="status"]',
+    );
+    expect(announcement).not.toBeNull();
+    expect(document.activeElement).toBe(moved ? button('Account') : announcement);
+    expect(screen.queryByRole('button', { name: team.name + ' (shared)' })).toBeNull();
+    expect(screen.queryByLabelText('Token name')).toBeNull();
+  },
+);
 
 it('replaces a stale session without replaying the rejected change', async () => {
   let stale = false;
@@ -1706,18 +1736,87 @@ it('distinguishes spaces, tokens and automations whose whitespace collapses in a
   expect(button('Data Lab (shared) · ' + one.id)).toBeDefined();
   click('Data Lab (shared) · ' + two.id);
   await screen.findByText(two.id);
-  expect(button('Revoke token Deploy QA in Data Lab (shared) · ' + first.id)).toBeDefined();
-  expect(button('Revoke token Deploy QA in Data Lab (shared) · ' + second.id)).toBeDefined();
+  const revokeToken = 'Revoke token Deploy QA in Data Lab (shared) · ' + two.id + ' · ';
+  expect(button(revokeToken + first.id)).toBeDefined();
+  expect(button(revokeToken + second.id)).toBeDefined();
   click('Manage spaces');
   await screen.findByLabelText('Member login');
   expect(button('Data Lab · ' + one.id)).toBeDefined();
   click('Data Lab · ' + two.id);
   await screen.findByText(similar.actorId);
-  expect(button('Revoke automation Build tool in Data Lab · ' + automation.actorId)).toBeDefined();
-  click('Revoke automation Build tool in Data Lab · ' + similar.actorId);
+  const revokeAutomation = 'Revoke automation Build tool in Data Lab · ' + two.id + ' · ';
+  expect(button(revokeAutomation + automation.actorId)).toBeDefined();
+  click(revokeAutomation + similar.actorId);
   await screen.findAllByText('Access removed.');
   expect(calls.filter(({ route }) => route.startsWith('DELETE')).map(({ route }) => route)).toEqual(
     ['DELETE /admin/spaces/' + two.id + '/automations/' + similar.actorId],
+  );
+});
+
+it('distinguishes names that already include the ID of another team', async () => {
+  const one = { ...team, name: 'Data Lab' };
+  const two = { ...team, id: '9'.repeat(32), name: 'Data  Lab' };
+  const three = { ...team, id: '7'.repeat(32), name: one.name + ' · ' + one.id };
+  const four = { ...team, id: 'b'.repeat(32), name: three.name + ' · ' + three.id };
+  const accessPath = '/admin/spaces/' + four.id + '/access';
+  const calls = serve((route) => {
+    if (route === 'GET /admin/spaces') {
+      return Response.json({ items: [one, four, three, two] });
+    }
+    if (route === 'GET ' + accessPath) {
+      return Response.json(access);
+    }
+  });
+  page();
+  await screen.findByText('Actor ID');
+  click('Manage spaces');
+  await screen.findByLabelText('Member login');
+  const chooser = within(screen.getByRole('navigation', { name: 'Shared spaces' }));
+  for (const item of [one, two, three, four]) {
+    const name = item.name.replace(/ {2,}/g, ' ') + ' · ' + item.id;
+    expect(chooser.getByRole('button', { name })).toBeDefined();
+  }
+  const target = four.name + ' · ' + four.id;
+  click(target);
+  await screen.findByRole('button', { name: 'Remove south from ' + target });
+  expect(calls.at(-1)?.route).toBe('GET ' + accessPath);
+  expect(button(target).getAttribute('aria-current')).toBe('true');
+});
+
+it('uses the navigation scope for like-named tokens in shared spaces with colliding labels', async () => {
+  const one = { ...shared, name: 'Data Lab' };
+  const two = { ...shared, id: '9'.repeat(32), membershipId: '4'.repeat(32), name: 'Data  Lab' };
+  const first = { ...token, spaceId: one.id };
+  const second = { ...token, id: 'e'.repeat(32), spaceId: two.id };
+  let removed = false;
+  const calls = serve((route) => {
+    if (route === 'GET /spaces') {
+      return Response.json({ items: [personal, one, two] });
+    }
+    if (route === 'GET /me/tokens') {
+      return Response.json({ items: removed ? [first] : [first, second] });
+    }
+    if (route === 'DELETE /me/tokens/' + second.id) {
+      removed = true;
+      return ok();
+    }
+  });
+  page();
+  await screen.findByText('Actor ID');
+  click('Account');
+  await screen.findByLabelText('SSH public key');
+  const prefix = 'Revoke token Deploy in Data Lab (shared) · ';
+  for (const space of [one, two]) {
+    const scope = space.name + ' (shared) · ' + space.id;
+    expect(button('Data Lab (shared) · ' + space.id).textContent).toContain(scope);
+    const entry = button(prefix + space.id).closest('li');
+    expect(entry?.textContent).toContain(scope);
+  }
+  click(prefix + two.id);
+  await screen.findAllByText('Access removed.');
+  expect(button(prefix + one.id)).toBeDefined();
+  expect(calls.filter(({ route }) => route.startsWith('DELETE')).map(({ route }) => route)).toEqual(
+    ['DELETE /me/tokens/' + second.id],
   );
 });
 
@@ -1780,10 +1879,26 @@ it.each(['Add existing', 'Invite new', 'Sign in'])(
     input(label, valid);
     click(action);
     await screen.findAllByText(/Check the values/);
-    const post = calls.find(({ route }) => route.startsWith('POST'));
-    expect(post?.init.body).toContain(JSON.stringify(valid));
+    const body = calls.find(({ route }) => route.startsWith('POST'))?.init.body;
+    expect(typeof body === 'string' && body.includes(JSON.stringify(valid))).toBe(true);
   },
 );
+
+it.each(['Password', 'Current password'])('explains the input limits for %s', async (label) => {
+  const signingIn = label === 'Password';
+  serve((route) => (signingIn && route === 'GET /session' ? unverified() : undefined));
+  page();
+  if (!signingIn) {
+    await screen.findByText('Actor ID');
+    click('Account');
+  }
+  await screen.findByLabelText(label);
+  expect(
+    screen.getByText(
+      /15–256 characters.*Unicode normalization.*NFC.*line breaks or null characters/,
+    ),
+  ).toBeDefined();
+});
 
 it('explains the invitation password rule without exposing the login and allows a corrected password', async () => {
   const login = 'agreed-login-for-invite';
@@ -1814,10 +1929,404 @@ it('explains the invitation password rule without exposing the login and allows 
   input('Confirm new password', password);
   click('Accept invitation');
   expect((await screen.findByLabelText<HTMLInputElement>('Login')).value).toBe(login);
-  expect(
-    calls.filter(({ route }) => route.startsWith('POST')).map(({ init }) => init.body),
-  ).toEqual([
-    JSON.stringify({ token: secret, password: login }),
-    JSON.stringify({ token: secret, password }),
-  ]);
+  const attempts = calls.filter(({ route }) => route.startsWith('POST'));
+  expect(attempts.length).toBe(2);
+  expect(attempts[0]?.init.body === JSON.stringify({ token: secret, password: login })).toBe(true);
+  expect(attempts[1]?.init.body === JSON.stringify({ token: secret, password })).toBe(true);
+});
+
+const replacementHub = { storeId: '0'.repeat(32), runId: '1'.repeat(32) };
+
+it.each(['same context', 'new generation', 'new store'])(
+  'keeps sign-out from a background login only in the same context, %s',
+  async (context) => {
+    const hidden = visibilityChange();
+    const response = Promise.withResolvers<Response>();
+    let posted = false;
+    const calls = serve((route) => {
+      if (route === 'GET /session') {
+        return posted ? unavailable() : unverified();
+      }
+      if (route === 'POST /session') {
+        posted = true;
+        return response.promise;
+      }
+      if (posted && route === 'GET /status' && context === 'new store') {
+        return Response.json(replacementHub);
+      }
+      if (route === 'DELETE /session') {
+        return ok();
+      }
+    });
+    const client = page();
+    await screen.findByLabelText('Login');
+    act(() => client.changeCookie({ kind: 'login', login: admin.login, password }));
+    await vi.waitFor(() => expect(posted).toBe(true));
+    hidden(true);
+    expect(calls.at(-1)?.init.signal?.aborted).toBe(false);
+    if (context === 'new generation') {
+      localStorage.setItem(marker, 'another-window');
+    }
+    response.resolve(snapshot(admin));
+    await navigator.locks.request(marker, {}, () => Promise.resolve());
+    expect(client.snapshot().kind).toBe('waiting');
+    hidden(false);
+    await screen.findByRole('button', { name: 'Retry' });
+    expect(screen.queryByText(admin.actorId)).toBeNull();
+    expect(calls.some(({ route }) => route === 'GET /spaces')).toBe(false);
+    if (context !== 'same context') {
+      expect(screen.queryByRole('button', { name: 'Sign out' })).toBeNull();
+      return;
+    }
+    const before = calls.length;
+    click('Sign out');
+    await screen.findByLabelText('Login');
+    expect(calls.slice(before)).toMatchObject([
+      {
+        route: 'DELETE /session',
+        locked: true,
+        init: { headers: { 'X-CSRF-Token': admin.csrfToken, 'X-Envalley-Request': '1' } },
+      },
+    ]);
+  },
+);
+
+it.each(['POST /session', 'POST /invitations/accept'])(
+  'binds %s to the displayed store and checks both IDs on a forbidden reply',
+  async (post) => {
+    let replaced = false;
+    const calls = serve((route) => {
+      if (route === 'GET /session') {
+        return unverified();
+      }
+      if (route === post) {
+        replaced = true;
+        return Response.json({ error: 'forbidden' }, { status: 403 });
+      }
+      if (replaced && route === 'GET /status') {
+        return Response.json(replacementHub);
+      }
+    });
+    if (post === 'POST /invitations/accept') {
+      history.replaceState(null, '', '/#invite=' + secret);
+    }
+    const client = page();
+    if (post === 'POST /invitations/accept') {
+      await screen.findByLabelText('New password');
+      act(() => client.accept(password));
+    } else {
+      await screen.findByLabelText('Login');
+      act(() => client.changeCookie({ kind: 'login', login: admin.login, password }));
+    }
+    await screen.findAllByText(/different Hub/);
+    expect(screen.getByText(replacementHub.storeId)).toBeDefined();
+    expect(screen.getByText(replacementHub.runId)).toBeDefined();
+    expect(screen.getByLabelText<HTMLInputElement>('Login').value).toBe('');
+    expect(screen.queryByRole('button', { name: 'Accept invitation' })).toBeNull();
+    expect(calls.filter(({ route }) => route.startsWith('POST'))).toMatchObject([
+      {
+        route: post,
+        locked: true,
+        init: { headers: { 'X-Envalley-Request': '1', 'X-Envalley-Store': status.storeId } },
+      },
+    ]);
+    expect(calls.slice(-2).map(({ route }) => route)).toEqual(['GET /status', 'GET /session']);
+  },
+);
+
+it('checks both Hub IDs when the session is missing before a password change', async () => {
+  let replaced = false;
+  const calls = serve((route) => {
+    if (replaced && route === 'GET /session') {
+      return unverified();
+    }
+    if (replaced && route === 'GET /status') {
+      return Response.json(replacementHub);
+    }
+  });
+  const client = page();
+  await screen.findByText(admin.actorId);
+  replaced = true;
+  act(() =>
+    client.changeCookie({
+      kind: 'password',
+      currentPassword: password,
+      newPassword: password + '2',
+    }),
+  );
+  await screen.findAllByText(/different Hub/);
+  expect(screen.getByText(replacementHub.storeId)).toBeDefined();
+  expect(screen.getByText(replacementHub.runId)).toBeDefined();
+  expect(calls.some(({ route }) => route.startsWith('PUT'))).toBe(false);
+});
+
+it.each([false, true])(
+  'checks for a restart when the login cookie is missing, background %s',
+  async (background) => {
+    const hidden = visibilityChange();
+    const reply = Promise.withResolvers<Response>();
+    let posted = false;
+    const calls = serve((route) => {
+      if (route === 'GET /session') {
+        return unverified();
+      }
+      if (route === 'POST /session') {
+        posted = true;
+        return reply.promise;
+      }
+      if (posted && route === 'GET /status') {
+        return Response.json({ ...status, runId: replacementHub.runId });
+      }
+    });
+    const client = page();
+    await screen.findByLabelText('Login');
+    act(() => client.changeCookie({ kind: 'login', login: admin.login, password }));
+    await vi.waitFor(() => expect(posted).toBe(true));
+    if (background) {
+      hidden(true);
+    }
+    reply.resolve(snapshot(admin));
+    if (background) {
+      hidden(false);
+    }
+    await screen.findAllByText(/Hub restarted/);
+    expect(screen.getByText(replacementHub.runId)).toBeDefined();
+    expect(screen.queryByText(/Enable cookies/)).toBeNull();
+    expect(calls.filter(({ route }) => route.startsWith('POST'))).toHaveLength(1);
+  },
+);
+
+it.each([false, true])(
+  'retains a generic removal warning across a restart, retry %s',
+  async (retry) => {
+    let lost = false;
+    const calls = serve((route) => {
+      if (route === 'DELETE /me/tokens/' + token.id) {
+        lost = true;
+        return Promise.reject(new Error('lost'));
+      }
+      if (route === 'GET /me/tokens') {
+        return lost ? (retry ? unavailable() : unverified()) : Response.json({ items: [token] });
+      }
+      if (lost && route === 'GET /session') {
+        return unverified();
+      }
+      if (lost && route === 'GET /status') {
+        return Response.json({ ...status, runId: replacementHub.runId });
+      }
+    });
+    const client = page();
+    await screen.findByText(admin.actorId);
+    act(() => client.change({ kind: 'remove', resource: 'tokens', id: token.id }));
+    if (retry) {
+      await screen.findByRole('button', { name: 'Retry' });
+      click('Retry');
+    }
+    await screen.findByLabelText('Login');
+    await screen.findAllByText(/removal could not be confirmed.*after signing in/);
+    expect(screen.getByText(replacementHub.runId)).toBeDefined();
+    expect(document.body.textContent).not.toContain(token.id);
+    expect(document.body.textContent).not.toContain(token.name);
+    expect(calls.filter(({ route }) => route.startsWith('DELETE'))).toHaveLength(1);
+  },
+);
+
+const sshKey = {
+  id: '7'.repeat(32),
+  fingerprint: 'SHA256:' + 's'.repeat(43),
+  createdAt: token.createdAt,
+};
+
+it.each([
+  { resource: 'tokens', active: true },
+  { resource: 'tokens', active: false },
+  { resource: 'ssh-keys', active: true },
+  { resource: 'ssh-keys', active: false },
+] as const)(
+  'checks the exact $resource ID despite an unrelated account read failure, active $active',
+  async ({ resource, active }) => {
+    const target = resource === 'tokens' ? token : sshKey;
+    const list = 'GET /me/' + resource;
+    const removal = 'DELETE /me/' + resource + '/' + target.id;
+    let lost = false;
+    let retry = false;
+    const calls = serve((route) => {
+      if (route === removal) {
+        lost = true;
+        return Promise.reject(new Error('lost'));
+      }
+      if (route === list) {
+        return Response.json({
+          items: [lost && (!active || retry) ? { ...target, id: '9'.repeat(32) } : target],
+        });
+      }
+      if (lost && !retry && (route === 'GET /me/tokens' || route === 'GET /me/ssh-keys')) {
+        return unavailable();
+      }
+    });
+    const client = page();
+    await screen.findByText('Actor ID');
+    click('Account');
+    await screen.findByLabelText('SSH public key');
+    const before = calls.length;
+    act(() => client.change({ kind: 'remove', resource, id: target.id }));
+    await screen.findByRole('button', { name: 'Retry' });
+    const result = active ? /That access is still active/ : /That access is no longer active/;
+    await screen.findAllByText(result);
+    await screen.findAllByText(/Could not refresh the list/);
+    expect(screen.queryByText(admin.actorId)).toBeNull();
+    expect(calls.slice(before).filter(({ route }) => route === list)).toHaveLength(1);
+    retry = true;
+    click('Retry');
+    await screen.findByLabelText('SSH public key');
+    await screen.findAllByText(/That access is no longer active/);
+    expect(screen.queryByText(/That access is still active/)).toBeNull();
+    expect(screen.queryByText(/Could not refresh the list/)).toBeNull();
+    expect(calls.filter(({ route }) => route.startsWith('DELETE'))).toHaveLength(1);
+  },
+);
+
+it.each([401, 403])(
+  'rechecks the session when keys fail with 503 and tokens with %i',
+  async (code) => {
+    let expired = false;
+    const calls = serve((route) => {
+      if (expired && route === 'GET /me/ssh-keys') {
+        return unavailable();
+      }
+      if (expired && route === 'GET /me/tokens') {
+        return code === 401
+          ? unverified()
+          : Response.json({ error: 'stale_session' }, { status: code });
+      }
+      if (expired && route === 'GET /session') {
+        return unverified();
+      }
+    });
+    page();
+    await screen.findByText(admin.actorId);
+    expired = true;
+    click('Account');
+    await screen.findByLabelText('Login');
+    expect(calls.at(-1)?.route).toBe('GET /session');
+    expect(screen.queryByText(admin.actorId)).toBeNull();
+  },
+);
+
+it('reports a rejected password change separately from the failed session refresh', async () => {
+  let rejected = false;
+  const calls = serve((route) => {
+    if (route === 'PUT /me/password') {
+      rejected = true;
+      return Response.json({ error: 'invalid_password' }, { status: 403 });
+    }
+    if (rejected && route === 'GET /session') {
+      return unavailable();
+    }
+  });
+  const client = page();
+  await screen.findByText(admin.actorId);
+  act(() =>
+    client.changeCookie({
+      kind: 'password',
+      currentPassword: password,
+      newPassword: password + '2',
+    }),
+  );
+  await screen.findByRole('button', { name: 'Retry' });
+  await screen.findAllByText(/current password is incorrect.*Could not verify access/);
+  expect(screen.queryByText(/new password/)).toBeNull();
+  expect(calls.filter(({ route }) => route.startsWith('PUT'))).toHaveLength(1);
+});
+
+it.each(['team', 'member', 'key'])(
+  'retains a confirmed %s creation and selection when the list needs a retry',
+  async (kind) => {
+    const createdTeam = { ...team, id: '9'.repeat(32), name: 'New team' };
+    const member = { membershipId: '5'.repeat(32), actorId: '6'.repeat(32), login: 'west' };
+    let created = false;
+    let retry = false;
+    const calls = serve((route) => {
+      if (route === 'POST /admin/spaces') {
+        created = true;
+        return issued(createdTeam);
+      }
+      if (route === 'POST ' + managed + '/members') {
+        created = true;
+        return issued(member);
+      }
+      if (route === 'POST /me/ssh-keys') {
+        created = true;
+        return issued(sshKey);
+      }
+      if (!created) {
+        return;
+      }
+      if (kind === 'team' && route === 'GET /admin/spaces') {
+        return retry ? Response.json({ items: [team, createdTeam] }) : unavailable();
+      }
+      if (route === 'GET /admin/spaces/' + createdTeam.id + '/access') {
+        return Response.json(access);
+      }
+      if (kind === 'member' && route === 'GET ' + managed + '/access') {
+        return retry
+          ? Response.json({ ...access, members: [...access.members, member] })
+          : unavailable();
+      }
+      if (kind === 'key' && route === 'GET /me/ssh-keys') {
+        return retry ? Response.json({ items: [sshKey] }) : unavailable();
+      }
+    });
+    const client = page();
+    await screen.findByText(admin.actorId);
+    click(kind === 'key' ? 'Account' : 'Manage spaces');
+    await screen.findByLabelText(kind === 'key' ? 'SSH public key' : 'Space name');
+    if (kind === 'team') {
+      act(() => client.change({ kind: 'team', name: createdTeam.name }));
+    } else if (kind === 'member') {
+      act(() => client.change({ kind: 'member', login: member.login }));
+    } else {
+      act(() => client.change({ kind: 'key', publicKey: 'ssh-ed25519 example' }));
+    }
+    await screen.findByRole('button', { name: 'Retry' });
+    const message =
+      kind === 'team'
+        ? 'Shared space created.'
+        : kind === 'member'
+          ? 'Member added.'
+          : 'SSH key registered.';
+    await screen.findAllByText(
+      message + ' Could not refresh the list. Retry to see current access.',
+    );
+    expect(screen.queryByText(/could not be confirmed/)).toBeNull();
+    retry = true;
+    click('Retry');
+    await screen.findAllByText(message);
+    if (kind === 'team') {
+      expect(client.snapshot()).toMatchObject({ pane: { selected: { team: createdTeam } } });
+    } else if (kind === 'member') {
+      await screen.findByText(member.login);
+    } else {
+      await screen.findByText(sshKey.fingerprint);
+    }
+    expect(calls.filter(({ route }) => route.startsWith('POST'))).toHaveLength(1);
+  },
+);
+
+it.each(['1', '60'])('does not assume a fixed delay for Retry-After %s', async (delay) => {
+  serve((route) => {
+    if (route === 'GET /session') {
+      return unverified();
+    }
+    if (route === 'POST /session') {
+      return Response.json(
+        { error: 'rate_limited' },
+        { status: 429, headers: { 'Retry-After': delay } },
+      );
+    }
+  });
+  const client = page();
+  await screen.findByLabelText('Login');
+  act(() => client.changeCookie({ kind: 'login', login: admin.login, password }));
+  await screen.findAllByText('Too many requests. Try again later.');
 });

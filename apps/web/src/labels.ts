@@ -1,19 +1,33 @@
-// Accessible names collapse runs of spaces, and a name can contain the
-// separator between a token and its space. Compare the complete labels.
+// Compare complete labels as read aloud, including the scope of each action.
+const accessibleName = (text: string) => text.replace(/ {2,}/g, ' ');
+
 export function distinctLabels<T extends { id: string }>(
   items: T[],
   describe: (item: T) => string,
   identify: (item: T) => string = (item) => item.id,
 ) {
-  const counts = new Map<string, number>();
-  const rows = items.map((item) => {
-    const text = describe(item);
-    const key = text.replace(/ {2,}/g, ' ');
-    counts.set(key, (counts.get(key) ?? 0) + 1);
-    return { item, text, key };
-  });
-  return rows.map(({ item, text, key }) => {
-    const duplicate = counts.get(key) !== 1;
-    return { item, duplicate, label: duplicate ? text + ' · ' + identify(item) : text };
-  });
+  const rows = items.map((item) => ({ item, label: describe(item), duplicate: false }));
+  const names = new Map<string, (typeof rows)[number]>();
+  for (const row of rows) {
+    const key = accessibleName(row.label);
+    const previous = names.get(key);
+    if (previous) {
+      previous.duplicate = true;
+      row.duplicate = true;
+    }
+    names.set(key, row);
+  }
+
+  // Distinct IDs give distinct suffixes, but a user can name a third item
+  // after a suffixed label. Follow those collisions, visiting each row once.
+  const collisions = rows.filter((row) => row.duplicate);
+  for (const row of collisions) {
+    row.label += ' · ' + identify(row.item);
+    const other = names.get(accessibleName(row.label));
+    if (other && !other.duplicate) {
+      other.duplicate = true;
+      collisions.push(other);
+    }
+  }
+  return rows;
 }

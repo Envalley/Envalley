@@ -47,22 +47,22 @@ async fn each_private_route_advertises_its_methods_and_challenges_anonymous_read
     hub.shutdown().await.unwrap();
 }
 
+struct Interrupted;
+
+impl hyper::body::Body for Interrupted {
+    type Data = hyper::body::Bytes;
+    type Error = std::io::Error;
+
+    fn poll_frame(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<std::io::Result<hyper::body::Frame<Self::Data>>>> {
+        std::task::Poll::Ready(Some(Err(std::io::ErrorKind::UnexpectedEof.into())))
+    }
+}
+
 #[tokio::test]
 async fn invalid_json_is_rejected_before_changing_state() {
-    struct Interrupted;
-
-    impl hyper::body::Body for Interrupted {
-        type Data = hyper::body::Bytes;
-        type Error = std::io::Error;
-
-        fn poll_frame(
-            self: std::pin::Pin<&mut Self>,
-            _: &mut std::task::Context<'_>,
-        ) -> std::task::Poll<Option<std::io::Result<hyper::body::Frame<Self::Data>>>> {
-            std::task::Poll::Ready(Some(Err(std::io::ErrorKind::UnexpectedEof.into())))
-        }
-    }
-
     let store = Installation::new();
     let hub = store.start();
     let admin = Client::new(&hub).login("admin", &store.password).await;
@@ -107,6 +107,63 @@ async fn invalid_json_is_rejected_before_changing_state() {
     admin.send(broken, 400).await;
     assert!(admin.get(path).await == json!({"items":[]}));
     admin.send(padded(16 * 1024), 201).await;
+    hub.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn guest_writes_require_one_matching_store_before_reading_the_body() {
+    let previous = Installation::new();
+    let old_hub = previous.start();
+    let stale = Client::new(&old_hub);
+    old_hub.shutdown().await.unwrap();
+
+    let store = Installation::new();
+    let hub = store.start();
+    let visitor = Client::new(&hub);
+    assert!(stale.store_id != visitor.store_id);
+    let admin = visitor.login("admin", &store.password).await;
+    let team = admin.team("Example").await;
+    let invitation = admin.invite(&team, "member", 1).await;
+    let before = admin.access(&team).await;
+    let password = secret();
+    let accept = json!({"token":invite_code(&invitation),"password":password});
+    for (path, data) in [
+        (
+            "/session",
+            json!({"login":"admin","password":store.password}),
+        ),
+        ("/invitations/accept", accept.clone()),
+    ] {
+        let make = || visitor.request("POST", path, data.clone());
+        let mut missing = make();
+        missing.headers_mut().remove(STORE);
+        let mut duplicate = make();
+        let expected = duplicate.headers()[STORE].clone();
+        duplicate.headers_mut().append(STORE, expected);
+        let mut combined = make();
+        let ids = format!("{}, {}", visitor.store_id, stale.store_id);
+        combined.headers_mut().insert(STORE, ids.parse().unwrap());
+        let mut malformed = make();
+        malformed
+            .headers_mut()
+            .insert(STORE, header::HeaderValue::from_bytes(b"\x80").unwrap());
+        let wrong = stale.request("POST", path, data.clone());
+        let mut broken = stale.request("POST", &format!("{path}?a=1"), data);
+        *broken.body_mut() = Body::new(Interrupted);
+        for req in [missing, duplicate, combined, malformed, wrong, broken] {
+            assert!(visitor.send(req, 403).await.1["error"] == "forbidden");
+        }
+    }
+    assert!(admin.access(&team).await == before);
+    assert_eq!(
+        hub.access
+            .call(false, |owner| Ok(owner.sessions.len()))
+            .await,
+        Ok(1)
+    );
+    let accepted = visitor.create("/invitations/accept", accept).await;
+    assert!(accepted["login"] == "member" && accepted["spaceId"] == team);
+    visitor.login("member", &password).await;
     hub.shutdown().await.unwrap();
 }
 

@@ -124,6 +124,7 @@ paths:
       parameters:
         - { $ref: '#/components/parameters/Origin' }
         - { $ref: '#/components/parameters/WebRequest' }
+        - { $ref: '#/components/parameters/ExpectedStore' }
       requestBody:
         required: true
         content:
@@ -188,6 +189,7 @@ paths:
       parameters:
         - { $ref: '#/components/parameters/Origin' }
         - { $ref: '#/components/parameters/WebRequest' }
+        - { $ref: '#/components/parameters/ExpectedStore' }
       requestBody:
         required: true
         content:
@@ -881,6 +883,15 @@ components:
       required: true
       description: Required even on sign-in and invitation acceptance.
       schema: { type: string, const: '1' }
+    ExpectedStore:
+      name: X-Envalley-Store
+      in: header
+      required: true
+      description: |
+        Send the storeId observed via GET /status when preparing the form.
+        If missing, repeated or different from this installation, the Hub
+        returns 403 forbidden before processing the body.
+      schema: { $ref: '#/components/schemas/Id' }
     SpaceId:
       name: spaceId
       in: path

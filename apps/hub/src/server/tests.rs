@@ -48,20 +48,15 @@ async fn stalled_response_releases_the_connection_while_serving() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let control = rustix::io::dup(&listener).unwrap();
+    let (started, ready) = tokio::sync::oneshot::channel();
     let (stop, closed) = tokio::sync::oneshot::channel();
     let routes = router(&hub).route("/large", get(large_response));
-    let task = tokio::spawn(super::serve(listener, routes, hub, async {
-        closed.await.unwrap()
-    }));
-    // The first exchange proves that the accept loop has started.
-    let mut health = TcpStream::connect(address).await.unwrap();
-    health
-        .write_all(b"GET /api/status HTTP/1.1\r\nHost: localhost:9000\r\nConnection: close\r\n\r\n")
-        .await
-        .unwrap();
-    let mut response = Vec::new();
-    health.read_to_end(&mut response).await.unwrap();
-    assert!(response.starts_with(b"HTTP/1.1 200"));
+    let stopping = async move {
+        started.send(()).unwrap();
+        closed.await.unwrap();
+    };
+    let task = tokio::spawn(super::serve_with_limit(listener, routes, hub, stopping, 1));
+    ready.await.unwrap();
     assert_eq!(tcp_user_timeout(&control).unwrap(), 30_000);
     // Shorten the actual listener setting before opening the stalled reader.
     set_tcp_user_timeout(&control, 400).unwrap();
@@ -72,8 +67,19 @@ async fn stalled_response_releases_the_connection_while_serving() {
         .await
         .unwrap();
     client.read_exact(&mut [0; 16]).await.unwrap();
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    // A surviving connection would still need five seconds to drain.
+    // The stalled response occupies the only slot. A queued connection
+    // can complete its handshake, but needs that slot to receive a reply.
+    let mut health = TcpStream::connect(address).await.unwrap();
+    health
+        .write_all(b"GET /api/status HTTP/1.1\r\nHost: localhost:9000\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut response = Vec::new();
+    timeout(Duration::from_secs(3), health.read_to_end(&mut response))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(response.starts_with(b"HTTP/1.1 200"));
     stop.send(()).unwrap();
     timeout(Duration::from_secs(2), task)
         .await
@@ -126,7 +132,7 @@ async fn server() {
 }
 
 // Submit a change on another socket and leave the owner at its commit barrier.
-fn create_team(address: SocketAddr, password: &str) -> TcpStream {
+fn create_team(address: SocketAddr, store_id: &str, password: &str) -> TcpStream {
     let post = |path: &str, headers: &str, data: &str| {
         let mut socket = TcpStream::connect_timeout(&address, Duration::from_secs(2)).unwrap();
         socket
@@ -145,9 +151,13 @@ fn create_team(address: SocketAddr, password: &str) -> TcpStream {
     };
     let body = serde_json::json!({"login":"admin","password":password});
     let mut reply = String::new();
-    post("session", "", &body.to_string())
-        .read_to_string(&mut reply)
-        .unwrap();
+    post(
+        "session",
+        &format!("X-Envalley-Store: {store_id}\r\n"),
+        &body.to_string(),
+    )
+    .read_to_string(&mut reply)
+    .unwrap();
     assert!(reply.starts_with("HTTP/1.1 200"));
     let (headers, body) = reply.split_once("\r\n\r\n").unwrap();
     let cookie = headers
@@ -193,6 +203,7 @@ async fn termination_drains_ready_responses_and_cuts_off_stalled_connections() {
         let mut process = Process::spawn(&mut command);
         let address = process.address();
         let status = support::status(address);
+        let store_id = status["storeId"].as_str().unwrap();
         let mut socket = match mode {
             "slow" => {
                 let socket = support::request(address, "/slow");
@@ -201,7 +212,14 @@ async fn termination_drains_ready_responses_and_cuts_off_stalled_connections() {
             }
             "read" => {
                 let mut socket = TcpStream::connect(address).unwrap();
-                socket.write_all(b"POST /api/session HTTP/1.1\r\nHost: localhost:9000\r\nOrigin: http://localhost:9000\r\nX-Envalley-Request: 1\r\nContent-Type: application/json\r\nContent-Length: 1024\r\n\r\n{").unwrap();
+                write!(
+                    socket,
+                    "POST /api/session HTTP/1.1\r\nHost: localhost:9000\r\n\
+                     Origin: http://localhost:9000\r\nX-Envalley-Request: 1\r\n\
+                     X-Envalley-Store: {store_id}\r\nContent-Type: application/json\r\n\
+                     Content-Length: 1024\r\n\r\n{{"
+                )
+                .unwrap();
                 process.after("Reading request");
                 socket
             }
@@ -212,7 +230,7 @@ async fn termination_drains_ready_responses_and_cuts_off_stalled_connections() {
             }
         };
         if mode == "read" {
-            let change = create_team(address, &password);
+            let change = create_team(address, store_id, &password);
             process.after("Before commit");
             drop(change);
         }

@@ -1,6 +1,7 @@
 import {
   check,
   HubError,
+  stale,
   type Account,
   type Access,
   type Space,
@@ -45,19 +46,41 @@ export interface Disclosure {
 }
 
 export type Outcome =
-  | { kind: 'select'; id: string }
   | { kind: 'issued'; reveal: (pane: Pane) => Disclosure | null }
-  | { kind: 'done' };
+  | { kind: 'done'; message: string; teamId?: string };
+
+// A failed refresh must still report the IDs from the list that succeeded.
+export class IncompleteAccount extends Error {
+  constructor(
+    cause: unknown,
+    readonly resource: 'tokens' | 'ssh-keys',
+    readonly items: { id: string }[],
+  ) {
+    super('Could not refresh account', { cause });
+  }
+}
 
 export async function load(api: Account, selection: Selection): Promise<Workspace> {
   const { items: spaces } = await api.read('/spaces', check.spaces);
   switch (selection.kind) {
     case 'account': {
-      const [keys, tokens] = await Promise.all([
+      const [keys, tokens] = await Promise.allSettled([
         api.read('/me/ssh-keys', check.keys),
         api.read('/me/tokens', check.tokens),
       ]);
-      return { spaces, pane: { kind: 'account', keys: keys.items, tokens: tokens.items } };
+      if (keys.status === 'rejected') {
+        if (tokens.status === 'fulfilled') {
+          throw new IncompleteAccount(keys.reason, 'tokens', tokens.value.items);
+        }
+        throw stale(tokens.reason) ? tokens.reason : keys.reason;
+      }
+      if (tokens.status === 'rejected') {
+        throw new IncompleteAccount(tokens.reason, 'ssh-keys', keys.value.items);
+      }
+      return {
+        spaces,
+        pane: { kind: 'account', keys: keys.value.items, tokens: tokens.value.items },
+      };
     }
     case 'manage': {
       const { items: teams } = await api.read('/admin/spaces', check.teams);
@@ -144,14 +167,14 @@ export async function perform(api: Account, pane: Pane, action: Action): Promise
   switch (action.kind) {
     case 'remove':
       await api.revoke(removalPath(pane, action));
-      return { kind: 'done' };
+      return { kind: 'done', message: 'Access removed.' };
     case 'team': {
       const team = await api.create('/admin/spaces', { name: action.name }, check.team);
-      return { kind: 'select', id: team.id };
+      return { kind: 'done', message: 'Shared space created.', teamId: team.id };
     }
     case 'key':
       await api.create('/me/ssh-keys', { publicKey: action.publicKey }, check.key);
-      return { kind: 'done' };
+      return { kind: 'done', message: 'SSH key registered.' };
     case 'token': {
       if (pane.kind !== 'space') {
         throw new Error('Choose a space');
@@ -184,7 +207,7 @@ export async function perform(api: Account, pane: Pane, action: Action): Promise
       const root = '/admin/spaces/' + team.id;
       if (action.kind === 'member') {
         await api.create(root + '/members', { login: action.login, revision }, check.member);
-        return { kind: 'done' };
+        return { kind: 'done', message: 'Member added.' };
       }
       if (action.kind === 'invitation') {
         const issued = await api.create(

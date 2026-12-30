@@ -107,6 +107,10 @@ export class HubError extends Error {
   }
 }
 
+export function stale(error: unknown) {
+  return error instanceof HubError && (error.status === 401 || error.code === 'stale_session');
+}
+
 async function parse(response: Response): Promise<unknown> {
   const type = response.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase();
   if (type !== 'application/json') {
@@ -139,15 +143,19 @@ export async function getStatus(signal: AbortSignal) {
 interface Options {
   method?: 'GET' | 'POST' | 'PUT' | 'DELETE';
   session?: Session;
+  storeId?: string;
   signal?: AbortSignal;
   body?: object;
 }
 
-async function request(path: string, { method = 'GET', signal, session, body }: Options) {
+async function request(path: string, { method = 'GET', signal, session, storeId, body }: Options) {
   signal?.throwIfAborted();
   const headers: Record<string, string> = { Accept: 'application/json' };
   if (session) {
     headers['X-CSRF-Token'] = session.csrfToken;
+  }
+  if (storeId) {
+    headers['X-Envalley-Store'] = storeId;
   }
   if (method !== 'GET') {
     headers['X-Envalley-Request'] = '1';
@@ -204,9 +212,9 @@ export async function getSession(signal: AbortSignal): Promise<LiveSession | nul
   }
 }
 
-export async function signIn(login: string, password: string) {
+export async function signIn(login: string, password: string, storeId: string) {
   return json(
-    await request('/session', { method: 'POST', body: { login, password } }),
+    await request('/session', { method: 'POST', storeId, body: { login, password } }),
     200,
     session,
   );
@@ -220,9 +228,19 @@ export function changePassword(session: Session, currentPassword: string, newPas
   return change('/me/password', { method: 'PUT', session, body: { currentPassword, newPassword } });
 }
 
-export async function accept(token: string, password: string, signal: AbortSignal) {
+export async function accept(
+  token: string,
+  password: string,
+  storeId: string,
+  signal: AbortSignal,
+) {
   return json(
-    await request('/invitations/accept', { method: 'POST', body: { token, password }, signal }),
+    await request('/invitations/accept', {
+      method: 'POST',
+      storeId,
+      body: { token, password },
+      signal,
+    }),
     201,
     accepted,
   );

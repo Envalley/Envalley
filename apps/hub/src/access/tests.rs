@@ -22,6 +22,7 @@ mod streams;
 const ORIGIN: &str = "http://localhost:9000";
 const CSRF: &str = "x-csrf-token";
 const MARKER: &str = "x-envalley-request";
+const STORE: &str = "x-envalley-store";
 
 fn secret() -> String {
     let mut bytes = [0; 32];
@@ -95,6 +96,7 @@ impl Installation {
 #[derive(Clone)]
 struct Client {
     app: Router,
+    store_id: String,
     cookie_name: String,
     headers: HeaderMap,
 }
@@ -103,6 +105,7 @@ impl Client {
     fn new(hub: &Hub) -> Self {
         Self {
             app: router(hub),
+            store_id: hub.status().store_id.clone(),
             cookie_name: format!("__Host-envalley-{}", hub.status().store_id),
             headers: HeaderMap::new(),
         }
@@ -129,6 +132,14 @@ impl Client {
         request.headers_mut().unwrap().extend(self.headers.clone());
         if !matches!(method, "GET" | "HEAD") {
             request = request.header(header::ORIGIN, ORIGIN).header(MARKER, "1");
+        }
+        if method == "POST"
+            && matches!(
+                path.split('?').next(),
+                Some("/session" | "/invitations/accept")
+            )
+        {
+            request = request.header(STORE, self.store_id.as_str());
         }
         if data.is_null() {
             request.body(Body::empty()).unwrap()

@@ -44,6 +44,16 @@ pub async fn serve(
     hub: Hub,
     stop: impl Future<Output = ()>,
 ) -> Result<()> {
+    serve_with_limit(listener, routes, hub, stop, MAX_CONNECTIONS).await
+}
+
+async fn serve_with_limit(
+    listener: TcpListener,
+    routes: Router,
+    hub: Hub,
+    stop: impl Future<Output = ()>,
+    limit: usize,
+) -> Result<()> {
     // Accepted sockets inherit the Linux limit on unacknowledged or
     // zero-window writes. An idle database decision has no such deadline.
     rustix::net::sockopt::set_tcp_user_timeout(&listener, 30_000)?;
@@ -66,7 +76,7 @@ pub async fn serve(
                     sleep_until(deadline).await;
                 }
                 listener.accept().await
-            }, if connections.len() < MAX_CONNECTIONS => match accepted {
+            }, if connections.len() < limit => match accepted {
                 Ok((stream, _)) => {
                     retry_at = None;
                     connections.spawn(handle_connection(stream, routes.clone(), closing.subscribe()));

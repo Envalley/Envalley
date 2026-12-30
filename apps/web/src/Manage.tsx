@@ -1,20 +1,28 @@
 import { field } from './fields.js';
 import { distinctLabels } from './labels.js';
 import { Button, Text } from '@docouno/unica';
-import type { Access, Team } from './api.js';
+import type { Access } from './api.js';
 import type { Client } from './client.js';
 import { Create, Item, Section, When } from './Controls.js';
 import { LoginField } from './SignIn.js';
 import type { Pane } from './access.js';
 
-function TeamAccess({ client, team, access }: { client: Client; team: Team; access: Access }) {
+function TeamAccess({
+  client,
+  teamLabel,
+  access,
+}: {
+  client: Client;
+  teamLabel: string;
+  access: Access;
+}) {
   return (
     <>
       <Section
         title="Members"
         detail={
           <>
-            Everyone in <bdi>{team.name}</bdi> can use its shared resources. Removing someone also
+            Everyone in <bdi>{teamLabel}</bdi> can use its shared resources. Removing someone also
             revokes their tokens for this space.
           </>
         }
@@ -54,7 +62,7 @@ function TeamAccess({ client, team, access }: { client: Client; team: Team; acce
             <Item
               key={membershipId}
               action="Remove"
-              label={'Remove ' + login + ' from ' + team.name}
+              label={'Remove ' + login + ' from ' + teamLabel}
               onClick={() =>
                 client.change({ kind: 'remove', resource: 'members', id: membershipId })
               }
@@ -90,7 +98,7 @@ function TeamAccess({ client, team, access }: { client: Client; team: Team; acce
         title="Automation"
         detail={
           <>
-            Give a service its own API identity in <bdi>{team.name}</bdi>. Its access continues if
+            Give a service its own API identity in <bdi>{teamLabel}</bdi>. Its access continues if
             you leave.
           </>
         }
@@ -99,7 +107,7 @@ function TeamAccess({ client, team, access }: { client: Client; team: Team; acce
         <ul className="entries">
           {distinctLabels(
             access.automations,
-            ({ name }) => 'Revoke automation ' + name + ' in ' + team.name,
+            ({ name }) => 'Revoke automation ' + name + ' in ' + teamLabel,
             ({ actorId }) => actorId,
           ).map(({ item: { actorId, name, createdAt }, label }) => (
             <Item
@@ -132,6 +140,8 @@ export function Manage({
   pane: Extract<Pane, { kind: 'manage' }>;
   busy: boolean;
 }) {
+  const choices = distinctLabels(pane.teams, (team) => team.name);
+  const selected = choices.find(({ item }) => item.id === pane.selected?.team.id);
   return (
     <>
       <Section title="Shared spaces" detail="You can manage these spaces even without membership.">
@@ -140,7 +150,7 @@ export function Manage({
         </fieldset>
         {pane.teams.length > 0 && (
           <nav aria-label="Shared spaces" className="actions">
-            {distinctLabels(pane.teams, (team) => team.name).map(({ item: { id }, label }) => (
+            {choices.map(({ item: { id }, label }) => (
               <Button
                 key={id}
                 variant="secondary"
@@ -156,7 +166,12 @@ export function Manage({
       </Section>
       {pane.selected ? (
         <fieldset className="stack" disabled={busy} aria-busy={busy}>
-          <TeamAccess key={pane.selected.team.id} client={client} {...pane.selected} />
+          <TeamAccess
+            key={pane.selected.team.id}
+            client={client}
+            teamLabel={selected?.label ?? pane.selected.team.name}
+            access={pane.selected.access}
+          />
         </fieldset>
       ) : (
         busy && <Text role="status">Loading members…</Text>

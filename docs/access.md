@@ -95,6 +95,11 @@ a host-only `Secure`, `HttpOnly`, `SameSite=Lax` cookie named
 to establish the current context. Send `X-CSRF-Token` with that cookie on
 other private reads and session changes. All writes, including sign-in and
 accepting an invitation, require the exact `Origin` and `X-Envalley-Request: 1`.
+For sign-in and invitation acceptance, also send `X-Envalley-Store` once
+with the `storeId` from the form's `GET /api/status` response. A missing,
+repeated or mismatched ID gives `403 forbidden`. If the installation changed,
+review its identity before submitting a fresh form.
+
 Send JSON objects up to 16 KiB on POST and PUT. Do not send request bodies
 on other methods. Complete the body within 30 seconds. Keep the clock on
 the proxy synchronized with the Hub and preserve the Hub's `Date` header.
