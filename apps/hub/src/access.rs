@@ -36,18 +36,19 @@ use self::{
     passwords::Limits,
 };
 
-enum Revoke {
-    Member(String),
-    Credential(Method, String),
-    Sessions(String),
+#[derive(Clone, Copy)]
+enum Revoke<'a> {
+    Member(&'a str),
+    Credential(Method, &'a str),
+    Sessions(&'a str),
 }
 
-impl Revoke {
-    fn matches(&self, user: &Identity, grant: &str) -> bool {
+impl Revoke<'_> {
+    fn matches(self, user: &Identity, grant: &str) -> bool {
         match self {
             Self::Member(id) => user.method != Method::Automation && id == grant,
-            Self::Credential(method, id) => *method == user.method && *id == user.credential,
-            Self::Sessions(actor) => user.method == Method::Session && *actor == user.actor,
+            Self::Credential(method, id) => method == user.method && id == user.credential,
+            Self::Sessions(actor) => user.method == Method::Session && actor == user.actor,
         }
     }
 }
@@ -65,6 +66,8 @@ struct Owner {
     failed: bool,
     #[cfg(test)]
     opening_pause: Option<tests::Pause>,
+    #[cfg(test)]
+    commit_pause: Option<tests::Pause>,
     #[cfg(test)]
     lose_commit_result: bool,
 }
@@ -90,6 +93,8 @@ impl Owner {
             failed: false,
             #[cfg(test)]
             opening_pause: None,
+            #[cfg(test)]
+            commit_pause: None,
             #[cfg(test)]
             lose_commit_result: false,
         }
@@ -139,14 +144,12 @@ impl Owner {
     fn transact<T>(
         &mut self,
         mut event: Event,
-        decide: impl FnOnce(&Self, &mut Event, &mut Option<Revoke>) -> Result<T>,
+        decide: impl FnOnce(&Self, &mut Event) -> Result<T>,
     ) -> Result<T> {
-        let mut revoke = None;
-        let mut uncertain = false;
         let outcome = (|| {
             let tx = self.db.unchecked_transaction()?;
             self.check_installation()?;
-            let result = decide(self, &mut event, &mut revoke)?;
+            let result = decide(self, &mut event)?;
             // Capture this before appending the event. An audit-only
             // transaction cannot leave durable permissions in doubt.
             let changed =
@@ -154,34 +157,33 @@ impl Owner {
             self.record(&event)?;
             #[cfg(test)]
             if changed {
+                if let Some(pause) = self.commit_pause.take() {
+                    pause.wait();
+                }
                 crate::pause_at("Before commit");
             }
             let committed = tx.commit().is_ok();
             #[cfg(test)]
-            let committed = committed && !(changed && self.lose_commit_result);
-            if !committed {
-                audit_failure();
-                uncertain = changed;
-                return Err(UNAVAILABLE);
-            }
+            let committed = committed && !self.lose_commit_result;
             #[cfg(test)]
-            if changed {
+            if changed && committed {
                 crate::pause_at("Committed");
             }
-            Ok(result)
+            Ok((result, changed, committed))
         })();
-        // On an uncertain commit, serve nothing else until a verified reopen.
-        self.failed |= uncertain || !self.db.is_autocommit();
-        if let Some(revoke) = revoke {
-            if let Revoke::Sessions(actor) = &revoke {
-                self.sessions.retain(|_, s| s.identity.actor != *actor);
-            }
-            self.channels.revoke(&revoke, "revoked");
-        }
-        if self.failed {
+        if !self.db.is_autocommit() {
+            self.failed = true;
             return Err(UNAVAILABLE);
         }
-        outcome.map_err(|error| self.deny(event, error))
+        let (result, changed, committed) = outcome.map_err(|error| self.deny(event, error))?;
+        // A lost commit result may already have persisted the decision. Never
+        // append a contradictory denial or serve with uncertain permissions.
+        if !committed {
+            audit_failure();
+            self.failed |= changed;
+            return Err(UNAVAILABLE);
+        }
+        Ok(result)
     }
 
     fn logout(&mut self, credentials: Credentials, mut event: Event) -> Result<Response> {
@@ -196,10 +198,8 @@ impl Owner {
             return Err(self.deny(event, FORBIDDEN));
         };
         self.sessions.remove(&hash);
-        self.channels.revoke(
-            &Revoke::Credential(Method::Session, user.credential),
-            "revoked",
-        );
+        self.channels
+            .revoke(Revoke::Credential(Method::Session, &user.credential));
         let _ = self.record(&event);
         Ok(Response::SignedOut)
     }
@@ -213,7 +213,7 @@ impl Owner {
         if matches!(command, Command::SignOut) {
             return self.logout(credentials, event);
         }
-        self.transact(event, |owner, event, revoke| {
+        self.transact(event, |owner, event| {
             let user =
                 owner.authenticate(&credentials, event, matches!(command, Command::Session))?;
             if !command.accepts_bearer() && user.method != Method::Session {
@@ -237,16 +237,14 @@ impl Owner {
                 Command::Spaces => spaces::list(&owner.db, &user),
                 Command::Read(space) => spaces::read(&owner.db, &user, &space, event),
                 Command::Teams | Command::Create(_) | Command::Team(_, _) => {
-                    spaces::manage(owner, &user, command, event, revoke, now)
+                    spaces::manage(owner, &user, command, event, now)
                 }
                 Command::Keys
                 | Command::Register(_)
                 | Command::RemoveKey(_)
                 | Command::Tokens
                 | Command::Issue(_)
-                | Command::Revoke(_) => {
-                    credentials::manage(&owner.db, &user, command, event, revoke, now)
-                }
+                | Command::Revoke(_) => credentials::manage(owner, &user, command, event, now),
                 _ => Err(BAD_REQUEST),
             }
         })

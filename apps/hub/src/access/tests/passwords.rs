@@ -494,3 +494,53 @@ async fn invitation_is_consumed_only_once_and_rechecked_after_computation() {
         [],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?,r.get::<_,i64>(3)?))).unwrap();
     assert_eq!(counts, (2, 4, 1, 0));
 }
+
+#[tokio::test]
+async fn lost_audit_commit_acknowledgement_never_records_a_second_decision() {
+    let store = Installation::new();
+    let hub = store.start();
+    let visitor = Client::new(&hub);
+    let user = visitor.login("admin", &store.password).await;
+    let before: i64 = hub
+        .access
+        .call(false, |owner| {
+            owner.lose_commit_result = true;
+            Ok(owner
+                .db
+                .query_one("SELECT max(sequence) FROM access_events", [], |row| {
+                    row.get(0)
+                })?)
+        })
+        .await
+        .unwrap();
+
+    user.call("GET", "/me", Value::Null, 503).await;
+    visitor
+        .call("POST", "/session", login("admin", &store.password), 503)
+        .await;
+    hub.access
+        .call(false, move |owner| {
+            owner.lose_commit_result = false;
+            assert_eq!(owner.sessions.len(), 1);
+            let mut query = owner.db.prepare(
+                "SELECT action,result FROM access_events WHERE sequence > ? ORDER BY sequence",
+            )?;
+            let outcomes = query
+                .query_map([before], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            assert_eq!(
+                outcomes,
+                [
+                    ("get_actor".to_owned(), "allowed".to_owned()),
+                    ("sign_in".to_owned(), "allowed".to_owned())
+                ]
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+    user.get("/session").await;
+    hub.shutdown().await.unwrap();
+}

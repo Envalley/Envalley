@@ -129,7 +129,6 @@ pub(super) fn manage(
     user: &Identity,
     command: Command,
     event: &mut Event,
-    revoke: &mut Option<Revoke>,
     now: i64,
 ) -> Result<Response> {
     let db = &owner.db;
@@ -193,7 +192,7 @@ pub(super) fn manage(
             if expected.is_some_and(|r| r != revision) {
                 return Err(Error::new(409, "stale_access"));
             }
-            let result = change(owner, &team, operation, event, revoke, now)?;
+            let result = change(owner, &team, operation, event, now)?;
             bump(db, &team)?;
             Ok(result)
         }
@@ -245,7 +244,6 @@ fn change(
     team: &str,
     operation: Team,
     event: &mut Event,
-    revoke: &mut Option<Revoke>,
     now: i64,
 ) -> Result<Response> {
     let db = &owner.db;
@@ -287,7 +285,7 @@ fn change(
             event.subject = Some(actor);
             event.target = Some(membership.clone());
             event.grant = Some(membership.clone());
-            *revoke = Some(Revoke::Member(membership.clone()));
+            owner.channels.revoke(Revoke::Member(&membership));
             changed(db.execute(
                 "UPDATE memberships SET revoked_at=? WHERE id=? AND revoked_at IS NULL",
                 params![now, membership],
@@ -373,7 +371,9 @@ fn change(
                 .ok_or(NOT_FOUND)?;
             event.subject = Some(actor);
             event.target = Some(token.clone());
-            *revoke = Some(Revoke::Credential(Method::Automation, token.clone()));
+            owner
+                .channels
+                .revoke(Revoke::Credential(Method::Automation, &token));
             changed(db.execute(
                 "UPDATE automations SET revoked_at=? WHERE id=? AND revoked_at IS NULL",
                 params![now, token],

@@ -163,6 +163,7 @@ impl Gate {
                 return Ok(());
             }
             while !remaining.is_empty() {
+                tokio::task::consume_budget().await;
                 let n =
                     poll_fn(|cx| self.poll(1 - source, |stream| stream.poll_write(cx, remaining)))
                         .await?;
@@ -268,10 +269,12 @@ impl Registry {
             .is_some_and(|registered| Arc::ptr_eq(registered, gate))
     }
 
-    pub fn revoke(&self, revocation: &Revoke, reason: &'static str) {
+    // Stop local handoff as soon as the owner resolves the exact grant.
+    // Even a rolled-back revocation requires a new opening decision.
+    pub fn revoke(&self, revocation: Revoke<'_>) {
         for entry in self.0.lock().unwrap().entries.values() {
             if revocation.matches(&entry.binding.user, &entry.binding.grant) {
-                entry.stop(reason);
+                entry.stop("revoked");
             }
         }
     }

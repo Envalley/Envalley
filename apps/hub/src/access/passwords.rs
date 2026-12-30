@@ -313,24 +313,32 @@ impl Owner {
     ) -> Result<Response> {
         match proof {
             Verified::Login(version) => self.sign_in(credentials, event, version),
-            Verified::Change(version, hash) => self.transact(event, |owner, event, revoke| {
-                let user = owner.authenticate(&credentials, event, false)?;
-                if user.actor != version.actor || user.method != Method::Session {
-                    return Err(UNAUTHENTICATED);
-                }
-                let changed = owner.db.execute(
-                    "UPDATE accounts SET phc=?, revision=revision+1
+            Verified::Change(version, hash) => {
+                let mut revoked = None;
+                let response = self.transact(event, |owner, event| {
+                    let user = owner.authenticate(&credentials, event, false)?;
+                    if user.actor != version.actor || user.method != Method::Session {
+                        return Err(UNAUTHENTICATED);
+                    }
+                    let changed = owner.db.execute(
+                        "UPDATE accounts SET phc=?, revision=revision+1
                      WHERE actor_id=? AND revision=?",
-                    params![hash, user.actor, version.revision],
-                )?;
-                if changed != 1 {
-                    return Err(UNAUTHENTICATED);
+                        params![hash, user.actor, version.revision],
+                    )?;
+                    if changed != 1 {
+                        return Err(UNAUTHENTICATED);
+                    }
+                    event.subject = Some(user.actor.clone());
+                    owner.channels.revoke(Revoke::Sessions(&user.actor));
+                    revoked = Some(user.actor);
+                    Ok(Response::SignedOut)
+                });
+                if let Some(actor) = revoked {
+                    self.sessions.retain(|_, s| s.identity.actor != actor);
                 }
-                event.subject = Some(user.actor.clone());
-                *revoke = Some(Revoke::Sessions(user.actor));
-                Ok(Response::SignedOut)
-            }),
-            Verified::Accept(invite, hash) => self.transact(event, |owner, event, _| {
+                response
+            }
+            Verified::Accept(invite, hash) => self.transact(event, |owner, event| {
                 owner.logged_out(&credentials, event)?;
                 let db = &owner.db;
                 let now = owner.clock.read().utc;
@@ -368,7 +376,7 @@ impl Owner {
         event: Event,
         version: AccountVersion,
     ) -> Result<Response> {
-        let (hash, session, response) = self.transact(event, |owner, event, _| {
+        let (hash, session, response) = self.transact(event, |owner, event| {
             if owner.channels.stopping() {
                 return Err(UNAVAILABLE);
             }

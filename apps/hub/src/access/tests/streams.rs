@@ -949,6 +949,7 @@ async fn pending_timeout_target_replacement_and_idle_expiry() {
         })
         .await
         .unwrap();
+    assert!(outdated.is_stopped());
     old.closed().await;
     refused(&hub, outdated, &target, NOT_FOUND).await;
     target.version += 1;
@@ -1337,5 +1338,112 @@ async fn uncertain_commit_stops_the_owner_and_leaves_one_durable_outcome() {
         .await
         .get(&format!("/spaces/{team}"))
         .await;
+    hub.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn revocation_stops_late_and_live_handoffs_before_commit() {
+    let store = Installation::new();
+    let hub = store.start();
+    let visitor = Client::new(&hub);
+    let user = visitor.login("admin", &store.password).await;
+    let team = user.team("Team").await;
+    let target = object(&hub, &team).await;
+    let space = user.get(&format!("/spaces/{team}")).await;
+    let token = user.issue(&space, "CLI").await;
+    let bearer = visitor.bearer(field(&token, "token"));
+    let mut control = link(&hub, &user, &target).await;
+    let live = link(&hub, &bearer, &target).await;
+    let ticket = pending(&hub, &bearer, &target).await.unwrap();
+    let (ends, peers) = endpoints();
+    let resume = pause(&hub).await;
+    let opening = enqueue(ticket.activate(&hub.access, target, ends));
+    resume.send(()).unwrap();
+
+    // This ordinary command runs after the opening reply was sent. Leave
+    // that reply unread until the owner is about to commit the revocation.
+    let (ready, point) = oneshot::channel();
+    let (release, resume) = std::sync::mpsc::channel();
+    hub.access
+        .call(false, move |owner| {
+            owner.commit_pause = Some(Pause { ready, resume });
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let path = format!("/me/tokens/{}", id(&token));
+    let deletion = enqueue(user.delete(&path));
+    timeout(DEADLINE, point).await.unwrap().unwrap();
+    expect_eof(peers).await;
+    assert!(matches!(opening.await, Err(NOT_FOUND)));
+    live.closed().await;
+    control.exchange().await;
+    release.send(()).unwrap();
+    deletion.await;
+    control.exchange().await;
+    hub.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn short_ready_writes_yield_to_other_work_within_one_chunk() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    struct ByteSink(Arc<AtomicUsize>);
+    impl AsyncRead for ByteSink {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+    impl AsyncWrite for ByteSink {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            data: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            assert!(!data.is_empty());
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Poll::Ready(Ok(1))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+    let store = Installation::new();
+    let hub = store.start();
+    let user = Client::new(&hub).login("admin", &store.password).await;
+    let team = user.team("Team").await;
+    let target = object(&hub, &team).await;
+    let ticket = pending(&hub, &user, &target).await.unwrap();
+    let (source, mut peer) = duplex(4096);
+    peer.write_all(&[1; 4096]).await.unwrap();
+    let bytes = Arc::new(AtomicUsize::new(0));
+    let ends: Ends = [Box::new(source), Box::new(ByteSink(bytes.clone()))];
+    let relay = ticket.activate(&hub.access, target, ends).await.unwrap();
+    // Start with a fresh task budget. The second branch must be polled
+    // after the writer starts but before all 4096 ready writes finish.
+    let task = tokio::spawn(async move {
+        let ((result, _), progress) = tokio::join!(biased;
+            relay.run(),
+            async {
+                let progress = bytes.load(Ordering::Relaxed);
+                drop(peer);
+                progress
+            }
+        );
+        result.unwrap();
+        assert!((1..4096).contains(&progress));
+        assert_eq!(bytes.load(Ordering::Relaxed), 4096);
+    });
+    timeout(DEADLINE, task).await.unwrap().unwrap();
     hub.shutdown().await.unwrap();
 }

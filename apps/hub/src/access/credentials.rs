@@ -1,9 +1,9 @@
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{OptionalExtension, params};
 use serde_json::json;
 use ssh_key::{Algorithm, HashAlg, PublicKey};
 
 use super::{
-    Revoke,
+    Owner, Revoke,
     contract::*,
     identity::{Identity, Method},
     spaces::{changed, name, rows, text},
@@ -31,13 +31,13 @@ pub(super) fn canonical_key(mut key: PublicKey) -> Result<PublicKey> {
 }
 
 pub(super) fn manage(
-    db: &Connection,
+    owner: &Owner,
     user: &Identity,
     command: Command,
     event: &mut Event,
-    revoke: &mut Option<Revoke>,
     now: i64,
 ) -> Result<Response> {
+    let db = &owner.db;
     let actor = &user.actor;
     event.subject = Some(actor.clone());
     match command {
@@ -98,7 +98,9 @@ pub(super) fn manage(
                 .ok_or(NOT_FOUND)?;
             event.space = Some(space);
             event.target = Some(token.clone());
-            *revoke = Some(Revoke::Credential(Method::Personal, token.clone()));
+            owner
+                .channels
+                .revoke(Revoke::Credential(Method::Personal, &token));
             changed(db.execute(
                 "UPDATE tokens SET revoked_at=? WHERE actor_id=? AND id=? AND revoked_at IS NULL",
                 params![now, actor, token],
@@ -147,7 +149,7 @@ pub(super) fn manage(
                 return Err(NOT_FOUND);
             }
             event.target = Some(key.clone());
-            *revoke = Some(Revoke::Credential(Method::Ssh, key.clone()));
+            owner.channels.revoke(Revoke::Credential(Method::Ssh, &key));
             changed(db.execute(
                 "UPDATE ssh_keys SET revoked_at=? WHERE actor_id=? AND id=? AND revoked_at IS NULL",
                 params![now, actor, key],

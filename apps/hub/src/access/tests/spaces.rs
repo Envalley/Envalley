@@ -272,6 +272,24 @@ async fn membership_and_tokens_are_bound_to_the_exact_space_and_grant_across_res
             )
             .unwrap();
         assert_eq!(denied, 1);
+        // The two earlier mismatches cannot account for this denial. Only
+        // the request with the old membership followed the new grant.
+        let stale_denied: bool = db
+            .query_one(
+                "SELECT initiator=?1 AND subject_id=?1 AND space_id=?2
+                    AND reason='not_found' AND grant_id IS NULL
+                 FROM access_events WHERE action='issue_token' AND result='denied'
+                    AND sequence > (SELECT sequence FROM access_events
+                        WHERE action='add_member' AND result='allowed' AND target_id=?3)",
+                [
+                    field(&actor, "actorId"),
+                    first.as_str(),
+                    field(&added, "membershipId"),
+                ],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(stale_denied);
         for (table, old, current) in [
             (
                 "memberships",
