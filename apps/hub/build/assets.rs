@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, fs, path::Path};
+use std::{collections::BTreeMap, fs, os::unix::fs::MetadataExt, path::Path};
 
 use html5gum::{Token, Tokenizer};
 
@@ -61,16 +61,24 @@ pub fn collect(root: &Path) -> Result<BTreeMap<String, &'static str>, String> {
     if !has_script || !has_css {
         return Err("index.html must reference JavaScript and CSS".into());
     }
+    // A secondary chunk or other unlinked dependency would get a 404 at runtime.
+    for entry in fs::read_dir(root.join("assets")).map_err(|e| e.to_string())? {
+        let name = entry.map_err(|e| e.to_string())?.file_name();
+        let url = format!("/assets/{}", name.to_string_lossy());
+        if !assets.contains_key(&url) {
+            return Err(format!("Web asset is not linked from index.html: {url}"));
+        }
+    }
     Ok(assets)
 }
 
 fn check_file(path: &Path) -> Result<(), String> {
     let meta = path
         .symlink_metadata()
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-    if !meta.is_file() || meta.len() == 0 {
+        .map_err(|e| format!("Cannot inspect {}: {e}", path.display()))?;
+    if !meta.is_file() || meta.nlink() != 1 || meta.len() == 0 {
         return Err(format!(
-            "Expected a nonempty regular file at {}",
+            "Expected a nonempty regular file with one link at {}",
             path.display()
         ));
     }

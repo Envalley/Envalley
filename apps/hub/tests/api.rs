@@ -103,8 +103,21 @@ mod assets;
 #[tokio::test]
 async fn embedded_page_and_assets_match_the_web_build_byte_for_byte() {
     let root = std::path::Path::new("../web/dist");
-    let mut files = assets::collect(root).unwrap();
-    files.insert("/".to_string(), "text/html; charset=utf-8");
+    let html = std::fs::read_to_string(root.join("index.html")).unwrap();
+    let mut files = vec![("/".to_owned(), "text/html; charset=utf-8")];
+    for entry in std::fs::read_dir(root.join("assets")).unwrap() {
+        let path = entry.unwrap().path();
+        let url = format!("/assets/{}", path.file_name().unwrap().to_str().unwrap());
+        let mime = match path.extension().unwrap().to_str().unwrap() {
+            "js" => "text/javascript",
+            "css" => "text/css",
+            _ => panic!("unexpected asset {url}"),
+        };
+        assert!(html.contains(&url), "{url}");
+        files.push((url, mime));
+    }
+    assert!(files.iter().any(|(_, mime)| *mime == "text/javascript"));
+    assert!(files.iter().any(|(_, mime)| *mime == "text/css"));
     for (url, mime) in files {
         let (headers, bytes) = request("GET", &format!("{url}?v=1"), StatusCode::OK).await;
         assert_eq!(headers[header::CONTENT_TYPE], mime);
@@ -156,14 +169,29 @@ fn only_complete_local_resources_can_be_embedded() {
     fs::create_dir(root.join("assets")).unwrap();
     fs::write(&js, "example").unwrap();
     fs::write(&css, "body {}").unwrap();
-    fs::write(root.join("assets/index-12345678.js.map"), "source map").unwrap();
-    fs::write(root.join("assets/unused.js"), "unused").unwrap();
     assert!(assets::collect(root).is_err());
     fs::write(&index, html).unwrap();
     assert_eq!(assets::collect(root).unwrap().len(), 2);
 
+    let extra = root.join("assets/extra-87654321.js");
+    fs::write(&js, "import('./extra-87654321.js')").unwrap();
+    fs::write(&extra, "export default 1").unwrap();
+    let error = assets::collect(root).unwrap_err();
+    assert!(error.contains("not linked from index.html"), "{error}");
+    fs::remove_file(extra).unwrap();
+    fs::write(&js, "example").unwrap();
+
+    fs::write(
+        &index,
+        html.replace("index-abcdefgh.css", "index-87654321.css"),
+    )
+    .unwrap();
+    let error = assets::collect(root).unwrap_err();
+    assert!(
+        error.starts_with("Cannot inspect ") && error.contains("index-87654321.css"),
+        "{error}"
+    );
     for bad in [
-        html.replace("index-abcdefgh.css", "missing.css"),
         html.replace("index-12345678.js", "../index.html"),
         html.replace("/assets/", "https://example.org/"),
         html.replace("index-12345678.js", "index-12345678.js.map"),
@@ -173,6 +201,13 @@ fn only_complete_local_resources_can_be_embedded() {
         assert!(assets::collect(root).is_err());
     }
     fs::write(&index, html).unwrap();
+    for file in [&index, &css, &js] {
+        let alias = root.join("alias");
+        fs::hard_link(file, &alias).unwrap();
+        let error = assets::collect(root).unwrap_err();
+        assert!(error.contains("one link"), "{error}");
+        fs::remove_file(alias).unwrap();
+    }
     fs::write(&js, "").unwrap();
     assert!(assets::collect(root).is_err());
     fs::remove_file(&js).unwrap();

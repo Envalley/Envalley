@@ -86,7 +86,7 @@ directory cleanup. Keep DevKit development services stopped.
 | Fault | Commands to test separately | Expected failure |
 | --- | --- | --- |
 | Change the client import of `./api.js` to `./absent.js` | `make build`, `make check test build`, `make build app=hub` | Vite cannot resolve the import |
-| Add `<link rel="stylesheet" href="/assets/missing.css">` to the HTML head | `make build`, `make check test build` | The missing file prevents embedding |
+| Add `<link rel="stylesheet" href="/assets/index-87654321.css">` to the HTML head | `make build`, `make check test build` | Embedding fails with `Cannot inspect` for the missing CSS file |
 | Fail the last DevKit snapshot | `make --trace build`, `make --trace check test build` | The component builds succeed but the final snapshot fails |
 
 To simulate the last case, prepend a temporary directory to `PATH` for that

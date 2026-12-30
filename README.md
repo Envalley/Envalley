@@ -131,8 +131,10 @@ unchanged.
 ### Daily development
 
 Run `make check test build` after setup. Vite builds once per invocation before
-Cargo compiles the Hub. Rust embeds the entry page and its linked JS and CSS
-at compile time. A delivery build invalidates the previous output first and
+Cargo compiles the Hub. Vite keeps the client in a single JS bundle. Rust
+embeds the entry page and its linked JS and CSS at compile time. Unlinked
+files in `apps/web/dist/assets` fail the Hub build. A delivery build
+invalidates the previous output first and
 atomically installs `dist/envalley-hub` after all requested gates and snapshots
 succeed. This uses DevKit's Cargo **dev** profile. Keep any running installation
 in a separate directory.
