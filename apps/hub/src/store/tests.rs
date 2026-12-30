@@ -28,23 +28,21 @@ fn actual_sqlite_settings_and_write_availability() {
     assert_eq!(version, rusqlite::version());
     assert!(rusqlite::version_number() >= 3_051_003, "{version}");
     assert!(store.db.is_autocommit());
-    assert_eq!(
-        store
-            .db
-            .query_one("PRAGMA journal_mode", [], |r| r.get::<_, String>(0))
-            .unwrap(),
-        "wal"
-    );
-    assert_eq!(
-        store
-            .db
-            .query_one("PRAGMA synchronous", [], |r| r.get::<_, i64>(0))
-            .unwrap(),
-        2
-    );
+    assert_wal_full(&store.db);
     // A lifetime write transaction would prevent this independent writer.
     let other = connect(&dir.join(DATABASE)).unwrap();
     other.execute_batch("BEGIN IMMEDIATE; ROLLBACK;").unwrap();
+}
+
+fn assert_wal_full(db: &Connection) {
+    let mode: String = db
+        .query_one("PRAGMA journal_mode", [], |r| r.get(0))
+        .unwrap();
+    let sync: u32 = db
+        .query_one("PRAGMA synchronous", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(mode, "wal");
+    assert_eq!(sync, 2);
 }
 
 fn worker(dir: &Path, phase: &str) -> Process {
@@ -115,6 +113,7 @@ async fn init_and_shutdown_boundaries() {
                 .db
                 .pragma_update(None, "wal_autocheckpoint", 0)
                 .unwrap();
+            assert_wal_full(&store.db);
             let tx = store.prepare_metadata().unwrap();
             println!("Before commit");
             wait_for_parent();

@@ -83,7 +83,12 @@ async fn serve(addr: SocketAddr, routes: Router, store: Store) -> Result<()> {
         .await
         .with_context(|| format!("Cannot bind {addr}. Check HOST and PORT"))?;
     let address = listener.local_addr()?;
-    let _ = writeln!(io::stdout(), "Listening on http://{address}");
+    // A stalled log reader must not block HTTP or signal handling on the runtime thread.
+    std::thread::Builder::new()
+        .spawn(move || {
+            let _ = writeln!(io::stdout(), "Listening on http://{address}");
+        })
+        .context("Cannot start listener notification")?;
     axum::serve(listener, routes)
         .with_graceful_shutdown(async move {
             tokio::select! {

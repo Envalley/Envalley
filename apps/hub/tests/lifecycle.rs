@@ -13,7 +13,7 @@ use std::{
     process::{Command, Stdio},
 };
 
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, types::Value};
 use rustix::process::Signal;
 use support::{Process, status};
 use tempfile::tempdir;
@@ -237,26 +237,32 @@ fn no_indirection_through_database_or_sqlite_sidecars() {
     assert_eq!(read_id(&dir), id);
 }
 
-fn snapshot(path: &Path) -> (String, String, Vec<(i64, String)>) {
-    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
-    let mode = db
-        .query_one("PRAGMA journal_mode", [], |r| r.get(0))
-        .unwrap();
-    let ddl = db
-        .query_one(
-            "SELECT sql FROM sqlite_schema WHERE name='hub_metadata'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    let rows = db
-        .prepare("SELECT id, store_id FROM hub_metadata ORDER BY id")
-        .unwrap()
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+fn rows(db: &Connection, sql: &str) -> Vec<Vec<Value>> {
+    let mut statement = db.prepare(sql).unwrap();
+    let count = statement.column_count();
+    statement
+        .query_map([], |row| (0..count).map(|i| row.get(i)).collect())
         .unwrap()
         .collect::<Result<_, _>>()
-        .unwrap();
-    (mode, ddl, rows)
+        .unwrap()
+}
+
+fn reject_unchanged(dir: &Path, reason: &str, data: &[&str]) {
+    let snapshot = || {
+        let db =
+            Connection::open_with_flags(dir.join("hub.sqlite3"), OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .unwrap();
+        [
+            "PRAGMA journal_mode",
+            "SELECT type, name, sql FROM sqlite_schema ORDER BY name",
+        ]
+        .into_iter()
+        .chain(data.iter().copied())
+        .map(|sql| rows(&db, sql))
+        .collect::<Vec<_>>()
+    };
+    let before = snapshot();
+    reject_twice(dir, reason, || assert_eq!(snapshot(), before));
 }
 
 #[test]
@@ -292,11 +298,6 @@ fn unsuitable_sqlite_data_never_triggers_repairs() {
             "Unexpected hub_metadata schema",
         ),
         (
-            "CREATE TABLE pragma_table_list AS SELECT * FROM pragma_table_list;
-             ALTER TABLE hub_metadata ADD COLUMN unexpected TEXT",
-            "Unexpected hub_metadata schema",
-        ),
-        (
             "PRAGMA ignore_check_constraints=ON;
           INSERT INTO hub_metadata SELECT 2,store_id FROM hub_metadata",
             "Expected one hub_metadata row",
@@ -310,9 +311,31 @@ fn unsuitable_sqlite_data_never_triggers_repairs() {
             .unwrap()
             .execute_batch(change)
             .unwrap();
-        let before = snapshot(&path);
-        reject_twice(&dir, reason, || assert_eq!(snapshot(&path), before));
+        reject_unchanged(&dir, reason, &["SELECT * FROM hub_metadata ORDER BY id"]);
     }
+}
+
+#[test]
+fn a_saved_schema_snapshot_cannot_hide_a_third_column() {
+    let root = tempdir().unwrap();
+    let dir = root.path().join("store");
+    init(&dir);
+    Connection::open(dir.join("hub.sqlite3"))
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE pragma_table_list AS SELECT * FROM pragma_table_list;
+             ALTER TABLE hub_metadata ADD COLUMN unexpected TEXT;
+             UPDATE hub_metadata SET unexpected = 'preserve this value'",
+        )
+        .unwrap();
+    reject_unchanged(
+        &dir,
+        "Unexpected hub_metadata schema",
+        &[
+            "SELECT * FROM hub_metadata ORDER BY id",
+            "SELECT * FROM pragma_table_list ORDER BY schema, name",
+        ],
+    );
 }
 
 #[test]
@@ -323,25 +346,9 @@ fn foreign_database_keeps_its_schema_journal_mode_and_row() {
         .unwrap()
         .execute_batch(
             "PRAGMA journal_mode=DELETE;
-         CREATE TABLE example(value TEXT);
-         INSERT INTO example VALUES ('leave me here')",
+             CREATE TABLE example(value TEXT);
+             INSERT INTO example VALUES ('leave me here')",
         )
         .unwrap();
-    let snapshot = || {
-        let db = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
-        let read = |sql| {
-            db.query_one(sql, [], |row| row.get::<_, String>(0))
-                .unwrap()
-        };
-        (
-            read("SELECT type FROM sqlite_schema"),
-            read("SELECT sql FROM sqlite_schema"),
-            read("PRAGMA journal_mode"),
-            read("SELECT value FROM example"),
-        )
-    };
-    let before = snapshot();
-    reject_twice(root.path(), "Expected WAL", || {
-        assert_eq!(snapshot(), before)
-    });
+    reject_unchanged(root.path(), "Expected WAL", &["SELECT * FROM example"]);
 }
