@@ -42,8 +42,8 @@ fn actual_sqlite_settings_and_write_availability() {
     other.execute_batch("BEGIN IMMEDIATE; ROLLBACK;").unwrap();
 }
 
-fn interrupt(root: &Path, command: &str, stage: &str) {
-    let mut child = support::Process::spawn(
+fn paused(root: &Path, command: &str, stage: &str) -> support::Process {
+    let child = support::Process::spawn(
         Command::new(env::current_exe().unwrap())
             .args([
                 "--exact",
@@ -55,6 +55,11 @@ fn interrupt(root: &Path, command: &str, stage: &str) {
             .current_dir(root),
     );
     child.after(stage);
+    child
+}
+
+fn interrupt(root: &Path, command: &str, stage: &str) {
+    let mut child = paused(root, command, stage);
     let dir = root.join("store");
     for error in [
         Store::open(&dir).err().unwrap(),
@@ -65,6 +70,25 @@ fn interrupt(root: &Path, command: &str, stage: &str) {
     }
     child.signal(Signal::KILL);
     assert_eq!(child.wait().signal(), Some(9));
+}
+
+#[test]
+fn opening_a_new_directory_checks_the_anchor_before_attempting_the_lock() {
+    use std::io::Write;
+
+    let root = tempdir().unwrap();
+    let mut child = paused(root.path(), "init", "Created directory");
+    let dir = root.path().join("store");
+    // Compete for the lock in the gap between mkdir and the initializer's
+    // try_lock. A premature lock attempt would report a busy store.
+    let lock = File::open(&dir).unwrap();
+    lock.try_lock().unwrap();
+    let error = Store::open(&dir).err().unwrap();
+    assert!(error.to_string().contains("Cannot find installation.json"));
+    lock.unlock().unwrap();
+    child.child.stdin.take().unwrap().write_all(b"\n").unwrap();
+    assert!(child.wait().success());
+    Store::open(&dir).unwrap();
 }
 
 fn assert_uninitialized(path: &Path) {
@@ -112,7 +136,7 @@ fn a_committed_installation_recovers_the_whole_transaction_from_wal() {
             "reset" => Store::reset_password(dir, "admin", REPLACEMENT).unwrap(),
             _ => unreachable!(),
         }
-        panic!("Command missed the pause point");
+        return;
     }
 
     let root = tempdir().unwrap();
@@ -122,10 +146,39 @@ fn a_committed_installation_recovers_the_whole_transaction_from_wal() {
     fs::copy(dir.join(DATABASE), &copy).unwrap();
     assert_uninitialized(&copy);
     assert!(dir.join("hub.sqlite3-wal").metadata().unwrap().len() > 0);
+    assert_initialized(&dir);
+}
 
-    let (consistent, text) = Store::inspect(&dir).unwrap();
+thread_local! {
+    static HIDE_INIT_METADATA: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(super) fn before_init_readback(db: &Connection) -> Result<()> {
+    if HIDE_INIT_METADATA.replace(false) {
+        assert!(db.is_autocommit());
+        // Shadow the committed table only on the initializer's connection.
+        db.execute_batch(
+            "CREATE TEMP TABLE hub_metadata AS SELECT * FROM main.hub_metadata LIMIT 0",
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn failed_readback_after_commit_preserves_the_installation_for_inspection() {
+    let root = tempdir().unwrap();
+    let dir = root.path().join("store");
+    HIDE_INIT_METADATA.set(true);
+    let error = Store::init(&dir, "admin", ORIGINAL).unwrap_err();
+    assert!(format!("{error:#}").contains("Expected one hub_metadata row"));
+    assert!(error.to_string().contains("preserve it and run inspect"));
+    assert_initialized(&dir);
+}
+
+fn assert_initialized(dir: &Path) {
+    let (consistent, text) = Store::inspect(dir).unwrap();
     assert!(consistent);
-    let store = Store::open(&dir).unwrap();
+    let store = Store::open(dir).unwrap();
     assert!(text.contains(&store.status.store_id));
     let phc: String = store
         .db
@@ -220,28 +273,36 @@ fn reset_is_atomic_with_revocations_and_operator_event() {
 }
 
 #[test]
-fn inspection_preserves_grants_and_other_events_when_one_date_is_invalid() {
+fn inspection_preserves_grants_and_other_events_when_a_field_is_invalid() {
     let root = tempdir().unwrap();
     let dir = root.path().join("store");
     Store::init(&dir, "admin", ORIGINAL).unwrap();
     Store::reset_password(&dir, "admin", REPLACEMENT).unwrap();
-    let db = Connection::open(dir.join(DATABASE)).unwrap();
-    let changed = db
-        .execute(
-            "UPDATE access_events SET created_at=? WHERE action='initialize'",
-            [i64::MAX],
-        )
-        .unwrap();
-    assert_eq!(changed, 1);
-    drop(db);
-    let before = fs::read(dir.join(DATABASE)).unwrap();
-    let (consistent, text) = Store::inspect(&dir).unwrap();
-    assert!(!consistent);
-    assert!(text.contains("inspection only: incomplete access records"));
-    assert!(text.contains("Administrator") && text.contains("Membership"));
-    assert_eq!(text.matches("Event ").count(), 2);
-    assert!(text.contains("Event unknown") && text.contains("action=reset_password"));
-    assert!(before == fs::read(dir.join(DATABASE)).unwrap());
+    let id = security::id();
+    for (at, event_id, reason, marker) in [
+        (i64::MAX, id.as_str(), "ok", "Event unknown"),
+        (0, "invalid-id", "ok", " id=unknown"),
+        (0, id.as_str(), "sign_in", " reason=unknown"),
+    ] {
+        let db = Connection::open(dir.join(DATABASE)).unwrap();
+        let changed = db
+            .execute(
+                "UPDATE access_events SET created_at=?,id=?,reason=? WHERE action='initialize'",
+                params![at, event_id, reason],
+            )
+            .unwrap();
+        assert_eq!(changed, 1);
+        drop(db);
+        let before = fs::read(dir.join(DATABASE)).unwrap();
+        let (consistent, text) = Store::inspect(&dir).unwrap();
+        assert!(!consistent);
+        assert!(text.contains("inspection only: incomplete access records"));
+        assert!(text.contains("Administrator") && text.contains("Membership"));
+        assert_eq!(text.matches("Event ").count(), 2);
+        assert!(text.contains(marker) && text.contains("action=reset_password"));
+        assert!(!text.contains("invalid-id") && !text.contains("reason=sign_in"));
+        assert!(before == fs::read(dir.join(DATABASE)).unwrap());
+    }
 }
 
 #[test]

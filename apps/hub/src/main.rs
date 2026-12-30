@@ -22,7 +22,7 @@ async fn main() -> ExitCode {
     match run().await {
         Ok(code) => code,
         Err(error) => {
-            report_result(io::stderr(), format!("envalley-hub: {error:#}"));
+            let _ = report_result(io::stderr(), format!("envalley-hub: {error:#}"));
             ExitCode::FAILURE
         }
     }
@@ -32,19 +32,18 @@ async fn main() -> ExitCode {
 fn write_in_background(
     mut output: impl Write + Send + 'static,
     line: String,
-) -> io::Result<mpsc::Receiver<()>> {
+) -> io::Result<mpsc::Receiver<io::Result<()>>> {
     let (sent, done) = mpsc::channel();
     thread::Builder::new().spawn(move || {
-        let _ = writeln!(output, "{line}");
-        let _ = sent.send(());
+        let result = writeln!(output, "{line}").and_then(|_| output.flush());
+        let _ = sent.send(result);
     })?;
     Ok(done)
 }
 
-fn report_result(output: impl Write + Send + 'static, line: String) {
-    if let Ok(done) = write_in_background(output, line) {
-        let _ = done.recv_timeout(Duration::from_millis(250));
-    }
+fn report_result(output: impl Write + Send + 'static, line: String) -> Result<()> {
+    write_in_background(output, line)?.recv_timeout(Duration::from_millis(250))??;
+    Ok(())
 }
 
 async fn run() -> Result<ExitCode> {
@@ -57,17 +56,16 @@ async fn run() -> Result<ExitCode> {
     match (action, args.len()) {
         ("init", 2) => {
             let (login, password) = input::init().await?;
-            Store::init(dir, &login, &password).with_context(|| {
-                format!("Cannot initialize {path}. If the directory exists, preserve it and run inspect before retrying")
-            })?;
-            report_result(
+            Store::init(dir, &login, &password)?;
+            let _ = report_result(
                 io::stdout(),
                 format!("Initialized {path}. Run envalley-hub serve {path}"),
             );
         }
         ("inspect", 2) => {
             let (ok, text) = Store::inspect(dir).context("Cannot inspect the installation")?;
-            report_result(io::stdout(), text);
+            report_result(io::stdout(), text)
+                .context("Cannot write the complete inspection report")?;
             if !ok {
                 return Ok(ExitCode::from(2));
             }
@@ -78,7 +76,7 @@ async fn run() -> Result<ExitCode> {
             Store::reset_password(dir, login, &password).context(
                 "Cannot reset password. Preserve the installation directory and run inspect before retrying",
             )?;
-            report_result(
+            let _ = report_result(
                 io::stdout(),
                 "Password reset. Review access with inspect before starting the Hub.".into(),
             );

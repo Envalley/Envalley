@@ -181,11 +181,13 @@ pub fn inspect(db: &Connection, output: &mut String) -> anyhow::Result<()> {
                 "initiator" => {
                     valid_id(&value) || matches!(value.as_str(), "anonymous" | "local_operator")
                 }
-                "credential_kind" | "action" | "result" | "reason" => {
-                    VOCABULARY.contains(&value.as_str())
-                }
+                "credential_kind" => CREDENTIALS.contains(&value.as_str()),
+                "action" => ACTIONS.contains(&value.as_str()),
+                "result" => matches!(value.as_str(), "allowed" | "denied"),
+                "reason" => REASONS.contains(&value.as_str()),
                 _ => valid_id(&value),
             };
+            complete &= known;
             write!(
                 output,
                 " {label}={}",
@@ -194,18 +196,14 @@ pub fn inspect(db: &Connection, output: &mut String) -> anyhow::Result<()> {
         }
         writeln!(output, " suppressed={}", row.get::<_, i64>("suppressed")?)?;
     }
-    anyhow::ensure!(complete, "Cannot display every event timestamp");
+    anyhow::ensure!(complete, "Cannot display every event field");
     Ok(())
 }
 
 // Inspection can run against an inconsistent store. Never interpolate
 // arbitrary database text (including terminal escapes) in diagnostics.
-const VOCABULARY: &[&str] = &[
-    "session",
-    "token",
-    "automation",
-    "ssh_key",
-    "invitation",
+const CREDENTIALS: &[&str] = &["session", "token", "automation", "ssh_key", "invitation"];
+const ACTIONS: &[&str] = &[
     "initialize",
     "reset_password",
     "sign_in",
@@ -238,8 +236,8 @@ const VOCABULARY: &[&str] = &[
     "stop",
     "close",
     "confirmed",
-    "allowed",
-    "denied",
+];
+const REASONS: &[&str] = &[
     "ok",
     "revoked",
     "expired",

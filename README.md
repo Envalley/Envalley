@@ -79,7 +79,8 @@ It reports installation and history IDs, recorded active grants and the last
 100 access events by ID when readable. Exit 0 means the checks passed.
 Exit 2 means **inspection only**. The database is missing, inconsistent or
 unavailable for normal use. Exit 1 means the command failed, for example
-because the directory is busy or the local record could not be verified.
+because the directory is busy, the local record could not be verified, or
+the full report could not be written to standard output within 250 ms.
 Inspection neither repairs the database nor enables access.
 
 **Resetting a forgotten password revokes that person's personal API tokens

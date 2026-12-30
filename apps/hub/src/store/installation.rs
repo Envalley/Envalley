@@ -37,6 +37,8 @@ impl Installation {
         DirBuilder::new().mode(0o700).create(dir).context(
             "Cannot create data directory. Choose a new path under a writable directory",
         )?;
+        #[cfg(test)]
+        crate::pause_at("Created directory");
         let (dir, owner) = directory(dir)?;
         lock_directory(&owner)?;
         File::open(dir.parent().context("Expected a parent directory")?)?

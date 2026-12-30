@@ -22,6 +22,15 @@ pub struct Store {
 
 impl Store {
     pub fn init(dir: &Path, login: &str, password: &str) -> Result<()> {
+        Self::initialize(dir, login, password).with_context(|| {
+            format!(
+                "Cannot initialize {}. If the directory exists, preserve it and run inspect before retrying",
+                dir.display()
+            )
+        })
+    }
+
+    fn initialize(dir: &Path, login: &str, password: &str) -> Result<()> {
         let (login, password) = credentials(login, password)?;
         let local = Installation::create(dir)?;
         let phc = security::hash(&password)?;
@@ -43,6 +52,8 @@ impl Store {
         local.owner.sync_all()?;
         commit(tx)?;
 
+        #[cfg(test)]
+        tests::before_init_readback(&db)?;
         validation::schema(&db)?;
         validation::consistent(&db, &local.record)?;
         close(db, local.owner)

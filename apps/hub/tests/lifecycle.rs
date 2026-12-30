@@ -262,6 +262,8 @@ fn a_full_output_pipe_cannot_hold_up_init_serving_or_shutdown() {
         .code()
     };
     assert_eq!(run("init"), Some(0));
+    // The operator cannot rely on an incomplete inspection report.
+    assert_eq!(run("inspect"), Some(1));
     let mut owner = serve(&dir);
     let addr = owner.address();
     let pair = status(addr);
