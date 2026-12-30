@@ -1161,8 +1161,9 @@ components:
     SessionSnapshot:
       type: object
       additionalProperties: false
-      required: [actorId, login, isAdmin, csrfToken, expiresAt]
+      required: [storeId, actorId, login, isAdmin, csrfToken, expiresAt]
       properties:
+        storeId: { $ref: '#/components/schemas/Id' }
         actorId: { $ref: '#/components/schemas/Id' }
         login: { $ref: '#/components/schemas/AccountLogin' }
         isAdmin: { type: boolean }

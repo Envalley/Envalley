@@ -85,7 +85,11 @@ export function sessionMarker() {
 }
 
 function sameSession(left: hub.Session | null, right: hub.Session | null) {
-  return left?.actorId === right?.actorId && left?.csrfToken === right?.csrfToken;
+  return (
+    left?.storeId === right?.storeId &&
+    left?.actorId === right?.actorId &&
+    left?.csrfToken === right?.csrfToken
+  );
 }
 
 function sameSelection(current: Selection, next: Selection) {
@@ -329,7 +333,12 @@ export class Client {
   }
 
   private storageBlocked() {
-    this.problem('Allow site storage in your browser and reload this page.', false);
+    this.problem(
+      this.invitation !== null
+        ? 'Allow site storage in your browser, then open the invitation link again.'
+        : 'Allow site storage in your browser and reload this page.',
+      false,
+    );
   }
 
   private current(signal: AbortSignal) {
@@ -444,11 +453,33 @@ export class Client {
     }
     this.resetContext();
     this.noteContext('switched');
-    const session = await hub.getSession(signal);
-    if (this.current(signal)) {
-      this.install(session, switched);
+    const read = await this.readSession(signal, false);
+    if (read.ok) {
+      this.install(read.session, switched);
     }
     return false;
+  }
+
+  private async readSession(
+    signal: AbortSignal,
+    allowSwitch = true,
+  ): Promise<{ ok: true; session: hub.LiveSession | null } | { ok: false }> {
+    const session = await hub.getSession(signal);
+    if (!this.current(signal) || !this.connection) {
+      return { ok: false };
+    }
+    if (session && session.storeId !== this.connection.status.storeId) {
+      this.resetContext();
+      if (!allowSwitch || !(await this.checkStore(signal)) || !this.current(signal)) {
+        if (!allowSwitch && this.current(signal)) {
+          this.problem(unavailable);
+        }
+        return { ok: false };
+      }
+      this.problem(unavailable);
+      return { ok: false };
+    }
+    return { ok: true, session };
   }
 
   private resetContext() {
@@ -479,7 +510,12 @@ export class Client {
     this.clearObserved();
     try {
       if (!navigator.locks || !crypto.randomUUID) {
-        this.problem('Use a browser with Web Locks on HTTPS or localhost.', false);
+        this.problem(
+          this.invitation !== null
+            ? 'Use a browser with Web Locks on HTTPS or localhost, then open the invitation link again.'
+            : 'Use a browser with Web Locks on HTTPS or localhost.',
+          false,
+        );
         return;
       }
       const marker = localStorage.getItem(sessionKey);
@@ -511,9 +547,9 @@ export class Client {
       if (!initial && !(await this.checkStore(signal))) {
         return;
       }
-      const session = await hub.getSession(signal);
-      if (this.current(signal)) {
-        this.install(session, notice);
+      const read = await this.readSession(signal);
+      if (read.ok) {
+        this.install(read.session, notice);
       }
     }).catch((error: unknown) => {
       if (this.current(signal)) {
@@ -625,7 +661,7 @@ export class Client {
     }
     const beforeStore = connection.status.storeId;
     const beforeGeneration = this.generation;
-    const verifiedSession = this.contextNotice === null;
+    const verifiedSession = this.view.kind === 'dashboard';
     const signal = this.begin();
     this.invitation = null;
     this.pending = null;
@@ -649,10 +685,11 @@ export class Client {
         ) {
           return;
         }
-        const before = await hub.getSession(signal);
-        if (!this.current(signal)) {
+        const read = await this.readSession(signal);
+        if (!read.ok) {
           return;
         }
+        const before = read.session;
         const replaced = !sameSession(before, expected);
         if (replaced) {
           if (before) {
@@ -811,10 +848,11 @@ export class Client {
       if (!this.current(signal)) {
         return;
       }
-      const after = await hub.getSession(signal);
-      if (!this.current(signal)) {
+      const read = await this.readSession(signal);
+      if (!read.ok) {
         return;
       }
+      const after = read.session;
       const expectedAfter = issued ?? expected;
       const switchedSession = !sameSession(after, expectedAfter);
       if (!after) {
@@ -1133,10 +1171,11 @@ export class Client {
       const secret = result.reveal(page.pane);
       if (secret) {
         await this.locked(signal, async () => {
-          const user = await hub.getSession(signal);
-          if (!this.current(signal)) {
+          const read = await this.readSession(signal);
+          if (!read.ok) {
             return;
           }
+          const user = read.session;
           if (!user || !sameSession(user, session)) {
             if (user) {
               this.resetContext();

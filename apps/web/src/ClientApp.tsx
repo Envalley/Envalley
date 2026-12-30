@@ -169,6 +169,12 @@ export function ClientApp({ client }: { client: Client }) {
   >('loading');
   const [attempt, retry] = useReducer((current: number) => current + 1, 0);
   const [restoreInitialFocus, setRestoreInitialFocus] = useState(false);
+  const retryButton = useRef<HTMLButtonElement>(null);
+  useLayoutEffect(() => {
+    if (loaded === 'error' && restoreInitialFocus && document.activeElement === document.body) {
+      retryButton.current?.focus();
+    }
+  }, [loaded, restoreInitialFocus]);
   const publish = useCallback(
     (next: HubStatus) =>
       setLoaded((current) =>
@@ -225,6 +231,7 @@ export function ClientApp({ client }: { client: Client }) {
                 <AlertTitle>Could not load Hub status.</AlertTitle>
                 <AlertActions>
                   <Button
+                    ref={retryButton}
                     size="s"
                     onClick={(event) => {
                       setRestoreInitialFocus(event.detail === 0);

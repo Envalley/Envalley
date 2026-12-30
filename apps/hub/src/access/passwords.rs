@@ -407,7 +407,7 @@ impl Owner {
                 expiry: Expiry::new(&owner.clock),
             };
             session.identity.identify(event);
-            let response = session.snapshot(Some(cookie))?;
+            let response = session.snapshot(&owner.store_id, Some(cookie))?;
             Ok((digest, session, response))
         })?;
         self.sessions.insert(hash, session);

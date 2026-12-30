@@ -44,6 +44,7 @@ const inviteUrl = (value: unknown): value is string => {
 
 const status = object({ storeId: id, runId: id });
 const session = object({
+  storeId: id,
   actorId: id,
   login,
   csrfToken: secret,
@@ -218,11 +219,15 @@ export async function getSession(signal: AbortSignal): Promise<LiveSession | nul
 }
 
 export async function signIn(login: string, password: string, storeId: string) {
-  return json(
+  const reply = await json(
     await request('/session', { method: 'POST', storeId, body: { login, password } }),
     200,
     session,
   );
+  if (reply.storeId !== storeId) {
+    throw new Error('Unexpected Hub session');
+  }
+  return reply;
 }
 
 export function signOut(session: Session) {

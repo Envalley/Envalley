@@ -92,11 +92,12 @@ pub(super) struct Session {
 }
 
 impl Session {
-    pub fn snapshot(&self, cookie: Option<String>) -> Result<Response> {
+    pub fn snapshot(&self, store_id: &str, cookie: Option<String>) -> Result<Response> {
         let (date, expires_at) = self.expiry.window()?;
         let snapshot = json!({
-            "actorId":self.identity.actor, "login":self.login, "isAdmin":self.admin,
-            "csrfToken":self.csrf, "expiresAt":security::timestamp(expires_at)?,
+            "storeId":store_id, "actorId":self.identity.actor, "login":self.login,
+            "isAdmin":self.admin, "csrfToken":self.csrf,
+            "expiresAt":security::timestamp(expires_at)?,
         });
         Ok(Response::Session {
             snapshot,

@@ -34,6 +34,7 @@ configure({
 
 const marker = 'envalley-session';
 const admin: Session = {
+  storeId: status.storeId,
   login: 'north',
   actorId: '2'.repeat(32),
   isAdmin: true,
@@ -1050,18 +1051,27 @@ it.each(['account_exists', 'login_reserved', 'stale_access'])(
   },
 );
 it.each(['Web Locks', 'site storage'])('blocks access when %s is unavailable', async (feature) => {
-  const calls = serve();
-  if (feature === 'Web Locks') {
-    Reflect.deleteProperty(navigator, 'locks');
-  } else {
-    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
-      throw new DOMException('Denied');
-    });
+  for (const invited of [false, true]) {
+    cleanup();
+    const calls = serve();
+    if (feature === 'Web Locks') {
+      Reflect.deleteProperty(navigator, 'locks');
+    } else {
+      vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+        throw new DOMException('Denied');
+      });
+    }
+    if (invited) {
+      history.replaceState(null, '', '/#invite=' + secret);
+    }
+    page();
+    await screen.findAllByText(new RegExp(feature));
+    if (invited) {
+      await screen.findAllByText(/open the invitation link again/);
+    }
+    expect(calls.map(({ route }) => route)).toEqual(['GET /status']);
+    expect(screen.queryByText(admin.actorId)).toBeNull();
   }
-  page();
-  await screen.findAllByText(new RegExp(feature));
-  expect(calls.map(({ route }) => route)).toEqual(['GET /status']);
-  expect(screen.queryByText(admin.actorId)).toBeNull();
 });
 
 it('cancels the previous space read and never replaces an account with its late result', async () => {
@@ -1521,7 +1531,7 @@ it('coordinates an old window with a new one after replacing the store at this o
       return Response.json(replacement);
     }
     if (name === 'GET /session' && replaced) {
-      return signedOut ? unverified() : snapshot(colleague);
+      return signedOut ? unverified() : snapshot({ ...colleague, storeId: replacement.storeId });
     }
     if (name === 'POST /me/tokens') {
       created = true;
@@ -2671,7 +2681,9 @@ it('updates store IDs and preserves switched banner when store changes before lo
         return Response.json(replacementHub);
       }
       if (swapped && route === 'GET /session') {
-        return failAt === 'session' && failing ? unavailable() : snapshot(colleague);
+        return failAt === 'session' && failing
+          ? unavailable()
+          : snapshot({ ...colleague, storeId: replacementHub.storeId });
       }
       if (swapped && route === 'GET /spaces' && failAt === 'spaces' && failing) {
         return unavailable();
@@ -3081,7 +3093,9 @@ it('clears pending and stale switched notices on explicit sign-out and preserves
       return ok();
     }
     if (route === 'GET /session') {
-      return signedOut ? unverified() : snapshot(admin);
+      return signedOut
+        ? unverified()
+        : snapshot(swapped ? { ...admin, storeId: replacementHub.storeId } : admin);
     }
   });
   page();
@@ -4093,7 +4107,7 @@ it('guards stale sessions, in-flight mutations, private SSH key paste, parallel 
   serve((route) => {
     if (route === 'GET /status') {
       statusAttempts += 1;
-      return statusAttempts === 1 ? unavailable() : Response.json(status);
+      return statusAttempts <= 2 ? unavailable() : Response.json(status);
     }
     if (route === 'GET /session') {
       return unverified();
@@ -4102,6 +4116,10 @@ it('guards stale sessions, in-flight mutations, private SSH key paste, parallel 
   page();
   const initialRetry = await screen.findByRole('button', { name: 'Retry' });
   initialRetry.focus();
+  await user.keyboard('{Enter}');
+  const secondRetry = await screen.findByRole('button', { name: 'Retry' });
+  expect(statusAttempts).toBe(2);
+  expect(document.activeElement).toBe(secondRetry);
   await user.keyboard('{Enter}');
   const recoveredHeading = await screen.findByRole('heading', { level: 1, name: 'Sign in' });
   expect(document.activeElement).toBe(recoveredHeading);
@@ -4237,6 +4255,8 @@ it.each([
   'pre-click-rotation',
   'pre-click-storage-audit-down',
   'colleague-swap',
+  'colleague-swap-after-storage',
+  'retry-from-problem-after-503',
   'storage-delete-503',
 ] as const)('handles concurrent two-tab Sign out reliably (%s)', async (mode) => {
   const holdPut = Promise.withResolvers<Response>();
@@ -4253,7 +4273,7 @@ it.each([
     }
     if (route === 'POST /session') {
       activeSession = colleague;
-      if (mode === 'colleague-swap') {
+      if (mode === 'colleague-swap' || mode === 'colleague-swap-after-storage') {
         auditDown = true;
       }
       return snapshot(colleague);
@@ -4264,15 +4284,15 @@ it.each([
     }
     if (route === 'DELETE /session') {
       const csrf = header(init, 'X-CSRF-Token');
+      if (deleteFails) {
+        deleteFails = false;
+        return unavailable();
+      }
       if (!activeSession) {
         return unverified();
       }
       if (csrf !== activeSession.csrfToken) {
         return Response.json({ error: 'stale_session' }, { status: 403 });
-      }
-      if (deleteFails) {
-        deleteFails = false;
-        return unavailable();
       }
       activeSession = null;
       return ok();
@@ -4317,7 +4337,7 @@ it.each([
     return;
   }
 
-  if (mode === 'colleague-swap') {
+  if (mode === 'colleague-swap' || mode === 'colleague-swap-after-storage') {
     // Tab A switches to colleague, then audit fails while A is still signed in as colleague.
     activeSession = null;
     act(() => tabA.refresh());
@@ -4329,6 +4349,16 @@ it.each([
     });
     const colleagueMarker = localStorage.getItem(marker);
     expect(colleagueMarker).not.toBeNull();
+    if (mode === 'colleague-swap-after-storage') {
+      // Deliver real StorageEvent so Tab B adopts colleagueMarker and lands on problem before clicking Sign out.
+      act(() => {
+        window.dispatchEvent(new StorageEvent('storage', { key: marker }));
+      });
+      await vi.waitFor(() => {
+        const snap = tabB.snapshot();
+        expect(snap.kind === 'problem' && snap.canSignOut).toBe(true);
+      });
+    }
     // Stale Tab B sends DELETE with admin's CSRF directly -> 403 stale_session without rotating marker or disturbing Tab A.
     const start = calls.length;
     act(() => tabB.changeCookie({ kind: 'logout' }));
@@ -4348,6 +4378,52 @@ it.each([
     act(() => tabA.changeCookie({ kind: 'logout' }));
     await vi.waitFor(() => expect(tabA.snapshot().kind).toBe('guest'));
     expect(activeSession).toBeNull();
+    // Delivering the logout StorageEvent to already-stale Tab B must never resurrect canSignOut.
+    act(() => {
+      window.dispatchEvent(new StorageEvent('storage', { key: marker }));
+    });
+    await vi.waitFor(() => {
+      const snap = tabB.snapshot();
+      expect(snap.kind === 'problem' && !snap.canSignOut).toBe(true);
+    });
+    return;
+  }
+
+  if (mode === 'retry-from-problem-after-503') {
+    // Tab A switches to colleague; Tab B gets storage + 503, retries Sign out after DELETE 503 + GET 503, and second DELETE 403 must not rotate marker.
+    activeSession = colleague;
+    auditDown = true;
+    localStorage.setItem(marker, 'colleague-generation');
+    act(() => {
+      window.dispatchEvent(new StorageEvent('storage', { key: marker }));
+    });
+    await vi.waitFor(() => {
+      const snap = tabB.snapshot();
+      expect(snap.kind === 'problem' && snap.canSignOut).toBe(true);
+    });
+    deleteFails = true;
+    act(() => tabB.changeCookie({ kind: 'logout' }));
+    await vi.waitFor(() => {
+      const snap = tabB.snapshot();
+      expect(
+        snap.kind === 'problem' &&
+          snap.canSignOut &&
+          snap.message.includes('Could not confirm sign-out'),
+      ).toBe(true);
+    });
+    const markerAfterFirst = localStorage.getItem(marker);
+    expect(markerAfterFirst).not.toBe('colleague-generation');
+    // Second Sign out attempt from problem gets 403 stale_session and must not pre-rotate marker.
+    const start = calls.length;
+    act(() => tabB.changeCookie({ kind: 'logout' }));
+    await vi.waitFor(() => {
+      const snap = tabB.snapshot();
+      expect(snap.kind === 'problem' && !snap.canSignOut).toBe(true);
+    });
+    const retryCalls = calls.slice(start);
+    expect(retryCalls[0]?.route).toBe('DELETE /session');
+    expect(header(retryCalls[0]!.init, 'X-CSRF-Token') === admin.csrfToken).toBe(true);
+    expect(localStorage.getItem(marker)).toBe(markerAfterFirst);
     return;
   }
 
@@ -4359,6 +4435,8 @@ it.each([
     }),
   );
   await putStarted.promise;
+  const markerAfterPut = localStorage.getItem(marker);
+  expect(markerAfterPut).not.toBeNull();
   if (mode === 'storage-delete-503') {
     deleteFails = true;
   }
@@ -4383,6 +4461,7 @@ it.each([
           Boolean(snap.notice?.text.includes('Could not confirm sign-out')),
       ).toBe(true);
     });
+    expect(localStorage.getItem(marker)).not.toBe(markerAfterPut);
   } else {
     await vi.waitFor(() => expect(tabB.snapshot().kind).toBe('guest'));
   }
@@ -4393,10 +4472,13 @@ it.each([
   expect(header(deleteCalls[0]!.init, 'X-CSRF-Token') === admin.csrfToken).toBe(true);
 });
 
-it('detects Hub switch during delayed initial GET /status on a cold start with empty localStorage', async () => {
+it('detects Hub switch during cold start with or without localStorage change, and fails closed when upstream flaps', async () => {
+  const hubB = { storeId: 'b'.repeat(32), runId: 'e'.repeat(32) };
+  const colleagueB = { ...colleague, storeId: hubB.storeId };
+
+  // 1. Cold start with empty localStorage where another tab wrote a marker during delayed initial GET /status.
   expect(localStorage.getItem(marker)).toBeNull();
   const initialStatus = Promise.withResolvers<Response>();
-  const hubB = { storeId: 'b'.repeat(32), runId: 'e'.repeat(32) };
   let statusCount = 0;
   serve((route) => {
     if (route === 'GET /status') {
@@ -4404,13 +4486,47 @@ it('detects Hub switch during delayed initial GET /status on a cold start with e
       return statusCount === 1 ? initialStatus.promise : Response.json(hubB);
     }
     if (route === 'GET /session') {
-      return snapshot(colleague);
+      return snapshot(colleagueB);
     }
   });
   page();
   localStorage.setItem(marker, 'other-tab-login');
   initialStatus.resolve(Response.json(status));
-  await screen.findByText(colleague.actorId);
+  await screen.findByText(colleagueB.actorId);
   expect(screen.getByText(hubB.storeId)).toBeDefined();
   await screen.findAllByText(/different Hub/);
+
+  // 2. Upstream switches between initial GET /status (Hub A) and GET /session (Hub B) without any localStorage marker change.
+  cleanup();
+  let statusReads = 0;
+  serve((route) => {
+    if (route === 'GET /status') {
+      statusReads += 1;
+      return Response.json(statusReads === 1 ? status : hubB);
+    }
+    if (route === 'GET /session') {
+      return snapshot(colleagueB);
+    }
+  });
+  page();
+  await screen.findByText(colleagueB.actorId);
+  expect(screen.getByText(hubB.storeId)).toBeDefined();
+  expect(screen.getByText(hubB.runId)).toBeDefined();
+  expect(screen.queryByText(status.storeId)).toBeNull();
+  await screen.findAllByText(/different Hub/);
+
+  // 3. Flapping upstream (GET /status -> Hub A, GET /session -> Hub B, recheck GET /status -> Hub A) fails closed without opening Hub B under Hub A IDs.
+  cleanup();
+  serve((route) => {
+    if (route === 'GET /status') {
+      return Response.json(status);
+    }
+    if (route === 'GET /session') {
+      return snapshot(colleagueB);
+    }
+  });
+  page();
+  await screen.findByRole('button', { name: 'Retry' });
+  expect(screen.queryByText(colleagueB.actorId)).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Sign out' })).toBeNull();
 });

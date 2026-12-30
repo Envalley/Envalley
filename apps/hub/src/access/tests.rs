@@ -254,8 +254,16 @@ impl Client {
         let (headers, snapshot) = self.send(request, 200).await;
         fields(
             &snapshot,
-            &["actorId", "login", "isAdmin", "csrfToken", "expiresAt"],
+            &[
+                "storeId",
+                "actorId",
+                "login",
+                "isAdmin",
+                "csrfToken",
+                "expiresAt",
+            ],
         );
+        assert!(snapshot["storeId"] == self.store_id);
         assert!(snapshot["login"] == login.to_ascii_lowercase());
         assert!(field(&snapshot, "expiresAt").ends_with('Z'));
         let csrf = field(&snapshot, "csrfToken");

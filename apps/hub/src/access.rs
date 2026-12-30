@@ -64,6 +64,7 @@ impl Revoke<'_> {
 
 struct Owner {
     db: Connection,
+    store_id: String,
     history: String,
     origin: String,
     clock: Clock,
@@ -84,6 +85,7 @@ struct Owner {
 impl Owner {
     fn new(
         db: Connection,
+        store_id: String,
         history: String,
         origin: String,
         clock: Clock,
@@ -91,6 +93,7 @@ impl Owner {
     ) -> Self {
         Self {
             db,
+            store_id,
             history,
             origin,
             clock,
@@ -238,7 +241,7 @@ impl Owner {
                     else {
                         return Err(FORBIDDEN);
                     };
-                    owner.sessions[&hash].snapshot(None)
+                    owner.sessions[&hash].snapshot(&owner.store_id, None)
                 }
                 Command::Me => Ok(Response::Ok(
                     json!({"actorId": user.actor, "kind":user.kind()}),

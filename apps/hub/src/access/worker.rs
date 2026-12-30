@@ -105,10 +105,11 @@ impl Hub {
         let channels = Arc::new(Registry::default());
         let registry = channels.clone();
         let public = origin.to_owned();
+        let store_id = status.store_id.clone();
         let handle = thread::Builder::new()
             .name("access".into())
             .spawn(move || {
-                let owner = Owner::new(db, history_id, public, clock, registry);
+                let owner = Owner::new(db, store_id, history_id, public, clock, registry);
                 run(requests, owner, life)
             })?;
         let access = Access {
