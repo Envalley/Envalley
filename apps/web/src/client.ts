@@ -365,7 +365,10 @@ export class Client {
 
   private storageBlocked(invited = this.invitation !== null, warnOthers = false) {
     const prefix = this.blockedPrefix();
-    const closeOthers = warnOthers ? 'Close any other open windows for this address. ' : '';
+    const closeOthers =
+      warnOthers || (this.staleSession && this.ownsMarker())
+        ? 'Close any other open windows for this address. '
+        : '';
     this.blockedBy = { kind: 'storage', invited };
     this.problem(
       prefix +
@@ -541,11 +544,19 @@ export class Client {
     allowSwitch = true,
   ): Promise<{ ok: true; session: hub.LiveSession | null } | { ok: false }> {
     const session = await hub.getSession(signal);
-    if (!this.current(signal, !session && this.ownsMarker()) || !this.connection) {
+    if (signal.aborted || !this.connection) {
       return { ok: false };
     }
-    if (session && session.storeId !== this.connection.status.storeId) {
-      this.resetContext(this.ownsMarker());
+    const switchedStore = session !== null && session.storeId !== this.connection.status.storeId;
+    if (!this.current(signal, (!session || switchedStore) && this.ownsMarker())) {
+      return { ok: false };
+    }
+    if (switchedStore) {
+      const owns = this.ownsMarker();
+      this.resetContext();
+      if (owns && !this.invalidateMarker()) {
+        return { ok: false };
+      }
       if (this.view.kind !== 'waiting') {
         this.show({ kind: 'waiting' });
       }
@@ -617,7 +628,7 @@ export class Client {
       }
       this.generation = marker;
     } catch {
-      this.storageBlocked(invited, this.staleSession && this.ownsMarker());
+      this.storageBlocked(invited);
       return;
     }
     this.locked(signal, async () => {
@@ -630,11 +641,13 @@ export class Client {
           localStorage.setItem(sessionKey, this.generation);
         } catch {
           if (this.staleSession && this.ownsMarker()) {
-            this.invalidateMarker();
+            if (!this.invalidateMarker()) {
+              return;
+            }
+          } else {
+            this.storageBlocked();
             return;
           }
-          this.storageBlocked();
-          return;
         }
       }
       if (!initial && (!(await this.checkStore(signal)) || !this.current(signal))) {
@@ -642,7 +655,11 @@ export class Client {
       }
       const read = await this.readSession(signal);
       if (read.ok && this.current(signal)) {
-        if (!read.session && this.ownsMarker() && !this.invalidateMarker()) {
+        if (
+          (!read.session || (this.session !== null && !sameSession(read.session, this.session))) &&
+          this.ownsMarker() &&
+          !this.invalidateMarker()
+        ) {
           return;
         }
         this.install(read.session, notice);
@@ -745,11 +762,12 @@ export class Client {
   }
 
   private rotate() {
+    const owns = this.ownsMarker();
     try {
       const marker = crypto.randomUUID();
       localStorage.setItem(sessionKey, marker);
       this.generation = marker;
-      if (this.session !== null) {
+      if (owns) {
         this.sessionGeneration = marker;
       }
       return true;
@@ -824,11 +842,15 @@ export class Client {
         const before = read.session;
         const replaced = !sameSession(before, expected);
         if (replaced) {
+          const owns = this.ownsMarker();
           if (before) {
             this.resetContext();
           } else {
             this.session = null;
             this.staleSession = true;
+          }
+          if (owns && !this.invalidateMarker()) {
+            return;
           }
           this.noteContext('changed');
         }
@@ -840,9 +862,6 @@ export class Client {
           return;
         }
         if (replaced) {
-          if (!before && this.ownsMarker() && !this.invalidateMarker()) {
-            return;
-          }
           this.install(before, changed);
           return;
         }
@@ -850,7 +869,11 @@ export class Client {
       let rotated = false;
       let invalidated = false;
       let storageFailed = false;
-      const advanceLogout = (expectedMarker: string | null, syncOnMismatch: boolean) => {
+      const advanceLogout = (
+        expectedMarker: string | null,
+        syncOnMismatch: boolean,
+        keepOwner = false,
+      ) => {
         try {
           const marker = localStorage.getItem(sessionKey);
           if (marker !== expectedMarker) {
@@ -863,7 +886,7 @@ export class Client {
             const next = crypto.randomUUID();
             localStorage.setItem(sessionKey, next);
             this.generation = next;
-            this.sessionGeneration = syncOnMismatch && this.session !== null ? next : null;
+            this.sessionGeneration = keepOwner && this.session !== null ? next : null;
             rotated = true;
             invalidated = true;
             return true;
@@ -888,7 +911,7 @@ export class Client {
       };
       if (action.kind === 'logout') {
         if (verifiedSession) {
-          advanceLogout(beforeGeneration, true);
+          advanceLogout(beforeGeneration, true, true);
         } else {
           try {
             this.generation = localStorage.getItem(sessionKey);
@@ -909,7 +932,7 @@ export class Client {
       let issued: hub.Session | null = null;
       let notice: Notice | null = null;
       let storeChecked = false;
-      const rotateLogout = () => {
+      const rotateLogout = (keepOwner = false) => {
         if (
           storageFailed ||
           rotated ||
@@ -919,7 +942,7 @@ export class Client {
         ) {
           return;
         }
-        if (advanceLogout(generation, false)) {
+        if (advanceLogout(generation, false, keepOwner)) {
           generation = this.generation;
         }
       };
@@ -1097,7 +1120,7 @@ export class Client {
           }
         } else {
           if (action.kind === 'logout') {
-            rotateLogout();
+            rotateLogout(true);
           }
           const state = storageFailed ? 'storage' : contextState();
           if (state === 'storage') {
@@ -1105,7 +1128,10 @@ export class Client {
             return;
           }
           if (state === 'same') {
-            this.pending = { kind: 'uncertain', what: action.kind };
+            this.pending =
+              action.kind === 'login' && this.invitation !== null
+                ? null
+                : { kind: 'uncertain', what: action.kind };
           }
           if (!this.current(signal)) {
             return;
@@ -1125,9 +1151,17 @@ export class Client {
       const switchedSession = !sameSession(after, expectedAfter);
       if (!after) {
         this.session = null;
-        this.sessionGeneration = null;
+        if (rotated) {
+          this.sessionGeneration = null;
+        } else {
+          this.staleSession = true;
+        }
       } else if (switchedSession) {
+        const owns = this.ownsMarker();
         this.resetContext();
+        if (owns && !this.invalidateMarker()) {
+          return;
+        }
       }
       if (after && switchedSession) {
         this.noteContext('changed');
@@ -1315,7 +1349,8 @@ export class Client {
   }
 
   private failed(signal: AbortSignal, error: unknown, fallback: string, recheck = true) {
-    if (!this.current(signal)) {
+    const cause = error instanceof IncompleteAccount ? error.cause : error;
+    if (!this.current(signal, hub.stale(cause) && this.ownsMarker())) {
       return;
     }
     if (error instanceof IncompleteAccount) {
@@ -1455,9 +1490,6 @@ export class Client {
       }
       if (hub.stale(error)) {
         this.pending = null;
-        if (!this.current(signal)) {
-          return;
-        }
         throw error;
       }
       if (error instanceof hub.HubError && error.status < 500) {
@@ -1496,18 +1528,19 @@ export class Client {
           }
           const user = read.session;
           if (!user || !sameSession(user, session)) {
+            const owns = this.ownsMarker();
             if (user) {
               this.resetContext();
             } else {
               this.session = null;
               this.staleSession = true;
             }
+            if (owns && !this.invalidateMarker()) {
+              return;
+            }
             this.noteContext('changed');
             this.show({ kind: 'waiting' });
             if (!(await this.checkStore(signal)) || !this.current(signal)) {
-              return;
-            }
-            if (!user && this.ownsMarker() && !this.invalidateMarker()) {
               return;
             }
             this.install(user, changed);

@@ -59,7 +59,7 @@ async fn run() -> Result<ExitCode> {
             Store::init(dir, &login, &password)?;
             let _ = report_result(
                 io::stdout(),
-                format!("Initialized {path}. Run envalley-hub serve {path}"),
+                format!("Initialized {path}. Run envalley-hub serve DIR to start the Hub."),
             );
         }
         ("inspect", 2) => {

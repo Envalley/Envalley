@@ -88,7 +88,7 @@ fn init(dir: &Path) {
     let mut init = run(hub().arg("init").arg(dir), &credentials("Admin"));
     assert!(init.wait().success());
     let lines = init.stdout.iter().collect::<Vec<_>>().join("\n");
-    assert!(lines.contains("Initialized") && lines.contains("serve"));
+    assert!(lines.contains("Initialized") && lines.contains("Run envalley-hub serve DIR"));
 }
 
 fn copy_store(source: &Path, name: &str) -> PathBuf {
@@ -1104,6 +1104,14 @@ fn init_strips_inherited_setgid_bit_from_parent_directory() {
     assert_eq!(output.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&output.stderr).contains("mode 0700"));
     assert_eq!(fs::metadata(&dir).unwrap().mode() & 0o7777, 0o2700);
+
+    // Paths with spaces must succeed and never print a broken unquoted serve command.
+    let spaced = root.path().join("team data");
+    let mut spaced_init = run(hub().arg("init").arg(&spaced), &credentials("Admin"));
+    assert!(spaced_init.wait().success());
+    let spaced_out = spaced_init.stdout.iter().collect::<Vec<_>>().join("\n");
+    assert!(spaced_out.contains("Run envalley-hub serve DIR to start the Hub."));
+    assert!(!spaced_out.contains("serve team data"));
 
     // A FIFO in place of the parent directory must fail immediately without blocking.
     let pipe = root.path().join("pipe");

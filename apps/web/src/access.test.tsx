@@ -5387,13 +5387,21 @@ it('does not install a session or schedule expiry timers after disconnecting dur
 it.each([
   'refresh-restart',
   'refresh-remote-revoke',
+  'refresh-200-session-swap',
   'navigate-401-restart',
   'navigate-401-status-503-retry',
   'password-preflight-401-restart',
+  'password-preflight-401-revoke',
   'issued-verify-401-restart',
+  'issued-verify-401-revoke',
   'readsession-store-switch',
   'stale-quota-remove-fallback',
+  'stale-quota-transient-setItem',
   'restart-getItem-warn-others',
+  'navigate-401-getItem-warn-others',
+  'readsession-switch-getItem-warn-others',
+  'recheck-null-marker-503-retry',
+  'logout-problem-503-retry-restart',
   'sibling-relogin-503-retry',
   'logout-403-then-401',
   'logout-401-external-marker-swap',
@@ -5415,8 +5423,11 @@ it.each([
     let issuedToken = false;
     let issuedSecondToken = false;
     let failAccountRead = false;
+    let holdAccountRead = false;
+    let accountReadHeld = false;
     let statusUnavailable = false;
     let sessionUnavailable = false;
+    let failDelete = false;
     let deleteStarted = false;
     let holdNextSession = false;
     let sessionHeld = false;
@@ -5424,9 +5435,11 @@ it.each([
     let statusHeld = false;
     let switchSessionOnNextRead = false;
     let restartOnNextSession = false;
+    let revokeOnNextSession = false;
     const pendingDelete = Promise.withResolvers<Response>();
     const pendingSession = Promise.withResolvers<Response>();
     const pendingStatus = Promise.withResolvers<Response>();
+    const pendingAccountRead = Promise.withResolvers<Response>();
     serve((route, init) => {
       if (route === 'GET /status') {
         if (holdNextStatus && !statusHeld) {
@@ -5452,6 +5465,12 @@ it.each([
           active = null;
           return unverified();
         }
+        if (revokeOnNextSession) {
+          revokeOnNextSession = false;
+          active = null;
+          statusUnavailable = true;
+          return unverified();
+        }
         if (sessionUnavailable) {
           return unavailable();
         }
@@ -5465,10 +5484,16 @@ it.each([
         issuedSecondToken = true;
         if (mode === 'issued-verify-401-restart') {
           restartOnNextSession = true;
+        } else if (mode === 'issued-verify-401-revoke') {
+          revokeOnNextSession = true;
         }
         return issued({ ...secondToken, token: 'z'.repeat(43) });
       }
       if (route === 'GET /me/tokens') {
+        if (holdAccountRead && !accountReadHeld) {
+          accountReadHeld = true;
+          return pendingAccountRead.promise;
+        }
         if (failAccountRead) {
           return unverified();
         }
@@ -5484,6 +5509,9 @@ it.each([
       }
       if (route === 'DELETE /session') {
         deleteStarted = true;
+        if (failDelete) {
+          return unavailable();
+        }
         if (mode === 'logout-401-external-marker-swap') {
           return pendingDelete.promise;
         }
@@ -5519,10 +5547,13 @@ it.each([
     if (
       mode === 'refresh-restart' ||
       mode === 'refresh-remote-revoke' ||
+      mode === 'refresh-200-session-swap' ||
       mode === 'navigate-401-restart' ||
       mode === 'navigate-401-status-503-retry' ||
       mode === 'password-preflight-401-restart' ||
+      mode === 'password-preflight-401-revoke' ||
       mode === 'issued-verify-401-restart' ||
+      mode === 'issued-verify-401-revoke' ||
       mode === 'readsession-store-switch'
     ) {
       const { first, second, revealed, markerBefore } = await openRevealedPair();
@@ -5552,6 +5583,10 @@ it.each([
         // Keep runId unchanged so only !read.session can rotate the marker.
         active = null;
         act(() => second.refresh());
+      } else if (mode === 'refresh-200-session-swap') {
+        // Keep storeId, runId, and marker unchanged while the cookie swaps to colleague.
+        active = colleague;
+        act(() => second.refresh());
       } else if (mode === 'navigate-401-restart') {
         currentStatus = restartedStatus;
         active = null;
@@ -5569,8 +5604,16 @@ it.each([
         expect(localStorage.getItem(marker)).toBe(markerBefore);
         statusUnavailable = false;
         act(() => second.refresh());
-      } else if (mode === 'password-preflight-401-restart') {
-        currentStatus = restartedStatus;
+      } else if (
+        mode === 'password-preflight-401-restart' ||
+        mode === 'password-preflight-401-revoke'
+      ) {
+        if (mode === 'password-preflight-401-restart') {
+          currentStatus = restartedStatus;
+        } else {
+          // Keep runId unchanged and fail /status so invalidation must happen immediately on 401.
+          statusUnavailable = true;
+        }
         active = null;
         act(() =>
           second.changeCookie({
@@ -5579,31 +5622,61 @@ it.each([
             newPassword: password + '2',
           }),
         );
-      } else if (mode === 'issued-verify-401-restart') {
+      } else if (mode === 'issued-verify-401-restart' || mode === 'issued-verify-401-revoke') {
         act(() => second.change({ kind: 'token', name: secondToken.name }));
       } else {
         switchSessionOnNextRead = true;
         act(() => second.refresh());
       }
 
-      const expectedSecondKind = mode === 'readsession-store-switch' ? 'dashboard' : 'guest';
+      const immediateProblem =
+        mode === 'password-preflight-401-revoke' || mode === 'issued-verify-401-revoke';
+      const expectedSecondKind = immediateProblem
+        ? 'problem'
+        : mode === 'readsession-store-switch' || mode === 'refresh-200-session-swap'
+          ? 'dashboard'
+          : 'guest';
       await vi.waitFor(() => expect(second.snapshot().kind).toBe(expectedSecondKind));
       const markerAfter = localStorage.getItem(marker);
       expect(markerAfter).not.toBe(markerBefore);
       await expect(first.copy(revealed)).rejects.toThrow('Access changed');
       expect(copy.mock.calls.length).toBe(0);
       expectSecretHidden(secret);
-      act(() => {
-        window.dispatchEvent(new StorageEvent('storage', { key: marker }));
-      });
-      await vi.waitFor(() => expect(first.snapshot().kind).toBe(expectedSecondKind));
+      if (immediateProblem) {
+        statusUnavailable = false;
+        act(() => first.refresh());
+      } else {
+        act(() => {
+          window.dispatchEvent(new StorageEvent('storage', { key: marker }));
+        });
+      }
+      const expectedFirstKind =
+        mode === 'readsession-store-switch' || mode === 'refresh-200-session-swap'
+          ? 'dashboard'
+          : 'guest';
+      await vi.waitFor(() => expect(first.snapshot().kind).toBe(expectedFirstKind));
       expect(localStorage.getItem(marker)).toBe(markerAfter);
       return;
     }
 
-    if (mode === 'stale-quota-remove-fallback') {
-      const { first, second, revealed } = await openRevealedPair();
+    if (mode === 'stale-quota-remove-fallback' || mode === 'stale-quota-transient-setItem') {
+      const { first, second, revealed, markerBefore } = await openRevealedPair();
       failAccountRead = true;
+      active = null;
+      if (mode === 'stale-quota-transient-setItem') {
+        vi.spyOn(Storage.prototype, 'setItem').mockImplementationOnce(() => {
+          throw new DOMException('Quota exceeded', 'QuotaExceededError');
+        });
+        act(() => second.navigate({ kind: 'account' }));
+        // Must continue to guest instead of hanging forever in waiting after invalidateMarker() succeeds.
+        await vi.waitFor(() => expect(second.snapshot().kind).toBe('guest'));
+        expect(localStorage.getItem(marker)).not.toBe(markerBefore);
+        await expect(first.copy(revealed)).rejects.toThrow('Access changed');
+        expect(copy.mock.calls.length).toBe(0);
+        expectSecretHidden(secret);
+        vi.restoreAllMocks();
+        return;
+      }
       vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
         throw new DOMException('Quota exceeded', 'QuotaExceededError');
       });
@@ -5624,17 +5697,39 @@ it.each([
       return;
     }
 
-    if (mode === 'restart-getItem-warn-others') {
+    if (
+      mode === 'restart-getItem-warn-others' ||
+      mode === 'navigate-401-getItem-warn-others' ||
+      mode === 'readsession-switch-getItem-warn-others'
+    ) {
       const { second } = await openRevealedPair();
-      currentStatus = restartedStatus;
-      active = null;
-      holdNextStatus = true;
-      act(() => second.refresh());
-      await vi.waitFor(() => expect(statusHeld).toBe(true));
-      vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
-        throw new DOMException('Denied', 'SecurityError');
-      });
-      pendingStatus.resolve(Response.json(restartedStatus));
+      if (mode === 'restart-getItem-warn-others') {
+        currentStatus = restartedStatus;
+        active = null;
+        holdNextStatus = true;
+        act(() => second.refresh());
+        await vi.waitFor(() => expect(statusHeld).toBe(true));
+        vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
+          throw new DOMException('Denied', 'SecurityError');
+        });
+        pendingStatus.resolve(Response.json(restartedStatus));
+      } else if (mode === 'navigate-401-getItem-warn-others') {
+        holdAccountRead = true;
+        act(() => second.navigate({ kind: 'account' }));
+        await vi.waitFor(() => expect(accountReadHeld).toBe(true));
+        vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
+          throw new DOMException('Denied', 'SecurityError');
+        });
+        pendingAccountRead.resolve(unverified());
+      } else {
+        holdNextSession = true;
+        act(() => second.refresh());
+        await vi.waitFor(() => expect(sessionHeld).toBe(true));
+        vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
+          throw new DOMException('Denied', 'SecurityError');
+        });
+        pendingSession.resolve(snapshot(colleagueB));
+      }
       await vi.waitFor(() =>
         expect(safeView(second.snapshot())).toEqual({
           kind: 'problem',
@@ -5645,6 +5740,74 @@ it.each([
         }),
       );
       vi.restoreAllMocks();
+      return;
+    }
+
+    if (mode === 'recheck-null-marker-503-retry') {
+      page();
+      await screen.findByText(admin.actorId);
+      statusUnavailable = true;
+      localStorage.removeItem(marker);
+      act(() => {
+        window.dispatchEvent(new StorageEvent('storage', { key: marker }));
+      });
+      await screen.findByRole('button', { name: 'Retry' });
+      const adoptedMarker = localStorage.getItem(marker);
+      expect(adoptedMarker).not.toBeNull();
+      // Hub restarts and a fresh sibling adopts adoptedMarker under colleague; second's Retry must not overwrite it.
+      statusUnavailable = false;
+      currentStatus = restartedStatus;
+      active = colleague;
+      const first = open();
+      await vi.waitFor(() => expect(first.snapshot().kind).toBe('dashboard'));
+      expect(localStorage.getItem(marker)).toBe(adoptedMarker);
+      click('Retry');
+      await screen.findByText(colleague.actorId);
+      expect(localStorage.getItem(marker)).toBe(adoptedMarker);
+      return;
+    }
+
+    if (mode === 'logout-problem-503-retry-restart') {
+      const first = page();
+      await screen.findByText(admin.actorId);
+      const second = open();
+      await vi.waitFor(() => expect(second.snapshot().kind).toBe('dashboard'));
+      sessionUnavailable = true;
+      act(() => second.navigate({ kind: 'account' }));
+      await vi.waitFor(() =>
+        expect(safeView(second.snapshot())).toMatchObject({ kind: 'problem', canSignOut: true }),
+      );
+      const markerBefore = localStorage.getItem(marker);
+      failDelete = true;
+      act(() => second.changeCookie({ kind: 'logout' }));
+      await vi.waitFor(() => expect(localStorage.getItem(marker)).not.toBe(markerBefore));
+      await vi.waitFor(() =>
+        expect(safeView(second.snapshot())).toMatchObject({ kind: 'problem', retry: true }),
+      );
+      const markerAfter503 = localStorage.getItem(marker);
+      // Hub recovers while admin is still active; first syncs to markerAfter503 and reveals a token.
+      sessionUnavailable = false;
+      failDelete = false;
+      act(() => {
+        window.dispatchEvent(new StorageEvent('storage', { key: marker }));
+      });
+      await screen.findByText(admin.actorId);
+      input('Token name', token.name);
+      click('Create token');
+      await expectSecretVisible(secret);
+      const revealed = first.snapshot();
+      if (revealed.kind !== 'dashboard' || !revealed.secret) {
+        throw new Error('Expected revealed secret');
+      }
+      // Hub restarts; second clicks Retry and must still own markerAfter503 to invalidate first.
+      currentStatus = restartedStatus;
+      active = null;
+      act(() => second.refresh());
+      await vi.waitFor(() => expect(second.snapshot().kind).toBe('guest'));
+      expect(localStorage.getItem(marker)).not.toBe(markerAfter503);
+      await expect(first.copy(revealed.secret)).rejects.toThrow('Access changed');
+      expect(copy.mock.calls.length).toBe(0);
+      expectSecretHidden(secret);
       return;
     }
 
@@ -5734,6 +5897,7 @@ it.each([
   'login-401-503-hashchange-401',
   'login-429-503-hashchange-401',
   'inflight-login-429-hashchange',
+  'inflight-login-503-hashchange',
 ] as const)(
   'handles invitation links cleanly across prior password and login outcomes (%s)',
   async (mode) => {
@@ -5743,7 +5907,10 @@ it.each([
     let submitted = false;
     let heldFirst = false;
     let sessionUnavailable = false;
-    const guestStart = mode.startsWith('login-') || mode === 'inflight-login-429-hashchange';
+    const guestStart =
+      mode.startsWith('login-') ||
+      mode === 'inflight-login-429-hashchange' ||
+      mode === 'inflight-login-503-hashchange';
     serve((route) => {
       if (route === 'PUT /me/password') {
         submitted = true;
@@ -5756,7 +5923,7 @@ it.each([
       }
       if (route === 'POST /session') {
         submitted = true;
-        if (mode === 'inflight-login-429-hashchange') {
+        if (mode === 'inflight-login-429-hashchange' || mode === 'inflight-login-503-hashchange') {
           return pendingWrite.promise;
         }
         return mode === 'login-429-503-hashchange-401'
@@ -5784,7 +5951,7 @@ it.each([
     });
 
     const client = page();
-    if (mode === 'inflight-login-429-hashchange') {
+    if (mode === 'inflight-login-429-hashchange' || mode === 'inflight-login-503-hashchange') {
       await screen.findByLabelText('Login');
       input('Login', admin.login);
       input('Password', password);
@@ -5796,9 +5963,14 @@ it.each([
         window.dispatchEvent(new HashChangeEvent('hashchange'));
       });
       unwatch();
-      pendingWrite.resolve(Response.json({ error: 'rate_limited' }, { status: 429 }));
+      pendingWrite.resolve(
+        mode === 'inflight-login-503-hashchange'
+          ? unavailable()
+          : Response.json({ error: 'rate_limited' }, { status: 429 }),
+      );
       await screen.findByRole('button', { name: 'Accept invitation' });
       expect(screen.queryByText(/Too many requests/)).toBeNull();
+      expect(screen.queryByText(/Could not confirm sign-in/)).toBeNull();
       return;
     }
 
