@@ -56,6 +56,8 @@ impl Store {
 
     fn prepare_metadata(&mut self) -> Result<Transaction<'_>> {
         let tx = self.db.transaction()?;
+        #[cfg(test)]
+        tests::assert_wal_full(&tx);
         tx.execute_batch(
             "CREATE TABLE hub_metadata (
                 id INTEGER PRIMARY KEY CHECK(id = 1),

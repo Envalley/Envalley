@@ -34,7 +34,7 @@ fn actual_sqlite_settings_and_write_availability() {
     other.execute_batch("BEGIN IMMEDIATE; ROLLBACK;").unwrap();
 }
 
-fn assert_wal_full(db: &Connection) {
+pub(super) fn assert_wal_full(db: &Connection) {
     let mode: String = db
         .query_one("PRAGMA journal_mode", [], |r| r.get(0))
         .unwrap();
@@ -113,7 +113,6 @@ async fn init_and_shutdown_boundaries() {
                 .db
                 .pragma_update(None, "wal_autocheckpoint", 0)
                 .unwrap();
-            assert_wal_full(&store.db);
             let tx = store.prepare_metadata().unwrap();
             println!("Before commit");
             wait_for_parent();
