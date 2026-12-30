@@ -24,6 +24,7 @@ function expectError() {
 }
 
 it('announces loading and then both IDs from the response without polling', async () => {
+  vi.useFakeTimers();
   const pending = Promise.withResolvers<Response>();
   const request = vi.fn<typeof fetch>().mockReturnValue(pending.promise);
   vi.stubGlobal('fetch', request);
@@ -31,8 +32,12 @@ it('announces loading and then both IDs from the response without polling', asyn
   const region = screen.getByRole('status');
   expect(region.textContent).toContain('Checking Hub…');
   expect(screen.queryByRole('button')).toBeNull();
-  pending.resolve(Response.json(example));
-  await screen.findByText('Connected');
+  await act(async () => {
+    pending.resolve(Response.json(example));
+    await pending.promise;
+  });
+  expect(region.textContent).toContain('Connected');
+  await act(() => vi.advanceTimersByTimeAsync(30_000));
   expect(screen.getByRole('status')).toBe(region);
   expect(region.textContent).toContain('Connected');
   expect(screen.getByText(example.storeId)).toBeDefined();
