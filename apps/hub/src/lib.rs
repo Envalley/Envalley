@@ -1,4 +1,15 @@
-//! HTTP answers describe this process and its store at successful startup.
+//! Embedded Web client and authoritative access service for one installation.
+
+mod access;
+mod audit;
+mod http;
+pub mod input;
+mod security;
+mod server;
+pub mod store;
+
+pub use access::Hub;
+pub use server::serve;
 
 use axum::{
     Json, Router,
@@ -15,8 +26,9 @@ pub struct Status {
     pub run_id: String,
 }
 
-pub fn router(status: Status) -> Router {
-    let mut routes = Router::new()
+pub fn router(hub: &Hub) -> Router {
+    let status = hub.status().clone();
+    let mut routes = http::routes(hub)
         .route(
             "/api/status",
             get(move || async move { ([(header::CACHE_CONTROL, "no-store")], Json(status)) })
@@ -70,7 +82,13 @@ fn web(
 ) -> axum::routing::MethodRouter {
     get(move || async move {
         (
-            [(header::CONTENT_TYPE, mime), (header::CACHE_CONTROL, cache)],
+            [
+                (header::CONTENT_TYPE, mime),
+                (header::CACHE_CONTROL, cache),
+                (header::CONTENT_SECURITY_POLICY, "frame-ancestors 'none'"),
+                (header::REFERRER_POLICY, "no-referrer"),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            ],
             bytes,
         )
     })

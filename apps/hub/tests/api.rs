@@ -1,6 +1,6 @@
 use std::{fs, os::unix::fs::symlink};
 
-use app_hub::{Status, router};
+use app_hub::{Hub, Status, router, store::Store};
 use axum::{
     body::{Body, to_bytes},
     http::{HeaderMap, Request, StatusCode, header},
@@ -12,12 +12,32 @@ fn example() -> Value {
     serde_json::from_str(include_str!("../../../fixtures/status.json")).unwrap()
 }
 
-async fn request(method: &str, path: &str, expected: StatusCode) -> (HeaderMap, Vec<u8>) {
+fn installation() -> (tempfile::TempDir, Hub) {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("store");
+    let mut password = [0; 32];
+    getrandom::fill(&mut password).unwrap();
+    Store::init(&dir, "admin", &format!("{password:x?}")).unwrap();
+    let hub = Hub::start(Store::open(&dir).unwrap(), "http://localhost:9000").unwrap();
+    (root, hub)
+}
+
+#[test]
+fn status_wire_format() {
     let status = Status {
         store_id: "0123456789abcdef0123456789abcdef".into(),
         run_id: "fedcba9876543210fedcba9876543210".into(),
     };
-    let response = router(status)
+    assert_eq!(serde_json::to_value(status).unwrap(), example());
+}
+
+async fn request(
+    hub: &Hub,
+    method: &str,
+    path: &str,
+    expected: StatusCode,
+) -> (HeaderMap, Vec<u8>) {
+    let response = router(hub)
         .oneshot(
             Request::builder()
                 .method(method)
@@ -36,7 +56,7 @@ async fn request(method: &str, path: &str, expected: StatusCode) -> (HeaderMap, 
             .headers
             .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN)
     );
-    if expected == StatusCode::METHOD_NOT_ALLOWED {
+    if expected == StatusCode::METHOD_NOT_ALLOWED && matches!(path, "/api/status" | "/") {
         assert_eq!(parts.headers[header::ALLOW], "GET, HEAD");
     }
     (
@@ -47,9 +67,20 @@ async fn request(method: &str, path: &str, expected: StatusCode) -> (HeaderMap, 
 
 #[tokio::test]
 async fn api_responses_are_json_and_never_cached() {
+    let (_root, hub) = installation();
     for (method, path, code, body) in [
-        ("GET", "/api/status", StatusCode::OK, example()),
-        ("GET", "/api/status?foo", StatusCode::OK, example()),
+        (
+            "GET",
+            "/api/status",
+            StatusCode::OK,
+            serde_json::to_value(hub.status()).unwrap(),
+        ),
+        (
+            "GET",
+            "/api/status?foo",
+            StatusCode::OK,
+            serde_json::to_value(hub.status()).unwrap(),
+        ),
         (
             "GET",
             "/api",
@@ -87,12 +118,12 @@ async fn api_responses_are_json_and_never_cached() {
             json!({"error":"method_not_allowed"}),
         ),
     ] {
-        let (headers, bytes) = request(method, path, code).await;
+        let (headers, bytes) = request(&hub, method, path, code).await;
         assert_eq!(headers[header::CONTENT_TYPE], "application/json");
         assert_eq!(headers[header::CACHE_CONTROL], "no-store");
         assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), body);
         if method == "GET" {
-            let (head, bytes) = request("HEAD", path, code).await;
+            let (head, bytes) = request(&hub, "HEAD", path, code).await;
             assert_eq!(head, headers);
             assert!(bytes.is_empty());
         }
@@ -104,6 +135,7 @@ mod assets;
 
 #[tokio::test]
 async fn embedded_page_and_assets_match_the_web_build_byte_for_byte() {
+    let (_root, hub) = installation();
     let root = std::path::Path::new("../web/dist");
     let mut entries: Vec<_> = root
         .read_dir()
@@ -128,7 +160,7 @@ async fn embedded_page_and_assets_match_the_web_build_byte_for_byte() {
     assert!(files.iter().any(|(_, mime)| *mime == "text/javascript"));
     assert!(files.iter().any(|(_, mime)| *mime == "text/css"));
     for (url, mime) in files {
-        let (headers, bytes) = request("GET", &format!("{url}?v=1"), StatusCode::OK).await;
+        let (headers, bytes) = request(&hub, "GET", &format!("{url}?v=1"), StatusCode::OK).await;
         assert_eq!(headers[header::CONTENT_TYPE], mime);
         let (path, cache) = if url == "/" {
             ("index.html", "no-store")
@@ -137,15 +169,16 @@ async fn embedded_page_and_assets_match_the_web_build_byte_for_byte() {
         };
         assert_eq!(headers[header::CACHE_CONTROL], cache);
         assert_eq!(bytes, fs::read(root.join(path)).unwrap());
-        let (head, bytes) = request("HEAD", &url, StatusCode::OK).await;
+        let (head, bytes) = request(&hub, "HEAD", &url, StatusCode::OK).await;
         assert_eq!(head, headers);
         assert!(bytes.is_empty());
-        request("POST", &url, StatusCode::METHOD_NOT_ALLOWED).await;
+        request(&hub, "POST", &url, StatusCode::METHOD_NOT_ALLOWED).await;
     }
 }
 
 #[tokio::test]
 async fn web_paths_are_exact_with_no_disk_or_shell_fallback() {
+    let (_root, hub) = installation();
     for url in [
         "/index.html",
         "/other",
@@ -156,9 +189,9 @@ async fn web_paths_are_exact_with_no_disk_or_shell_fallback() {
         "/.local-data/hub.sqlite3",
         "/src/main.tsx",
     ] {
-        let (headers, bytes) = request("GET", url, StatusCode::NOT_FOUND).await;
+        let (headers, bytes) = request(&hub, "GET", url, StatusCode::NOT_FOUND).await;
         assert!(bytes.is_empty());
-        let (head, bytes) = request("HEAD", url, StatusCode::NOT_FOUND).await;
+        let (head, bytes) = request(&hub, "HEAD", url, StatusCode::NOT_FOUND).await;
         assert_eq!(headers, head);
         assert!(bytes.is_empty());
     }

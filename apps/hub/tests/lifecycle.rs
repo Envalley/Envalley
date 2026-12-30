@@ -2,17 +2,18 @@ mod support;
 
 use std::{
     collections::HashSet,
-    fs::{self, Permissions},
-    io::{self, Read},
+    fs::{self, DirBuilder, File, Permissions},
+    io::{self, Read, Write},
     net::TcpListener,
     os::unix::{
-        fs::{MetadataExt, PermissionsExt, symlink},
+        fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink},
         process::ExitStatusExt,
     },
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
 };
 
+use argon2::{Argon2, PasswordHash, PasswordVerifier};
 use rusqlite::{Connection, OpenFlags, types::Value};
 use rustix::{
     fs::{OFlags, fcntl_getfl, fcntl_setfl},
@@ -25,12 +26,40 @@ const HUB: &str = env!("CARGO_BIN_EXE_app-hub");
 
 fn hub() -> Command {
     let mut cmd = Command::new(HUB);
-    cmd.env_remove("HOST").env("PORT", "0");
+    cmd.env_remove("HOST")
+        .env_remove("ENVALLEY_PUBLIC_ORIGIN")
+        .env("PORT", "0");
     cmd
 }
 
+fn credentials(login: &str) -> String {
+    format!("{login}\nSynthetic input for {login}\nSynthetic input for {login}\n")
+}
+
+fn stdin(data: &str) -> io::PipeReader {
+    let (reader, mut writer) = io::pipe().unwrap();
+    writer.write_all(data.as_bytes()).unwrap();
+    reader
+}
+
+fn run(cmd: &mut Command, input: &str) -> Process {
+    Process::spawn_with_io(cmd, stdin(input), Stdio::piped())
+}
+
 fn fail(cmd: &mut Command, reason: &str) {
-    assert_failure(Process::spawn(cmd.stderr(Stdio::piped())), reason);
+    assert_failure(run(cmd.stderr(Stdio::piped()), ""), reason);
+}
+
+fn reset_fails(dir: &Path, reason: &str) {
+    let reset = run(
+        hub()
+            .arg("reset-password")
+            .arg(dir)
+            .arg("admin")
+            .stderr(Stdio::piped()),
+        "New synthetic input\nNew synthetic input\n",
+    );
+    assert_failure(reset, reason);
 }
 
 fn assert_failure(mut process: Process, reason: &str) {
@@ -43,15 +72,34 @@ fn assert_failure(mut process: Process, reason: &str) {
         .unwrap()
         .read_to_string(&mut error)
         .unwrap();
-    assert_eq!(code.code(), Some(1), "{error}");
-    assert!(error.contains(reason), "{error}");
+    assert_eq!(code.code(), Some(1));
+    assert!(error.contains(reason), "Expected error containing {reason}");
+    assert!(!error.contains("synthetic input") && !error.contains("Synthetic input"));
     assert!(process.stdout.iter().next().is_none());
 }
 
+fn inspect(dir: &Path, code: i32) -> String {
+    let mut proc = Process::spawn(hub().arg("inspect").arg(dir));
+    assert_eq!(proc.wait().code(), Some(code));
+    let output = proc.stdout.iter().collect::<Vec<_>>().join("\n");
+    assert_eq!(output.contains("inspection only"), code == 2);
+    output
+}
+
 fn init(dir: &Path) {
-    let mut init = Process::spawn(hub().arg("init").arg(dir));
+    let mut init = run(hub().arg("init").arg(dir), &credentials("Admin"));
     assert!(init.wait().success());
-    assert_eq!(init.stdout.iter().count(), 1);
+    let lines = init.stdout.iter().collect::<Vec<_>>().join("\n");
+    assert!(lines.contains("Initialized") && lines.contains("serve"));
+}
+
+fn copy_store(source: &Path, name: &str) -> PathBuf {
+    let dir = source.with_file_name(name);
+    DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    for file in ["hub.sqlite3", "installation.json"] {
+        fs::copy(source.join(file), dir.join(file)).unwrap();
+    }
+    dir
 }
 
 fn serve(dir: &Path) -> Process {
@@ -82,36 +130,79 @@ fn read_id(dir: &Path) -> String {
 fn init_has_one_winner_and_never_replaces_a_directory() {
     let root = tempdir().unwrap();
     let dir = root.path().join("store");
-    // EOF on one shared pipe releases both children to exec the real Hub.
-    let (gate, start) = io::pipe().unwrap();
-    let contender = || {
-        Process::spawn_with_io(
-            Command::new("sh")
-                .args(["-c", r#"echo ready; read -r line; exec "$@""#, "sh"])
-                .args([HUB, "init"])
-                .arg(&dir)
-                .stderr(Stdio::piped()),
-            gate.try_clone().unwrap(),
-            Stdio::piped(),
-        )
+    // Keep the last line unterminated until both processes are running.
+    let contender = |login: &str| {
+        let mut p = Process::spawn(hub().arg("init").arg(&dir).stderr(Stdio::piped()));
+        p.child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(credentials(login).trim_end().as_bytes())
+            .unwrap();
+        p
     };
-    let mut first = contender();
-    let mut second = contender();
-    first.after("ready");
-    second.after("ready");
+    let mut first = contender("First");
+    let mut second = contender("Second");
     assert!(!dir.try_exists().unwrap());
-    drop(start);
+    for contender in [&mut first, &mut second] {
+        contender
+            .child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"\n")
+            .unwrap();
+    }
 
-    let loser = if first.wait().success() {
-        second
+    let (loser, winner) = if first.wait().success() {
+        (second, "First")
     } else {
         assert!(second.wait().success());
-        first
+        (first, "Second")
     };
     assert_failure(loser, "Cannot create data directory");
+    {
+        let db = Connection::open(dir.join("hub.sqlite3")).unwrap();
+        let (login, phc): (String, String) = db
+            .query_one(
+                "SELECT login, phc FROM accounts a
+             JOIN spaces s ON s.owner_id = a.actor_id
+             JOIN memberships m ON m.actor_id = a.actor_id AND m.space_id = s.id
+             JOIN hub_metadata h ON h.admin_actor_id = a.actor_id
+             WHERE s.kind = 'personal' AND m.revoked_at IS NULL",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(login, winner.to_lowercase());
+        assert!(
+            Argon2::default()
+                .verify_password(
+                    format!("Synthetic input for {winner}").as_bytes(),
+                    &PasswordHash::new(&phc).unwrap(),
+                )
+                .is_ok()
+        );
+        let count: u32 = db
+            .query_one("SELECT count(*) FROM actors", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
+    }
+    for file in ["installation.json", "hub.sqlite3"] {
+        assert_eq!(fs::metadata(dir.join(file)).unwrap().mode() & 0o777, 0o600);
+    }
     assert_eq!(fs::metadata(&dir).unwrap().mode() & 0o777, 0o700);
     let id = read_id(&dir);
-    fail(hub().arg("init").arg(&dir), "Cannot create data directory");
+    let reject_init = |path: &Path| {
+        assert_failure(
+            run(
+                hub().arg("init").arg(path).stderr(Stdio::piped()),
+                &credentials("Other"),
+            ),
+            "Cannot create data directory",
+        )
+    };
+    reject_init(&dir);
     assert_eq!(id, read_id(&dir));
 
     let empty = root.path().join("empty");
@@ -124,7 +215,7 @@ fn init_has_one_winner_and_never_replaces_a_directory() {
         dir.join("hub.sqlite3"),
         root.path().join("absent/new"),
     ] {
-        fail(hub().arg("init").arg(path), "Cannot create data directory");
+        reject_init(&path);
     }
     assert!(empty.read_dir().unwrap().next().is_none());
     init(&root.path().join("another"));
@@ -148,7 +239,7 @@ fn a_full_output_pipe_cannot_hold_up_init_or_a_competing_server() {
                 .arg(action)
                 .arg(&dir)
                 .stderr(writer.try_clone().unwrap()),
-            Stdio::null(),
+            stdin(&credentials("Admin")),
             writer.try_clone().unwrap(),
         )
         .wait()
@@ -182,11 +273,17 @@ fn restarts_preserve_one_id_and_exclude_competitors_even_when_idle() {
     ] {
         let mut owner = serve(&dir);
         let addr = owner.address();
+        assert_eq!(
+            owner.after("Open "),
+            format!("http://localhost:{}/", addr.port())
+        );
         let pair = status(addr);
         assert_eq!(pair["storeId"], id);
         assert!(runs.insert(pair["runId"].clone()));
         for path in [dir.clone(), dir.join("."), alias.clone()] {
-            fail(hub().arg("serve").arg(path), "Store already in use");
+            fail(hub().arg("serve").arg(&path), "Store already in use");
+            fail(hub().arg("inspect").arg(&path), "Store already in use");
+            reset_fails(&path, "Store already in use");
             assert_eq!(status(addr), pair);
         }
         owner.signal(stop);
@@ -211,6 +308,10 @@ fn bad_arguments_and_bind_failures_are_distinct_and_release_the_lock() {
         &["serve", ""],
         &["run", "."],
         &["serve", ".", "extra"],
+        &["init", ".", "extra"],
+        &["inspect", ".", "extra"],
+        &["reset-password", "."],
+        &["reset-password", ".", "admin", "extra"],
     ] {
         fail(hub().args(args), "Usage:");
     }
@@ -241,27 +342,152 @@ fn bad_arguments_and_bind_failures_are_distinct_and_release_the_lock() {
 }
 
 #[test]
+fn only_an_explicit_canonical_origin_can_replace_the_local_address() {
+    let root = tempdir().unwrap();
+    let dir = root.path().join("store");
+    init(&dir);
+    fail(
+        hub().arg("serve").arg(&dir).env("HOST", "0.0.0.0"),
+        "ENVALLEY_PUBLIC_ORIGIN",
+    );
+    for origin in [
+        "http://hub.example.org",
+        "https://hub.example.org/path",
+        "https://hub.example.org?query",
+        "https://hub.example.org#fragment",
+        "https://demo@hub.example.org",
+    ] {
+        fail(
+            hub()
+                .arg("serve")
+                .arg(&dir)
+                .env("ENVALLEY_PUBLIC_ORIGIN", origin),
+            "canonical HTTPS",
+        );
+    }
+    let mut hub = Process::spawn(
+        hub()
+            .arg("serve")
+            .arg(&dir)
+            .env("ENVALLEY_PUBLIC_ORIGIN", "https://hub.example.org"),
+    );
+    status(hub.address());
+    assert_eq!(hub.after("Open "), "https://hub.example.org/");
+    hub.signal(Signal::TERM);
+    assert!(hub.wait().success());
+}
+
+#[test]
+fn incomplete_or_invalid_input_never_creates_a_directory() {
+    let root = tempdir().unwrap();
+    let dir = root.path().join("store");
+    for (input, message) in [
+        ("", "Incomplete input line"),
+        ("admin\n", "Incomplete input line"),
+        (
+            "admin\nSynthetic input one\nSynthetic input one",
+            "Incomplete input line",
+        ),
+        (
+            "admin\nSynthetic input one\nSynthetic input two\n",
+            "Passwords do not match",
+        ),
+        ("admin\nshort\nshort\n", "15"),
+        ("admin\naaaaaaaaaaaaaaaa\naaaaaaaaaaaaaaaa\n", "15"),
+        (
+            "!invalid\nSynthetic input one\nSynthetic input one\n",
+            "ASCII",
+        ),
+        ("admin\nSynthetic input \0\nSynthetic input \0\n", "15"),
+        (&"z".repeat(4096), "Input line too long"),
+    ] {
+        assert_failure(
+            run(hub().arg("init").arg(&dir).stderr(Stdio::piped()), input),
+            message,
+        );
+        assert!(!dir.exists());
+    }
+}
+
+#[test]
+fn private_stdin_preserves_spaces_and_normalizes_login_and_password() {
+    let root = tempdir().unwrap();
+    let dir = root.path().join("store");
+    let mut created = run(
+        hub().arg("init").arg(&dir),
+        "AdMiN\r\n Synthetic input e\u{301} \r\n Synthetic input e\u{301} \r\n",
+    );
+    assert!(created.wait().success());
+    let original = inspect(&dir, 0);
+    assert!(!original.contains("Synthetic input") && !original.contains("admin\n"));
+    let check = |expected: &str, version: u32| {
+        let db = Connection::open(dir.join("hub.sqlite3")).unwrap();
+        let (phc, revision): (String, u32) = db
+            .query_one(
+                "SELECT phc, revision FROM accounts WHERE login='admin'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(revision, version);
+        assert!(
+            Argon2::default()
+                .verify_password(expected.as_bytes(), &PasswordHash::new(&phc).unwrap())
+                .is_ok()
+        );
+    };
+    check(" Synthetic input é ", 1);
+    let command = |login: &str, input: &str| {
+        run(
+            hub()
+                .arg("reset-password")
+                .arg(&dir)
+                .arg(login)
+                .stderr(Stdio::piped()),
+            input,
+        )
+    };
+    let pair = "New synthetic input\nNew synthetic input\n";
+    assert_failure(command("missing", pair), "existing account");
+    assert_failure(command("admin", pair.trim_end()), "Incomplete input line");
+    assert_eq!(inspect(&dir, 0), original);
+    assert!(command("ADMIN", pair).wait().success());
+    check("New synthetic input", 2);
+    let changed = inspect(&dir, 0);
+    assert!(changed.contains("reset_password") && changed.contains("local_operator"));
+}
+
+#[test]
 fn missing_invalid_and_read_only_stores_are_not_repaired() {
     let root = tempdir().unwrap();
     let dir = root.path().join("store");
     reject_twice(&dir, "Cannot resolve", || assert!(!dir.exists()));
-    fs::create_dir(&dir).unwrap();
-    reject_twice(&dir, "Cannot find hub.sqlite3", || {
-        assert!(dir.read_dir().unwrap().next().is_none());
-    });
-
+    init(&dir);
     let db = dir.join("hub.sqlite3");
+    let id = read_id(&dir);
+    fs::rename(&db, root.path().join("held")).unwrap();
+    reject_twice(&dir, "Cannot find hub.sqlite3", || assert!(!db.exists()));
+    reset_fails(&dir, "Cannot find hub.sqlite3");
+    assert!(inspect(&dir, 2).contains(&id));
+    assert!(!db.exists());
+
     let bytes = b"something other than SQLite";
     fs::write(&db, bytes).unwrap();
+    fs::set_permissions(&db, Permissions::from_mode(0o600)).unwrap();
     let unchanged = || assert_eq!(fs::read(&db).unwrap(), bytes);
     reject_twice(&db, "Expected a data directory", unchanged);
-    reject_twice(&dir, "not a database", unchanged);
+    reject_twice(&dir, "Cannot read hub.sqlite3", unchanged);
+    reset_fails(&dir, "Cannot read hub.sqlite3");
+    assert!(inspect(&dir, 2).contains(&id));
+    unchanged();
 
     let valid = root.path().join("valid");
     init(&valid);
     let id = read_id(&valid);
     fs::set_permissions(valid.join("hub.sqlite3"), Permissions::from_mode(0o400)).unwrap();
     reject_twice(&valid, "read-only", || assert_eq!(read_id(&valid), id));
+    reset_fails(&valid, "read-only");
+    assert!(inspect(&valid, 0).contains(&id));
 }
 
 #[test]
@@ -271,33 +497,35 @@ fn no_indirection_through_database_or_sqlite_sidecars() {
     init(&dir);
     let id = read_id(&dir);
     let db = dir.join("hub.sqlite3");
-    let alias = root.path().join("hub.sqlite3");
-    symlink(&db, &alias).unwrap();
-    fail(
-        hub().arg("serve").arg(root.path()),
-        "without symbolic or hard links",
-    );
-    fs::remove_file(&alias).unwrap();
-    fs::hard_link(&db, &alias).unwrap();
-    assert_eq!(fs::metadata(&db).unwrap().nlink(), 2);
-    for path in [root.path(), &dir] {
+    let original = root.path().join("held");
+    fs::rename(&db, &original).unwrap();
+    let reject = || {
         fail(
-            hub().arg("serve").arg(path),
+            hub().arg("serve").arg(&dir),
             "without symbolic or hard links",
         );
-    }
-    fs::remove_file(alias).unwrap();
+        reset_fails(&dir, "without symbolic or hard links");
+        assert!(inspect(&dir, 2).contains(&id));
+    };
+    symlink(&original, &db).unwrap();
+    reject();
+    fs::remove_file(&db).unwrap();
+    fs::hard_link(&original, &db).unwrap();
+    assert_eq!(fs::metadata(&db).unwrap().nlink(), 2);
+    reject();
+    fs::remove_file(original).unwrap();
+
     let marker = root.path().join("marker");
     fs::write(&marker, "unchanged").unwrap();
     for name in ["hub.sqlite3-wal", "hub.sqlite3-shm", "hub.sqlite3-journal"] {
         let link = dir.join(name);
         symlink(&marker, &link).unwrap();
-        fail(
-            hub().arg("serve").arg(&dir),
-            "without symbolic or hard links",
-        );
-        assert_eq!(fs::read_to_string(&marker).unwrap(), "unchanged");
+        reject();
+        fs::remove_file(&link).unwrap();
+        fs::hard_link(&marker, &link).unwrap();
+        reject();
         fs::remove_file(link).unwrap();
+        assert_eq!(fs::read_to_string(&marker).unwrap(), "unchanged");
     }
     assert_eq!(read_id(&dir), id);
 }
@@ -327,7 +555,11 @@ fn reject_unchanged(dir: &Path, reason: &str, data: &[&str]) {
         .collect::<Vec<_>>()
     };
     let before = snapshot();
-    reject_twice(dir, reason, || assert_eq!(snapshot(), before));
+    reject_twice(dir, reason, || assert!(snapshot() == before));
+    reset_fails(dir, reason);
+    assert!(snapshot() == before);
+    inspect(dir, 2);
+    assert!(snapshot() == before);
 }
 
 #[test]
@@ -348,35 +580,54 @@ fn initialized_metadata_rejects_another_key() {
 #[test]
 fn metadata_column_contract() {
     // Every schema returns the same valid row. Only the column declarations differ.
-    let row = "1, printf('%032x', 1)";
-    for (columns, values) in [
-        ("id INTEGER, store_id TEXT NOT NULL", row),
-        ("id INT PRIMARY KEY, store_id TEXT NOT NULL", row),
-        ("id INTEGER PRIMARY KEY, store_id TEXT", row),
-        ("id INTEGER PRIMARY KEY, store_id VARCHAR NOT NULL", row),
+    let root = tempdir().unwrap();
+    let source = root.path().join("source");
+    init(&source);
+    let id = read_id(&source);
+    let generated = format!("store_id TEXT GENERATED ALWAYS AS ('{id}') STORED NOT NULL");
+    for (index, (current, changed)) in [
+        ("id INTEGER PRIMARY KEY", "id INTEGER"),
+        ("id INTEGER PRIMARY KEY", "id INT PRIMARY KEY"),
+        ("store_id TEXT NOT NULL", "store_id TEXT"),
+        ("store_id TEXT NOT NULL", "store_id ANY NOT NULL"),
+        ("store_id TEXT NOT NULL", generated.as_str()),
         (
-            "id INTEGER, store_id TEXT NOT NULL, PRIMARY KEY (id, store_id)",
-            row,
+            "admin_actor_id TEXT NOT NULL REFERENCES accounts(actor_id)",
+            "admin_actor_id TEXT NOT NULL",
         ),
-        (
-            "id INTEGER PRIMARY KEY, store_id TEXT NOT NULL AS (printf('%032x', id))",
-            "1",
-        ),
-    ] {
-        let root = tempdir().unwrap();
-        let dir = root.path();
-        Connection::open(dir.join("hub.sqlite3"))
-            .unwrap()
-            .execute_batch(&format!(
-                "PRAGMA journal_mode=WAL;
-                 CREATE TABLE hub_metadata ({columns}, CHECK(id = 1));
-                 INSERT INTO hub_metadata VALUES ({values})"
-            ))
+        ("CHECK(id = 1)", "CHECK(id > 0)"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let dir = copy_store(&source, &index.to_string());
+        let db = Connection::open(dir.join("hub.sqlite3")).unwrap();
+        let create: String = db
+            .query_one(
+                "SELECT sql FROM sqlite_schema WHERE name='hub_metadata'",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
-        assert_eq!(read_id(dir), "00000000000000000000000000000001");
+        assert!(create.contains(current));
+        let altered = create.replace(current, changed);
+        let columns = if changed == generated {
+            "id, history_id, admin_actor_id"
+        } else {
+            "id, store_id, history_id, admin_actor_id"
+        };
+        db.execute_batch(&format!(
+            "ALTER TABLE hub_metadata RENAME TO original;
+             {altered};
+             INSERT INTO hub_metadata ({columns}) SELECT {columns} FROM original;
+             DROP TABLE original",
+        ))
+        .unwrap();
+        drop(db);
+        assert_eq!(read_id(&dir), id);
         reject_unchanged(
-            dir,
-            "Unexpected hub_metadata schema",
+            &dir,
+            "Unexpected database schema",
             &["SELECT * FROM hub_metadata"],
         );
     }
@@ -384,50 +635,38 @@ fn metadata_column_contract() {
 
 #[test]
 fn unsuitable_sqlite_data_never_triggers_repairs() {
-    for (change, reason) in [
+    let root = tempdir().unwrap();
+    let source = root.path().join("source");
+    init(&source);
+    for (index, (change, reason)) in [
         ("PRAGMA journal_mode=DELETE", "Expected WAL"),
         ("DELETE FROM hub_metadata", "Expected one hub_metadata row"),
-        (
-            "UPDATE hub_metadata SET store_id='gggggggggggggggggggggggggggggggg'",
-            "Invalid hub_metadata",
-        ),
-        (
-            "UPDATE hub_metadata SET store_id='AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'",
-            "Invalid hub_metadata",
-        ),
-        (
-            "UPDATE hub_metadata SET store_id='ab'",
-            "Invalid hub_metadata",
-        ),
-        (
-            "ALTER TABLE hub_metadata RENAME TO original;
-          CREATE VIEW hub_metadata AS SELECT * FROM original",
-            "Unexpected hub_metadata schema",
-        ),
-        (
-            "ALTER TABLE hub_metadata ADD COLUMN unexpected TEXT",
-            "Unexpected hub_metadata schema",
-        ),
-        (
-            "PRAGMA ignore_check_constraints=ON;
-             UPDATE hub_metadata SET id=2",
-            "Invalid hub_metadata key",
-        ),
-        (
-            "PRAGMA ignore_check_constraints=ON;
-             INSERT INTO hub_metadata SELECT 2,store_id FROM hub_metadata",
-            "Expected one hub_metadata row",
-        ),
-    ] {
-        let root = tempdir().unwrap();
-        let dir = root.path().join("store");
-        init(&dir);
+        ("UPDATE hub_metadata SET store_id='gggggggggggggggggggggggggggggggg'", "Invalid hub_metadata"),
+        ("UPDATE hub_metadata SET store_id='AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'", "Invalid hub_metadata"),
+        ("UPDATE hub_metadata SET store_id='ab'", "Invalid hub_metadata"),
+        ("UPDATE hub_metadata SET id=2", "Invalid hub_metadata key"),
+        ("INSERT INTO hub_metadata SELECT 2,store_id,history_id,admin_actor_id FROM hub_metadata",
+         "Expected one hub_metadata row"),
+        ("ALTER TABLE hub_metadata RENAME TO original;
+          CREATE VIEW hub_metadata AS SELECT * FROM original", "Unexpected database schema"),
+        ("ALTER TABLE hub_metadata ADD COLUMN unexpected TEXT", "Unexpected database schema"),
+        ("DROP INDEX active_members", "Unexpected database schema"),
+        ("UPDATE accounts SET phc = 'invalid'", "Invalid administrator account"),
+        ("DELETE FROM accounts", "Cannot verify the initial administrator"),
+        ("DELETE FROM access_events", "Cannot verify the initial administrator"),
+        ("UPDATE memberships SET actor_id=lower(hex(randomblob(16)))", "Broken database reference"),
+        ("DELETE FROM memberships", "Inconsistent access records"),
+        ("UPDATE memberships SET revoked_at=unixepoch()", "Inconsistent access records"),
+    ].into_iter().enumerate() {
+        let dir = copy_store(&source, &index.to_string());
         let path = dir.join("hub.sqlite3");
-        Connection::open(&path)
-            .unwrap()
-            .execute_batch(change)
-            .unwrap();
-        reject_unchanged(&dir, reason, &["SELECT * FROM hub_metadata ORDER BY id"]);
+        Connection::open(&path).unwrap().execute_batch(&format!(
+            "PRAGMA foreign_keys=OFF; PRAGMA ignore_check_constraints=ON; {change}"
+        )).unwrap();
+        reject_unchanged(&dir, reason, &[
+            "SELECT * FROM hub_metadata ORDER BY id", "SELECT * FROM accounts",
+            "SELECT * FROM memberships", "SELECT * FROM access_events",
+        ]);
     }
 }
 
@@ -446,7 +685,7 @@ fn a_saved_schema_snapshot_cannot_hide_a_third_column() {
         .unwrap();
     reject_unchanged(
         &dir,
-        "Unexpected hub_metadata schema",
+        "Unexpected database schema",
         &[
             "SELECT * FROM hub_metadata ORDER BY id",
             "SELECT * FROM pragma_table_list ORDER BY schema, name",
@@ -455,20 +694,170 @@ fn a_saved_schema_snapshot_cannot_hide_a_third_column() {
 }
 
 #[test]
-fn foreign_database_keeps_its_schema_journal_mode_and_row() {
+fn foreign_and_old_databases_keep_their_schema_journal_mode_and_rows() {
     let root = tempdir().unwrap();
-    let path = root.path().join("hub.sqlite3");
-    Connection::open(&path)
-        .unwrap()
-        .execute_batch(
-            "PRAGMA journal_mode=WAL;
-             CREATE TABLE example(value TEXT);
-             INSERT INTO example VALUES ('leave me here')",
-        )
-        .unwrap();
+    let source = root.path().join("source");
+    init(&source);
+    let id = read_id(&source);
+    for (name, sql, query) in [
+        (
+            "other",
+            "CREATE TABLE example(value TEXT);
+                   INSERT INTO example VALUES ('leave me here')"
+                .to_owned(),
+            "SELECT * FROM example",
+        ),
+        (
+            "old",
+            format!(
+                "CREATE TABLE hub_metadata (
+                     id INTEGER PRIMARY KEY CHECK(id = 1), store_id TEXT NOT NULL);
+                 INSERT INTO hub_metadata VALUES (1, '{id}')"
+            ),
+            "SELECT * FROM hub_metadata",
+        ),
+    ] {
+        let dir = copy_store(&source, name);
+        let path = dir.join("hub.sqlite3");
+        File::create(&path).unwrap();
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(&format!("PRAGMA journal_mode=WAL; {sql}"))
+            .unwrap();
+        reject_unchanged(&dir, "Unexpected database schema", &[query]);
+    }
+}
+
+#[test]
+fn operator_proof_is_required_before_any_database_access() {
+    let root = tempdir().unwrap();
+    let source = root.path().join("source");
+    init(&source);
+    let unchanged = fs::read(source.join("hub.sqlite3")).unwrap();
+    for (fault, reason) in [
+        ("open-directory", "0700"),
+        ("open-file", "0600"),
+        ("read-only-file", "0600"),
+        ("missing", "installation.json"),
+        ("invalid", "installation.json"),
+        ("symlink", "installation.json"),
+        ("hard-link", "without symbolic or hard links"),
+    ] {
+        let dir = copy_store(&source, fault);
+        let anchor = dir.join("installation.json");
+        match fault {
+            "open-directory" => fs::set_permissions(&dir, Permissions::from_mode(0o755)).unwrap(),
+            "open-file" => fs::set_permissions(&anchor, Permissions::from_mode(0o644)).unwrap(),
+            "read-only-file" => {
+                fs::set_permissions(&anchor, Permissions::from_mode(0o400)).unwrap()
+            }
+            "missing" => fs::remove_file(&anchor).unwrap(),
+            "invalid" => fs::write(&anchor, r#"{"Synthetic input": true}"#).unwrap(),
+            "symlink" => {
+                fs::remove_file(&anchor).unwrap();
+                symlink(source.join("installation.json"), &anchor).unwrap();
+            }
+            "hard-link" => fs::hard_link(&anchor, root.path().join("alias")).unwrap(),
+            _ => unreachable!(),
+        }
+        fail(hub().arg("serve").arg(&dir), reason);
+        fail(hub().arg("inspect").arg(&dir), reason);
+        reset_fails(&dir, reason);
+        assert!(fs::read(dir.join("hub.sqlite3")).unwrap() == unchanged);
+        assert!(!dir.join("hub.sqlite3-shm").exists());
+        assert!(!dir.join("hub.sqlite3-wal").exists());
+    }
+}
+
+fn change_record(dir: &Path, field: &str, value: &str) {
+    let anchor = dir.join("installation.json");
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&fs::read(&anchor).unwrap()).unwrap();
+    assert_ne!(record[field], value);
+    record[field] = value.into();
+    fs::write(anchor, serde_json::to_vec(&record).unwrap()).unwrap();
+}
+
+#[test]
+fn a_closed_mode_allows_only_inspection_even_with_matching_ids() {
+    let root = tempdir().unwrap();
+    let dir = root.path().join("store");
+    init(&dir);
+    let original = inspect(&dir, 0);
+    change_record(&dir, "mode", "closed");
     reject_unchanged(
-        root.path(),
-        "Unexpected hub_metadata schema",
-        &["SELECT * FROM example"],
+        &dir,
+        "mode is not normal",
+        &["SELECT * FROM accounts", "SELECT * FROM memberships"],
     );
+    let text = inspect(&dir, 2);
+    assert!(text.contains("mode is not normal"));
+    assert_eq!(text.lines().next(), original.lines().next());
+    assert!(text.contains("Membership") && text.contains("initialize"));
+}
+
+#[test]
+fn rejected_open_preserves_the_main_file_and_committed_wal_byte_for_byte() {
+    if let Ok(case) = std::env::var("HUB_WAL_CASE") {
+        let db = Connection::open("hub.sqlite3").unwrap();
+        db.execute_batch("PRAGMA wal_autocheckpoint=0; UPDATE accounts SET revision = 2")
+            .unwrap();
+        if case == "schema" {
+            db.execute_batch("ALTER TABLE accounts ADD COLUMN extra TEXT")
+                .unwrap();
+        }
+        println!("Transaction committed");
+        io::stdin().read_exact(&mut [0]).unwrap();
+        panic!("Expected process termination");
+    }
+
+    let root = tempdir().unwrap();
+    let source = root.path().join("source");
+    init(&source);
+    for (case, reason) in [
+        ("history", "identifiers differ"),
+        ("schema", "Unexpected database schema"),
+    ] {
+        let dir = copy_store(&source, case);
+        let mut writer = Process::spawn(
+            Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "rejected_open_preserves_the_main_file_and_committed_wal_byte_for_byte",
+                    "--nocapture",
+                ])
+                .env("HUB_WAL_CASE", case)
+                .current_dir(&dir),
+        );
+        writer.after("Transaction committed");
+        writer.signal(Signal::KILL);
+        assert_eq!(writer.wait().signal(), Some(9));
+        if case == "history" {
+            change_record(&dir, "historyId", "aabbccdd00112233eeff445566778899");
+        }
+        let bytes = || {
+            (
+                fs::read(dir.join("hub.sqlite3")).unwrap(),
+                fs::read(dir.join("hub.sqlite3-wal")).unwrap(),
+            )
+        };
+        let before = bytes();
+        assert!(!before.1.is_empty());
+        fail(hub().arg("serve").arg(&dir), reason);
+        assert!(bytes() == before);
+        reset_fails(&dir, reason);
+        assert!(bytes() == before);
+        assert!(inspect(&dir, 2).contains(reason));
+        assert!(bytes() == before);
+
+        // Only now may another SQLite connection examine the recovered state.
+        let db =
+            Connection::open_with_flags(dir.join("hub.sqlite3"), OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .unwrap();
+        let revision: u32 = db
+            .query_one("SELECT revision FROM accounts", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(revision, 2);
+        assert_eq!(rows(&db, "SELECT id FROM memberships").len(), 1);
+    }
 }

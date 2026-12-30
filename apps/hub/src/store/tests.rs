@@ -1,26 +1,28 @@
 use std::{
-    env,
-    io::{self, Read, Write},
+    env, fs,
+    io::{self, Read},
     os::unix::process::ExitStatusExt,
     process::Command,
 };
 
-use axum::routing::get;
 use rustix::process::Signal;
 use tempfile::tempdir;
 
 use super::*;
-use crate::{
-    router, serve,
-    support::{Process, request, status},
-};
+
+#[path = "../../tests/support/mod.rs"]
+#[allow(dead_code)]
+mod support;
+
+const ORIGINAL: &str = "A synthetic first password";
+const REPLACEMENT: &str = "A synthetic replacement password";
 
 #[test]
 fn actual_sqlite_settings_and_write_availability() {
     let root = tempdir().unwrap();
     let dir = root.path().join("store");
-    Store::init(&dir).unwrap();
-    let (store, _) = Store::open(&dir).unwrap();
+    Store::init(&dir, "admin", ORIGINAL).unwrap();
+    let store = Store::open(&dir).unwrap();
     let version: String = store
         .db
         .query_one("SELECT sqlite_version()", [], |r| r.get(0))
@@ -28,55 +30,56 @@ fn actual_sqlite_settings_and_write_availability() {
     assert_eq!(version, rusqlite::version());
     assert!(rusqlite::version_number() >= 3_051_003, "{version}");
     assert!(store.db.is_autocommit());
-    assert_wal_full(&store.db);
+    let setting = |name| {
+        store
+            .db
+            .pragma_query_value(None, name, |r| r.get::<_, u32>(0))
+            .unwrap()
+    };
+    assert_eq!(setting("synchronous"), 2);
+    assert_eq!(setting("foreign_keys"), 1);
+    let mode: String = store
+        .db
+        .query_one("PRAGMA journal_mode", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(mode, "wal");
+
     // A lifetime write transaction would prevent this independent writer.
-    let other = connect(&dir.join(DATABASE)).unwrap();
+    let other = connect(&dir.join(DATABASE), OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
     other.execute_batch("BEGIN IMMEDIATE; ROLLBACK;").unwrap();
 }
 
-pub(super) fn assert_wal_full(db: &Connection) {
-    let mode: String = db
-        .query_one("PRAGMA journal_mode", [], |r| r.get(0))
-        .unwrap();
-    let sync: u32 = db
-        .query_one("PRAGMA synchronous", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(mode, "wal");
-    assert_eq!(sync, 2);
+// Only the test executable can stop at these points inside the real transactions.
+pub(super) fn pause(stage: &str) {
+    if env::var("HUB_STORE_PAUSE").as_deref() == Ok(stage) {
+        println!("{stage}");
+        io::stdin().read_exact(&mut [0]).unwrap();
+    }
 }
 
-fn worker(dir: &Path, phase: &str) -> Process {
-    Process::spawn(
+fn interrupt(root: &Path, command: &str, stage: &str) {
+    let mut child = support::Process::spawn(
         Command::new(env::current_exe().unwrap())
             .args([
                 "--exact",
-                "store::tests::init_and_shutdown_boundaries",
+                "store::tests::a_committed_installation_recovers_the_whole_transaction_from_wal",
                 "--nocapture",
             ])
-            .env("HUB_TEST_PHASE", phase)
-            .current_dir(dir),
-    )
-}
-
-fn wait_for_parent() {
-    io::stdin().read_exact(&mut [0]).unwrap();
-}
-
-fn resume(process: &mut Process) {
-    process
-        .child
-        .stdin
-        .as_mut()
-        .unwrap()
-        .write_all(b"+")
-        .unwrap();
-}
-
-fn expect_refusal(root: &Path, operation: &str, reason: &str) {
-    // The parent must be able to time out a contender while the owner waits for it.
-    let mut contender = worker(root, operation);
-    assert!(contender.wait().success());
-    contender.after(reason);
+            .env("HUB_STORE_COMMAND", command)
+            .env("HUB_STORE_PAUSE", stage)
+            .current_dir(root),
+    );
+    child.after(stage);
+    let dir = root.join("store");
+    for error in [
+        Store::open(&dir).err().unwrap(),
+        Store::inspect(&dir).unwrap_err(),
+        Store::reset_password(&dir, "admin", REPLACEMENT).unwrap_err(),
+    ] {
+        assert!(error.to_string().contains("Store already in use"));
+    }
+    child.signal(Signal::KILL);
+    assert_eq!(child.wait().signal(), Some(9));
 }
 
 fn assert_uninitialized(path: &Path) {
@@ -91,116 +94,180 @@ fn assert_uninitialized(path: &Path) {
     assert_eq!(tables, 0);
 }
 
-// Run pauses in a child test executable. The shipping binary has no test controls.
-#[tokio::test]
-async fn init_and_shutdown_boundaries() {
-    let dir = Path::new("store");
-    match env::var("HUB_TEST_PHASE").as_deref() {
-        Ok("try-open") => {
-            println!("{}", Store::open(dir).err().expect("unexpected open"));
-            return;
+#[test]
+fn incomplete_installations_never_open_or_repair_themselves() {
+    for stage in ["Created anchor", "Before commit"] {
+        let root = tempdir().unwrap();
+        interrupt(root.path(), "init", stage);
+        let dir = root.path().join("store");
+        let anchor = dir.join("installation.json");
+        let main = dir.join(DATABASE);
+        let before = fs::read(&main).ok();
+        assert!(Store::open(&dir).is_err());
+        assert!(Store::reset_password(&dir, "admin", REPLACEMENT).is_err());
+        assert!(Store::init(&dir, "other", REPLACEMENT).is_err());
+        if stage == "Created anchor" {
+            assert!(Store::inspect(&dir).is_err());
+            assert!(fs::read(anchor).unwrap().is_empty());
+            assert!(!main.exists());
+        } else {
+            assert!(!Store::inspect(&dir).unwrap().0);
+            assert_uninitialized(&main);
         }
-        Ok("try-init") => {
-            println!("{}", Store::init(dir).unwrap_err());
-            return;
-        }
-        Ok("init") => {
-            fs::create_dir(dir).unwrap();
-            println!("Created directory");
-            wait_for_parent();
-            let mut store = Store::create(dir).unwrap();
-            store
-                .db
-                .pragma_update(None, "wal_autocheckpoint", 0)
-                .unwrap();
-            let tx = store.prepare_metadata().unwrap();
-            println!("Before commit");
-            wait_for_parent();
-            tx.commit().unwrap();
-            let id = read_store_id(&store.db).unwrap();
-            println!("Committed {id}");
-            wait_for_parent();
-            return;
-        }
-        Ok("serve") => {
-            let (store, status) = Store::open(dir).unwrap();
-            let routes = router(status).route(
-                "/slow",
-                get(|| async {
-                    println!("Request accepted");
-                    tokio::task::spawn_blocking(wait_for_parent).await.unwrap();
-                    "finished"
-                }),
-            );
-            serve("127.0.0.1:0".parse().unwrap(), routes, store)
-                .await
-                .unwrap();
-            return;
-        }
-        _ => {}
+        assert!(fs::read(&main).ok() == before);
     }
-
-    let root = tempdir().unwrap();
-    let path = root.path().join(dir);
-    let mut initializer = worker(root.path(), "init");
-    initializer.after("Created directory");
-    let lock = lock_directory(&path).unwrap();
-    expect_refusal(root.path(), "try-open", "Cannot find hub.sqlite3");
-    lock.unlock().unwrap();
-    resume(&mut initializer);
-    initializer.after("Before commit");
-    expect_refusal(root.path(), "try-init", "Cannot create data directory");
-    expect_refusal(root.path(), "try-open", "Store already in use");
-    resume(&mut initializer);
-    let committed = initializer.after("Committed ");
-    expect_refusal(root.path(), "try-open", "Store already in use");
-    initializer.signal(Signal::KILL);
-    assert_eq!(initializer.wait().signal(), Some(9));
-
-    // The main file alone must not explain the recovered value.
-    let copy = root.path().join(DATABASE);
-    fs::copy(path.join(DATABASE), &copy).unwrap();
-    assert_uninitialized(&copy);
-    assert!(path.join("hub.sqlite3-wal").metadata().unwrap().len() > 0);
-
-    let mut owner = worker(root.path(), "serve");
-    let addr = owner.address();
-    assert_eq!(status(addr)["storeId"], committed);
-    let mut pending = request(addr, "/slow");
-    owner.after("Request accepted");
-    owner.signal(Signal::TERM);
-    owner.after("Shutting down");
-    expect_refusal(root.path(), "try-open", "Store already in use");
-    resume(&mut owner);
-    let mut text = String::new();
-    pending.read_to_string(&mut text).unwrap();
-    assert!(text.ends_with("finished"));
-    assert!(owner.wait().success());
-    let (_store, state) = Store::open(&path).unwrap();
-    assert_eq!(state.store_id, committed);
 }
 
 #[test]
-fn interrupted_before_commit_does_not_initialize_on_open() {
+fn a_committed_installation_recovers_the_whole_transaction_from_wal() {
+    if let Ok(command) = env::var("HUB_STORE_COMMAND") {
+        let dir = Path::new("store");
+        match command.as_str() {
+            "init" => Store::init(dir, "admin", ORIGINAL).unwrap(),
+            "reset" => Store::reset_password(dir, "admin", REPLACEMENT).unwrap(),
+            _ => unreachable!(),
+        }
+        panic!("Command missed the pause point");
+    }
+
     let root = tempdir().unwrap();
-    let mut initializer = worker(root.path(), "init");
-    initializer.after("Created directory");
-    resume(&mut initializer);
-    initializer.after("Before commit");
-    initializer.signal(Signal::KILL);
-    assert_eq!(initializer.wait().signal(), Some(9));
-    let main = root.path().join("store").join(DATABASE);
-    let original = File::open(&main).unwrap();
-    let before = original.metadata().unwrap();
-    let bytes = fs::read(&main).unwrap();
-    for (operation, reason) in [
-        ("try-open", "Unexpected hub_metadata schema"),
-        ("try-init", "Cannot create data directory"),
-    ] {
-        expect_refusal(root.path(), operation, reason);
-        let after = main.metadata().unwrap();
-        assert_eq!((after.dev(), after.ino()), (before.dev(), before.ino()));
-        assert_eq!(fs::read(&main).unwrap(), bytes);
-        assert_uninitialized(&main);
+    interrupt(root.path(), "init", "Committed");
+    let dir = root.path().join("store");
+    let copy = root.path().join(DATABASE);
+    fs::copy(dir.join(DATABASE), &copy).unwrap();
+    assert_uninitialized(&copy);
+    assert!(dir.join("hub.sqlite3-wal").metadata().unwrap().len() > 0);
+
+    let (consistent, text) = Store::inspect(&dir).unwrap();
+    assert!(consistent);
+    let store = Store::open(&dir).unwrap();
+    assert!(text.contains(&store.status.store_id));
+    let phc: String = store
+        .db
+        .query_one(
+            "SELECT phc FROM accounts a
+         JOIN hub_metadata h ON h.admin_actor_id = a.actor_id
+         JOIN spaces s ON s.owner_id = a.actor_id
+         JOIN memberships m ON m.space_id = s.id AND m.actor_id = a.actor_id
+         JOIN access_events e ON e.subject_id = a.actor_id
+         WHERE a.login = 'admin' AND s.kind = 'personal' AND e.action = 'initialize'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(security::verify(ORIGINAL, &phc));
+}
+
+fn seed_reset(dir: &Path) -> Vec<String> {
+    Store::init(dir, "admin", ORIGINAL).unwrap();
+    let store = Store::open(dir).unwrap();
+    let key =
+        ssh_key::PrivateKey::random(&mut rand_core::OsRng, ssh_key::Algorithm::Ed25519).unwrap();
+    let public = key.public_key().to_openssh().unwrap();
+    let fingerprint = key
+        .public_key()
+        .fingerprint(ssh_key::HashAlg::Sha256)
+        .to_string();
+    store.db.execute(
+        "INSERT INTO ssh_keys SELECT lower(hex(randomblob(16))), actor_id, ?1, ?2, unixepoch(), NULL FROM accounts",
+        params![public, fingerprint],
+    ).unwrap();
+    store.db.execute_batch(
+        "INSERT INTO tokens SELECT lower(hex(randomblob(16))), actor_id, space_id, id,
+            'test', randomblob(32), unixepoch(), NULL FROM memberships;
+         INSERT INTO spaces(id,kind,name) VALUES (lower(hex(randomblob(16))), 'shared', 'Team');
+         INSERT INTO invitations
+          SELECT lower(hex(randomblob(16))), s.id, 'invitee', a.actor_id, randomblob(32),
+                 unixepoch(), unixepoch() + 86400, NULL FROM spaces s, accounts a WHERE s.kind = 'shared';
+         INSERT INTO actors VALUES (lower(hex(randomblob(16))), 'automation');
+         INSERT INTO automations SELECT lower(hex(randomblob(16))), a.id, s.id, 'robot', randomblob(32), unixepoch(), NULL
+           FROM actors a, spaces s WHERE a.kind = 'automation' AND s.kind = 'shared';",
+    ).unwrap();
+    active_ids(&store.db)
+}
+
+fn active_ids(db: &Connection) -> Vec<String> {
+    db.prepare(
+        "SELECT id FROM tokens WHERE revoked_at IS NULL
+         UNION ALL SELECT id FROM ssh_keys WHERE revoked_at IS NULL
+         UNION ALL SELECT id FROM invitations WHERE outcome IS NULL
+         UNION ALL SELECT id FROM automations WHERE revoked_at IS NULL
+         UNION ALL SELECT id FROM memberships WHERE revoked_at IS NULL",
+    )
+    .unwrap()
+    .query_map([], |r| r.get(0))
+    .unwrap()
+    .collect::<rusqlite::Result<_>>()
+    .unwrap()
+}
+
+#[test]
+fn reset_is_atomic_with_revocations_and_operator_event() {
+    for (stage, committed) in [("Before commit", false), ("Committed", true)] {
+        let root = tempdir().unwrap();
+        let dir = root.path().join("store");
+        let ids = seed_reset(&dir);
+        assert_eq!(ids.len(), 5);
+        let (consistent, text) = Store::inspect(&dir).unwrap();
+        assert!(consistent && ids.iter().all(|id| text.contains(id)));
+        interrupt(root.path(), "reset", stage);
+        assert!(dir.join("hub.sqlite3-wal").is_file());
+        let store = Store::open(&dir).unwrap();
+        let db = &store.db;
+        let (phc, revision, team_revision, events): (String, i64, i64, i64) = db
+            .query_one(
+                "SELECT phc, revision,
+             (SELECT revision FROM spaces WHERE kind='shared'),
+             (SELECT count(*) FROM access_events WHERE action='reset_password'
+               AND initiator='local_operator' AND subject_id = accounts.actor_id)
+             FROM accounts",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(events, i64::from(committed));
+        assert_eq!(revision, 1 + events);
+        assert_eq!(team_revision, 1 + events);
+        assert_eq!(security::verify(ORIGINAL, &phc), !committed);
+        assert_eq!(security::verify(REPLACEMENT, &phc), committed);
+        assert_eq!(active_ids(db), if committed { &ids[3..] } else { &ids[..] });
+    }
+}
+
+#[test]
+fn inspect_shows_only_fixed_labels_ids_and_the_latest_hundred_events() {
+    let root = tempdir().unwrap();
+    let dir = root.path().join("store");
+    Store::init(&dir, "not-a-public-login", ORIGINAL).unwrap();
+    let store = Store::open(&dir).unwrap();
+    let mut ids = Vec::new();
+    for _ in 0..103 {
+        let mut event = audit::Event::new("sign_in");
+        let target = security::id();
+        event.target = Some(target.clone());
+        event
+            .write(&store.db, &store.history_id, security::now())
+            .unwrap();
+        ids.push(target);
+    }
+    store
+        .db
+        .execute_batch(
+            "UPDATE access_events SET reason='not-a-public-reason' WHERE sequence = 104;
+         UPDATE accounts SET phc = 'not-a-public-hash'",
+        )
+        .unwrap();
+    drop(store);
+    let (consistent, text) = Store::inspect(&dir).unwrap();
+    assert!(!consistent);
+    assert!(!text.contains("not-a-public") && !text.contains(ORIGINAL));
+    assert!(text.find("inspection only").unwrap() < text.find("Membership").unwrap());
+    let events: Vec<_> = text
+        .lines()
+        .filter(|line| line.starts_with("Event "))
+        .collect();
+    assert_eq!(events.len(), 100);
+    for (line, id) in events.iter().zip(&ids[3..]) {
+        assert!(line.contains(id));
     }
 }
