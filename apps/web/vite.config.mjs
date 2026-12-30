@@ -14,6 +14,8 @@ logger.warnOnce = (message, options) => {
 };
 
 export default defineConfig({
+  // Only Vite-processed resources may receive immutable cache headers.
+  publicDir: false,
   customLogger: logger,
   plugins: [devkitWorkspaceSource(), react()],
   // The Hub embeds the files linked directly from index.html.

@@ -131,10 +131,12 @@ unchanged.
 ### Daily development
 
 Run `make check test build` after setup. Vite builds once per invocation before
-Cargo compiles the Hub. Vite bundles the client into one script. A warning
-about an asset left for runtime resolution fails the Web build. Rust embeds
-`index.html` and its linked JS and CSS at compile time. Other output in
-`apps/web/dist/`, including copies from `public/`, fails the Hub build.
+Cargo compiles the Hub. Vite bundles the client into one script. Import
+assets from source. Vite's `public/` directory is disabled so files cannot
+bypass processing and fingerprinting. A warning about an asset left for
+runtime resolution fails the Web build. Rust embeds `index.html` and its
+linked JS and CSS at compile time. Other output in `apps/web/dist/` fails
+the Hub build.
 
 A delivery build invalidates the previous output first and atomically installs
 `dist/envalley-hub` after all requested gates and snapshots succeed. This uses

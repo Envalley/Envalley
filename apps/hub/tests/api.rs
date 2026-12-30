@@ -1,3 +1,5 @@
+use std::{fs, os::unix::fs::symlink};
+
 use app_hub::{Status, router};
 use axum::{
     body::{Body, to_bytes},
@@ -110,9 +112,9 @@ async fn embedded_page_and_assets_match_the_web_build_byte_for_byte() {
         .collect();
     entries.sort();
     assert_eq!(entries, ["assets", "index.html"]);
-    let html = std::fs::read_to_string(root.join("index.html")).unwrap();
+    let html = fs::read_to_string(root.join("index.html")).unwrap();
     let mut files = vec![("/".to_owned(), "text/html; charset=utf-8")];
-    for entry in std::fs::read_dir(root.join("assets")).unwrap() {
+    for entry in fs::read_dir(root.join("assets")).unwrap() {
         let path = entry.unwrap().path();
         let url = format!("/assets/{}", path.file_name().unwrap().to_str().unwrap());
         let mime = match path.extension().unwrap().to_str().unwrap() {
@@ -134,7 +136,7 @@ async fn embedded_page_and_assets_match_the_web_build_byte_for_byte() {
             (&url[1..], "public, max-age=31536000, immutable")
         };
         assert_eq!(headers[header::CACHE_CONTROL], cache);
-        assert_eq!(bytes, std::fs::read(root.join(path)).unwrap());
+        assert_eq!(bytes, fs::read(root.join(path)).unwrap());
         let (head, bytes) = request("HEAD", &url, StatusCode::OK).await;
         assert_eq!(head, headers);
         assert!(bytes.is_empty());
@@ -162,70 +164,100 @@ async fn web_paths_are_exact_with_no_disk_or_shell_fallback() {
     }
 }
 
-#[test]
-fn only_complete_local_resources_can_be_embedded() {
-    use std::{fs, os::unix::fs::symlink};
+const SCRIPT: &str = "<script src='/assets/index-12345678.js'></script>";
+const STYLES: &str = "<link href='/assets/index-abcdefgh.css' rel='stylesheet'>";
 
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path();
-    let index = root.join("index.html");
-    let js = root.join("assets/index-12345678.js");
-    let css = root.join("assets/index-abcdefgh.css");
-    let script = "<script src='/assets/index-12345678.js'></script>";
-    let styles = "<link href='/assets/index-abcdefgh.css' rel='stylesheet'>";
-    let html = format!("{script}\n{styles}");
+fn web_bundle() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
     fs::create_dir(root.join("assets")).unwrap();
-    fs::write(&js, "example").unwrap();
-    fs::write(&css, "body {}").unwrap();
-    assert!(assets::collect(root).is_err());
-    fs::write(&index, &html).unwrap();
+    fs::write(root.join("assets/index-12345678.js"), "example").unwrap();
+    fs::write(root.join("assets/index-abcdefgh.css"), "body {}").unwrap();
+    fs::write(root.join("index.html"), format!("{SCRIPT}\n{STYLES}")).unwrap();
     assert_eq!(assets::collect(root).unwrap().len(), 2);
+    dir
+}
 
-    for (only, missing) in [(script, &css), (styles, &js)] {
-        let contents = fs::read(missing).unwrap();
-        fs::remove_file(missing).unwrap();
-        fs::write(&index, only).unwrap();
+#[test]
+fn embedding_requires_the_entry_and_both_resource_types() {
+    let dir = web_bundle();
+    let root = dir.path();
+    let entry = root.join("index.html");
+    fs::remove_file(&entry).unwrap();
+    assert!(assets::collect(root).unwrap_err().contains("index.html"));
+    for (only, missing) in [
+        (SCRIPT, "index-abcdefgh.css"),
+        (STYLES, "index-12345678.js"),
+    ] {
+        let path = root.join("assets").join(missing);
+        let contents = fs::read(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        fs::write(&entry, only).unwrap();
         assert_eq!(
             assets::collect(root).unwrap_err(),
             "index.html must reference JavaScript and CSS"
         );
-        fs::write(missing, contents).unwrap();
+        fs::write(path, contents).unwrap();
     }
-    fs::write(&index, &html).unwrap();
-    let public = root.join("mark.svg");
-    fs::write(&public, "<svg/>").unwrap();
-    let error = assets::collect(root).unwrap_err();
-    assert!(error.contains("mark.svg"), "{error}");
-    fs::remove_file(public).unwrap();
-
-    let extra = root.join("assets/extra-87654321.js");
-    fs::write(&js, "import('./extra-87654321.js')").unwrap();
-    fs::write(&extra, "export default 1").unwrap();
-    let error = assets::collect(root).unwrap_err();
-    assert!(error.contains("not linked from index.html"), "{error}");
-    fs::remove_file(extra).unwrap();
-    fs::write(&js, "example").unwrap();
-
-    fs::write(
-        &index,
-        html.replace("index-abcdefgh.css", "index-87654321.css"),
-    )
-    .unwrap();
+    fs::write(&entry, format!("{SCRIPT}\n{STYLES}")).unwrap();
+    fs::remove_file(root.join("assets/index-abcdefgh.css")).unwrap();
     let error = assets::collect(root).unwrap_err();
     assert!(
-        error.starts_with("Cannot inspect ") && error.contains("index-87654321.css"),
+        error.starts_with("Cannot inspect ") && error.contains("index-abcdefgh.css"),
         "{error}"
     );
-    for bad in [
-        html.replace("index-12345678.js", "../index.html"),
-        html.replace("/assets/", "https://example.org/"),
-        html.replace("index-12345678.js", "index-12345678.js.map"),
+}
+
+#[test]
+fn embedding_rejects_forbidden_links_on_a_complete_page() {
+    let dir = web_bundle();
+    let root = dir.path();
+    for (url, reason) in [
+        ("/assets/../index.html", "Invalid Web asset name"),
+        (
+            "https://example.org/index-12345678.js",
+            "Expected a local Web asset",
+        ),
+        ("/assets/index-12345678.map", "Unexpected Web resource"),
     ] {
-        fs::write(&index, bad).unwrap();
-        assert!(assets::collect(root).is_err());
+        if url.ends_with(".map") {
+            fs::write(root.join(&url[1..]), "{}").unwrap();
+        }
+        let html = format!("{SCRIPT}\n{STYLES}\n<script src='{url}'></script>");
+        fs::write(root.join("index.html"), html).unwrap();
+        assert_eq!(
+            assets::collect(root).unwrap_err(),
+            format!("{reason}: {url}")
+        );
     }
-    fs::write(&index, &html).unwrap();
-    for file in [&index, &css, &js] {
+}
+
+#[test]
+fn embedding_rejects_unlinked_files_in_both_output_directories() {
+    let dir = web_bundle();
+    let root = dir.path();
+    let public = root.join("mark.svg");
+    fs::write(&public, "<svg/>").unwrap();
+    assert!(assets::collect(root).unwrap_err().contains("mark.svg"));
+    fs::remove_file(public).unwrap();
+
+    fs::write(
+        root.join("assets/index-12345678.js"),
+        "import('./extra-87654321.js')",
+    )
+    .unwrap();
+    fs::write(root.join("assets/extra-87654321.js"), "export default 1").unwrap();
+    let error = assets::collect(root).unwrap_err();
+    assert!(error.contains("not linked from index.html"), "{error}");
+}
+
+#[test]
+fn embedding_requires_nonempty_regular_files_without_links() {
+    let dir = web_bundle();
+    let root = dir.path();
+    let js = root.join("assets/index-12345678.js");
+    let css = root.join("assets/index-abcdefgh.css");
+    for file in [&root.join("index.html"), &css, &js] {
         let alias = root.join("alias");
         fs::hard_link(file, &alias).unwrap();
         let error = assets::collect(root).unwrap_err();
@@ -233,9 +265,13 @@ fn only_complete_local_resources_can_be_embedded() {
         fs::remove_file(alias).unwrap();
     }
     fs::write(&js, "").unwrap();
-    assert!(assets::collect(root).is_err());
+    assert!(assets::collect(root).unwrap_err().contains("nonempty"));
     fs::remove_file(&js).unwrap();
-    assert!(assets::collect(root).is_err());
+    assert!(
+        assets::collect(root)
+            .unwrap_err()
+            .contains("Cannot inspect")
+    );
     symlink(&css, &js).unwrap();
-    assert!(assets::collect(root).is_err());
+    assert!(assets::collect(root).unwrap_err().contains("regular file"));
 }

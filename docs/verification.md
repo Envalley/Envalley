@@ -54,6 +54,12 @@ restart and compare IDs. Only the run ID should change. Use only the PID
 of your own test process. After shutdown, an independent SQLite reader
 should see that same store ID in `SELECT store_id FROM hub_metadata WHERE id=1`.
 
+Repeat with stdout connected to a full pipe whose reader stays open without
+draining it. Fill the pipe before startup and, in a separate run, after the
+address appears. Use a known free loopback port and poll the API directly.
+Check that GET works, both SIGINT and SIGTERM allow a clean exit on their
+respective runs, and the next Hub can reopen the store.
+
 In a disposable container, bind the complete test directory at two paths.
 Start the Hub on the first path and verify that the second reports a busy
 store. Also bind just its `hub.sqlite3` into a separate empty directory.
@@ -87,7 +93,8 @@ directory cleanup. Keep DevKit development services stopped.
 | --- | --- | --- |
 | Change the client import of `./api.js` to `./absent.js` | `make build`, `make check test build`, `make build app=hub` | Vite cannot resolve the import |
 | Add `<link rel="stylesheet" href="/assets/index-87654321.css">` to the HTML head | `make build`, `make check test build` | Vite fails with `Unresolved Web asset` for the missing CSS file |
-| Add `apps/web/public/mark.svg` containing `<svg/>` | `make build`, `make check test build` | Vite copies the file. Embedding rejects `/mark.svg` outside the supported bundle |
+| Add a stylesheet in `apps/web/public/assets/index-12345678.css` and link to `/assets/index-12345678.css` from the HTML head | `make build`, `make check test build` | Vite rejects the unresolved URL even though the filename looks fingerprinted |
+| Create `apps/web/src/mark.svg` containing `<svg/>` and reference it in `style.css` with `body { background-image: url("./mark.svg?no-inline"); }` | `make build`, `make check test build` | Vite emits a separate SVG. Embedding rejects this unlinked file |
 | Fail the last DevKit snapshot | `make --trace build`, `make --trace check test build` | The component builds succeed but the final snapshot fails |
 
 The Web build promotes Vite's runtime resolution warning to an error. When
