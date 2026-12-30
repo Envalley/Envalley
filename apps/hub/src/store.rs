@@ -83,9 +83,15 @@ impl Store {
         let mut db = connect(&path)?;
         check_wal_full(&db)?;
         let store_id = read_store_id(&db)?;
-        db.transaction_with_behavior(TransactionBehavior::Immediate)
-            .context("Cannot begin a write transaction. Check write access")?
-            .rollback()?;
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .context("Cannot begin a write transaction. Check write access")?;
+        #[cfg(test)]
+        assert_eq!(
+            tx.transaction_state(Some(MAIN_DB))?,
+            rusqlite::TransactionState::Write
+        );
+        tx.rollback()?;
         let run_id = db.query_one("SELECT lower(hex(randomblob(16)))", [], |row| row.get(0))?;
 
         Ok((Self { db, owner }, Status { store_id, run_id }))

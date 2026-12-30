@@ -342,7 +342,12 @@ fn unsuitable_sqlite_data_never_triggers_repairs() {
         ),
         (
             "PRAGMA ignore_check_constraints=ON;
-          INSERT INTO hub_metadata SELECT 2,store_id FROM hub_metadata",
+             UPDATE hub_metadata SET id=2",
+            "Invalid hub_metadata key",
+        ),
+        (
+            "PRAGMA ignore_check_constraints=ON;
+             INSERT INTO hub_metadata SELECT 2,store_id FROM hub_metadata",
             "Expected one hub_metadata row",
         ),
     ] {
