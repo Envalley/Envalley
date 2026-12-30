@@ -6,6 +6,10 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, MAIN_DB, OpenFlags, Transaction, TransactionBehavior};
+use rustix::{
+    fs::{Mode, OFlags, ResolveFlags, openat2},
+    io::Errno,
+};
 
 use crate::Status;
 
@@ -43,7 +47,7 @@ impl Store {
         let path = dir.join(DATABASE);
         File::create_new(&path).context("Cannot create hub.sqlite3")?;
 
-        check_store_files(&dir)?;
+        check_store_files(&owner)?;
         let db = connect(&path)?;
         db.pragma_update(None, "journal_mode", "WAL")?;
         check_wal_full(&db)?;
@@ -72,7 +76,7 @@ impl Store {
         // An initializer may have created the directory but not locked it yet.
         fs::symlink_metadata(&path).context("Cannot find hub.sqlite3. Check the store path")?;
         let owner = lock_directory(&dir)?;
-        check_store_files(&dir)?;
+        check_store_files(&owner)?;
 
         let mut db = connect(&path)?;
         check_wal_full(&db)?;
@@ -108,22 +112,33 @@ fn lock_directory(dir: &Path) -> Result<File> {
     }
 }
 
-fn check_store_files(dir: &Path) -> Result<()> {
+fn check_store_files(owner: &File) -> Result<()> {
     for name in [
         DATABASE,
         "hub.sqlite3-wal",
         "hub.sqlite3-shm",
         "hub.sqlite3-journal",
     ] {
-        let path = dir.join(name);
-        let meta = match fs::symlink_metadata(&path) {
-            Err(e) if name != DATABASE && e.kind() == std::io::ErrorKind::NotFound => continue,
-            result => result.with_context(|| format!("Cannot inspect {}", path.display()))?,
+        // A bind-mounted file can share an inode with another store even with one link.
+        let file = match openat2(
+            owner,
+            name,
+            OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+            ResolveFlags::NO_XDEV,
+        ) {
+            Err(Errno::NOENT) if name != DATABASE => continue,
+            Err(Errno::XDEV) => {
+                bail!("{name} has a separate mount. Mount the whole store directory")
+            }
+            result => {
+                File::from(result.with_context(|| format!("Cannot inspect {name} with openat2"))?)
+            }
         };
+        let meta = file.metadata()?;
         ensure!(
             meta.is_file() && meta.nlink() == 1,
-            "{} must be a regular file without symbolic or hard links",
-            path.display()
+            "{name} must be a regular file without symbolic or hard links"
         );
     }
     Ok(())

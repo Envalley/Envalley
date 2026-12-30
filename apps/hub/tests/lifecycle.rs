@@ -50,7 +50,15 @@ fn serve(dir: &Path) -> Process {
     Process::spawn(hub().arg("serve").arg(dir))
 }
 
+fn reject_twice(dir: &Path, reason: &str, check: impl Fn()) {
+    for _ in 0..2 {
+        fail(hub().arg("serve").arg(dir), reason);
+        check();
+    }
+}
+
 fn read_id(dir: &Path) -> String {
+    // Let SQLite clean up idle journal files before the sidecar link checks.
     let db =
         Connection::open_with_flags(dir.join("hub.sqlite3"), OpenFlags::SQLITE_OPEN_READ_WRITE)
             .unwrap();
@@ -171,25 +179,24 @@ fn bad_arguments_and_bind_failures_are_distinct_and_release_the_lock() {
 fn missing_invalid_and_read_only_stores_are_not_repaired() {
     let root = tempdir().unwrap();
     let dir = root.path().join("store");
-    fail(hub().arg("serve").arg(&dir), "Cannot resolve");
-    assert!(!dir.exists());
+    reject_twice(&dir, "Cannot resolve", || assert!(!dir.exists()));
     fs::create_dir(&dir).unwrap();
-    fail(hub().arg("serve").arg(&dir), "Cannot find hub.sqlite3");
-    assert!(dir.read_dir().unwrap().next().is_none());
+    reject_twice(&dir, "Cannot find hub.sqlite3", || {
+        assert!(dir.read_dir().unwrap().next().is_none());
+    });
 
     let db = dir.join("hub.sqlite3");
     let bytes = b"something other than SQLite";
     fs::write(&db, bytes).unwrap();
-    fail(hub().arg("serve").arg(&db), "Expected a data directory");
-    fail(hub().arg("serve").arg(&dir), "not a database");
-    assert_eq!(fs::read(&db).unwrap(), bytes);
+    let unchanged = || assert_eq!(fs::read(&db).unwrap(), bytes);
+    reject_twice(&db, "Expected a data directory", unchanged);
+    reject_twice(&dir, "not a database", unchanged);
 
     let valid = root.path().join("valid");
     init(&valid);
     let id = read_id(&valid);
     fs::set_permissions(valid.join("hub.sqlite3"), Permissions::from_mode(0o400)).unwrap();
-    fail(hub().arg("serve").arg(&valid), "read-only");
-    assert_eq!(read_id(&valid), id);
+    reject_twice(&valid, "read-only", || assert_eq!(read_id(&valid), id));
 }
 
 #[test]
@@ -231,7 +238,7 @@ fn no_indirection_through_database_or_sqlite_sidecars() {
 }
 
 fn snapshot(path: &Path) -> (String, String, Vec<(i64, String)>) {
-    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
+    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
     let mode = db
         .query_one("PRAGMA journal_mode", [], |r| r.get(0))
         .unwrap();
@@ -299,8 +306,7 @@ fn unsuitable_sqlite_data_never_triggers_repairs() {
             .execute_batch(change)
             .unwrap();
         let before = snapshot(&path);
-        fail(hub().arg("serve").arg(&dir), reason);
-        assert_eq!(snapshot(&path), before);
+        reject_twice(&dir, reason, || assert_eq!(snapshot(&path), before));
     }
 }
 
@@ -316,13 +322,21 @@ fn foreign_database_keeps_its_schema_journal_mode_and_row() {
          INSERT INTO example VALUES ('leave me here')",
         )
         .unwrap();
-    fail(hub().arg("serve").arg(root.path()), "Expected WAL");
-    let db = Connection::open(&path).unwrap();
-    let read = |sql| {
-        db.query_one(sql, [], |row| row.get::<_, String>(0))
-            .unwrap()
+    let snapshot = || {
+        let db = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let read = |sql| {
+            db.query_one(sql, [], |row| row.get::<_, String>(0))
+                .unwrap()
+        };
+        (
+            read("SELECT type FROM sqlite_schema"),
+            read("SELECT sql FROM sqlite_schema"),
+            read("PRAGMA journal_mode"),
+            read("SELECT value FROM example"),
+        )
     };
-    assert_eq!(read("SELECT name FROM sqlite_schema"), "example");
-    assert_eq!(read("PRAGMA journal_mode"), "delete");
-    assert_eq!(read("SELECT value FROM example"), "leave me here");
+    let before = snapshot();
+    reject_twice(root.path(), "Expected WAL", || {
+        assert_eq!(snapshot(), before)
+    });
 }

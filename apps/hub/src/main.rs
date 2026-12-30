@@ -2,6 +2,7 @@ mod store;
 
 use std::{
     env::{self, VarError},
+    io::{self, Write},
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::Path,
     process::ExitCode,
@@ -21,7 +22,7 @@ async fn main() -> ExitCode {
     match run().await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("envalley-hub: {error:#}");
+            let _ = writeln!(io::stderr(), "envalley-hub: {error:#}");
             ExitCode::FAILURE
         }
     }
@@ -39,7 +40,7 @@ async fn run() -> Result<()> {
     match action.to_str() {
         Some("init") => {
             Store::init(dir).with_context(|| format!("Cannot initialize {}", dir.display()))?;
-            println!("Initialized {}", dir.display());
+            let _ = writeln!(io::stdout(), "Initialized {}", dir.display());
             Ok(())
         }
         Some("serve") => {
@@ -81,14 +82,15 @@ async fn serve(addr: SocketAddr, routes: Router, store: Store) -> Result<()> {
     let listener = TcpListener::bind(addr)
         .await
         .with_context(|| format!("Cannot bind {addr}. Check HOST and PORT"))?;
-    println!("Listening on http://{}", listener.local_addr()?);
+    let address = listener.local_addr()?;
+    let _ = writeln!(io::stdout(), "Listening on http://{address}");
     axum::serve(listener, routes)
         .with_graceful_shutdown(async move {
             tokio::select! {
                 _ = interrupt.recv() => {},
                 _ = terminate.recv() => {},
             }
-            println!("Shutting down");
+            let _ = writeln!(io::stdout(), "Shutting down");
         })
         .await?;
     store.close()

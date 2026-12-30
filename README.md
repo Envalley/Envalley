@@ -8,9 +8,10 @@ which running process answered its request.
 
 Copy just `dist/envalley-hub` to a machine of the build architecture with
 standard Linux runtime libraries (tested on Debian 12 x86-64). Use an unprivileged
-account and a local filesystem with file locking and SQLite WAL support. The
-executable contains SQLite and the Web files. It needs no source tree, Docker,
-JavaScript runtime or external database.
+account and a local filesystem with file locking and SQLite WAL support.
+The kernel and any container policy must allow `openat2` (Linux 5.6 or newer).
+The executable contains SQLite and the Web files. It needs no source tree,
+Docker, JavaScript runtime or external database.
 
 ```sh
 # Once, under an existing writable parent
@@ -36,14 +37,15 @@ fails immediately, including through an alias of the directory.
   port cannot give another Hub ownership.
 - **Open failed** — check the path, permissions, local locking and available
   space. Keep the whole directory together, including any SQLite journal files.
-  Never link, replace or edit database files under a running Hub. After a
-  process crash, start `serve` on the same directory.
-- **Interrupted initialization** — first confirm the creator exited. If the
-  directory exists, try `PORT=0 ./envalley-hub serve ./hub-data`. Keep a working
-  store. Resolve ownership or access errors before doing anything else. Only
-  for a known new, incomplete initialization, preserve the entire directory
-  separately and run `init` on an unused path. Never initialize over data you
-  cannot identify.
+  Mount the directory as a unit. The Hub rejects links and individual mounts
+  for the database and its journal files. Never replace or edit files under a
+  running Hub. After a process crash, start `serve` on the same directory.
+- **Interrupted initialization** — confirm the creator exited. If the directory
+  exists, establish where it came from before opening it. Stop if unsure.
+  Try `HOST=127.0.0.1 PORT=0 ./envalley-hub serve ./hub-data` and keep a working
+  store. Resolve ownership or access errors before proceeding. Only for a known
+  new, incomplete initialization, preserve the entire directory separately
+  and run `init` on an unused path.
 - **Bind failed** — check the address and choose a free port, then retry `serve`.
 
 ## HTTP contract
@@ -151,6 +153,10 @@ make up
 make info json=1
 make down
 ```
+
+The development mount requires the exact name `.local-data`. For a confirmed
+incomplete initialization, stop the owner and move the whole directory aside
+before repeating `dist/envalley-hub init .local-data`.
 
 DevKit leases loopback ports for the Hub and Vite. Vite proxies `/api` to that
 tree's Hub. `make up app=web` starts both. The Hub binds `.local-data` at

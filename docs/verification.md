@@ -54,6 +54,14 @@ restart and compare IDs. Only the run ID should change. Use only the PID
 of your own test process. After shutdown, an independent SQLite reader
 should see that same store ID in `SELECT store_id FROM hub_metadata WHERE id=1`.
 
+In a disposable container, bind the complete test directory at two paths.
+Start the Hub on the first path and verify that the second reports a busy
+store. Also bind just its `hub.sqlite3` into a separate empty directory.
+Opening that directory must fail with a mount error before readiness. Repeat
+the individual mount check for each of `hub.sqlite3-wal`, `hub.sqlite3-shm`
+and `hub.sqlite3-journal` on a stopped test store using a disposable marker
+file as the source. Its contents must stay intact.
+
 `make test app=hub` also interrupts initialization before and after commit,
 compares the main file alone to the complete WAL store, holds a request open
 during shutdown and checks rejected stores for unintended changes.
