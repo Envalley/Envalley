@@ -348,9 +348,13 @@ export class Client {
           : this.pending?.kind === 'uncertain' &&
               (this.pending.what === 'password' ||
                 this.pending.what === 'logout' ||
-                this.pending.what === 'login')
+                this.pending.what === 'login' ||
+                this.pending.what === 'issue' ||
+                this.pending.what === 'accept')
             ? this.recoveryMessage() + ' '
-            : '';
+            : this.loginRunId !== null
+              ? 'Could not confirm sign-in. Check your session and try again. '
+              : '';
     this.blockedBy = { kind: 'storage', invited };
     this.problem(
       prefix +
@@ -437,7 +441,15 @@ export class Client {
   }
 
   openInvitation(token: string | null) {
-    this.pending = null;
+    const keepPending =
+      (this.pending?.kind === 'uncertain' && this.pending.what === 'password') ||
+      (this.pending?.kind === 'settled' &&
+        this.pending.scope === 'session' &&
+        this.pending.notice !== inviteSignedIn &&
+        this.pending.notice !== inviteSignedOut);
+    if (!keepPending) {
+      this.pending = null;
+    }
     this.loginRunId = null;
     if (this.connection) {
       this.recheck({ invitation: token });
@@ -481,14 +493,13 @@ export class Client {
     if (previous.storeId !== status.storeId) {
       this.resetContext();
       this.noteContext('switched');
+    } else if (previous.runId !== status.runId && this.session) {
+      this.staleSession = true;
     }
     if (!this.current(signal)) {
       return false;
     }
     if (previous.storeId === status.storeId) {
-      if (previous.runId !== status.runId && this.session) {
-        this.staleSession = true;
-      }
       return true;
     }
     const read = await this.readSession(signal, false);
@@ -658,8 +669,10 @@ export class Client {
     }
     if (this.invitation !== null) {
       this.invitation = null;
-      this.pending = { kind: 'settled', notice: inviteSignedIn, scope: 'session' };
-      notice = inviteSignedIn;
+      if (!this.pending) {
+        this.pending = { kind: 'settled', notice: inviteSignedIn, scope: 'session' };
+        notice = inviteSignedIn;
+      }
     }
     if (this.monitor(session)) {
       this.readPage(session, notice);
@@ -762,11 +775,13 @@ export class Client {
       let rotated = false;
       let invalidated = false;
       let storageFailed = false;
-      const advanceLogout = (expectedMarker: string | null) => {
+      const advanceLogout = (expectedMarker: string | null, syncOnMismatch: boolean) => {
         try {
           const marker = localStorage.getItem(sessionKey);
           if (marker !== expectedMarker) {
-            this.generation = marker;
+            if (syncOnMismatch) {
+              this.generation = marker;
+            }
             return false;
           }
           try {
@@ -796,7 +811,7 @@ export class Client {
       };
       if (action.kind === 'logout') {
         if (verifiedSession) {
-          advanceLogout(beforeGeneration);
+          advanceLogout(beforeGeneration, true);
         } else {
           try {
             this.generation = localStorage.getItem(sessionKey);
@@ -827,7 +842,7 @@ export class Client {
         ) {
           return;
         }
-        if (advanceLogout(generation)) {
+        if (advanceLogout(generation, false)) {
           generation = this.generation;
         }
       };
@@ -913,6 +928,13 @@ export class Client {
         }
       } catch (error) {
         if (error instanceof hub.HubError && error.status < 500) {
+          if (
+            action.kind === 'logout' &&
+            error.status === 401 &&
+            error.code === 'unauthenticated'
+          ) {
+            rotateLogout();
+          }
           const sessionStale = hub.stale(error) && action.kind !== 'login';
           const explained = sessionStale ? changed : explain(error, fallback);
           const state = storageFailed ? 'storage' : contextState();
@@ -1032,11 +1054,6 @@ export class Client {
         }
       }
       if (action.kind === 'logout' && !after) {
-        rotateLogout();
-        if (storageFailed) {
-          storageOutcome('There is no active session.');
-          return;
-        }
         this.pending = null;
         notice = success('There is no active session.');
       }
@@ -1102,6 +1119,17 @@ export class Client {
         );
       })
       .catch((error: unknown) => {
+        if (signal.aborted || !this.connection) {
+          return;
+        }
+        const invalidPassword = error instanceof hub.HubError && error.code === 'invalid_request';
+        const invalidPasswordNotice = danger(
+          'Choose a different password. Avoid your agreed login and repeated copies of one character.',
+        );
+        if (invalidPassword) {
+          this.invitation = token;
+          this.pending = { kind: 'settled', notice: invalidPasswordNotice, scope: 'session' };
+        }
         if (!this.current(signal)) {
           return;
         }
@@ -1122,11 +1150,7 @@ export class Client {
         }
         this.install(
           null,
-          error instanceof hub.HubError && error.code === 'invalid_request'
-            ? danger(
-                'Choose a different password. Avoid your agreed login and repeated copies of one character.',
-              )
-            : explain(error, lostInvitation),
+          invalidPassword ? invalidPasswordNotice : explain(error, lostInvitation),
         );
       });
   }

@@ -4258,24 +4258,38 @@ it('verifies token removal symmetrically across Space and Account, shows non-sec
   click('Manage spaces');
   await screen.findByText(access.invitations[0]!.id);
 
-  // 2. Hub restart (new runId, same storeId) followed by GET /session 503 hides dead Sign out.
-  cleanup();
-  let restarted = false;
-  serve((route) => {
-    if (restarted && route === 'GET /status') {
-      return Response.json({ ...status, runId: 'f'.repeat(32) });
+  // 2. Hub restart (new runId, same storeId) followed by GET /session 503 hides dead Sign out, including when localStorage rotates mid-status.
+  for (const rotateDuringStatus of [false, true] as const) {
+    cleanup();
+    localStorage.clear();
+    let restarted = false;
+    let statusHeld = false;
+    const heldStatus = Promise.withResolvers<Response>();
+    serve((route) => {
+      if (restarted && route === 'GET /status') {
+        if (rotateDuringStatus && !statusHeld) {
+          statusHeld = true;
+          return heldStatus.promise;
+        }
+        return Response.json({ ...status, runId: 'f'.repeat(32) });
+      }
+      if (restarted && route === 'GET /session') {
+        return unavailable();
+      }
+    });
+    page();
+    await screen.findByText(admin.actorId);
+    restarted = true;
+    click('Refresh');
+    if (rotateDuringStatus) {
+      await vi.waitFor(() => expect(statusHeld).toBe(true));
+      localStorage.setItem(marker, 'sibling-rotated-mid-status');
+      heldStatus.resolve(Response.json({ ...status, runId: 'f'.repeat(32) }));
     }
-    if (restarted && route === 'GET /session') {
-      return unavailable();
-    }
-  });
-  page();
-  await screen.findByText(admin.actorId);
-  restarted = true;
-  click('Refresh');
-  await screen.findByRole('button', { name: 'Retry' });
-  expect(screen.queryByRole('button', { name: 'Sign out' })).toBeNull();
-  expect(screen.getByText('f'.repeat(32))).toBeDefined();
+    await screen.findByRole('button', { name: 'Retry' });
+    expect(screen.queryByRole('button', { name: 'Sign out' })).toBeNull();
+    expect(screen.getByText('f'.repeat(32))).toBeDefined();
+  }
 
   // 3. Testing Library getElementError redacts code.secret from both document-root and secret-root failures.
   cleanup();
@@ -4876,18 +4890,28 @@ it('still sends DELETE /session, invalidates sibling windows, checks Hub switch 
     vi.restoreAllMocks();
   }
 
-  // 4. Sign out from problem view after Hub restart (401 on same storeId) rotates marker and invalidates sibling revealed token.
-  {
+  // 4. Sign out from problem view with 401 rotates marker immediately on restart, follow-up GET /session 503, Hub replacement, hidden tab, or late storage failure.
+  for (const mode of [
+    'restart-401',
+    'restart-session-503',
+    'replaced-hub',
+    'hidden-tab',
+    'late-storage-error',
+  ] as const) {
     cleanup();
     localStorage.clear();
+    const hidden = visibilityChange();
     const copy = vi.fn<() => Promise<void>>().mockResolvedValue(undefined);
     Object.defineProperty(navigator, 'clipboard', {
       value: { writeText: copy },
       configurable: true,
     });
+    const pendingDelete = Promise.withResolvers<Response>();
     let issuedToken = false;
     let hubDown = false;
     let hubRestarted = false;
+    let deleteStarted = false;
+    let sessionUnavailable = mode === 'restart-session-503';
     const restartCalls = serve((route) => {
       if (route === 'POST /me/tokens') {
         issuedToken = true;
@@ -4900,10 +4924,16 @@ it('still sends DELETE /session, invalidates sibling windows, checks Hub switch 
         return unavailable();
       }
       if (hubRestarted && route === 'GET /status') {
-        return Response.json({ ...status, runId: '9'.repeat(32) });
+        return Response.json(mode === 'replaced-hub' ? hubB : { ...status, runId: '9'.repeat(32) });
       }
-      if (hubRestarted && (route === 'DELETE /session' || route === 'GET /session')) {
-        return unverified();
+      if (hubRestarted && route === 'DELETE /session') {
+        deleteStarted = true;
+        return mode === 'hidden-tab' || mode === 'late-storage-error'
+          ? pendingDelete.promise
+          : unverified();
+      }
+      if (hubRestarted && route === 'GET /session') {
+        return sessionUnavailable ? unavailable() : unverified();
       }
     });
     const first = page();
@@ -4926,17 +4956,76 @@ it('still sends DELETE /session, invalidates sibling windows, checks Hub switch 
     hubDown = false;
     hubRestarted = true;
     act(() => second.changeCookie({ kind: 'logout' }));
-    await vi.waitFor(() =>
-      expect(safeView(second.snapshot())).toMatchObject({
-        kind: 'guest',
-        notice: { text: 'There is no active session.' },
-      }),
-    );
-    expect(localStorage.getItem(marker)).not.toBe(markerBefore);
-    await expect(first.copy(revealed.secret)).rejects.toThrow('Access changed');
-    expect(copy.mock.calls.length).toBe(0);
-    expectSecretHidden(secret);
+    if (mode === 'hidden-tab') {
+      await vi.waitFor(() => expect(deleteStarted).toBe(true));
+      hidden(true);
+      pendingDelete.resolve(unverified());
+      await navigator.locks.request(marker, {}, () => Promise.resolve());
+      expect(localStorage.getItem(marker)).not.toBe(markerBefore);
+      await expect(first.copy(revealed.secret)).rejects.toThrow('Access changed');
+      expect(copy.mock.calls.length).toBe(0);
+      expectSecretHidden(secret);
+    } else if (mode === 'late-storage-error') {
+      await vi.waitFor(() => expect(deleteStarted).toBe(true));
+      vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
+        throw new DOMException('Denied', 'SecurityError');
+      });
+      vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+        throw new DOMException('Denied', 'SecurityError');
+      });
+      vi.spyOn(Storage.prototype, 'removeItem').mockImplementation(() => {
+        throw new DOMException('Denied', 'SecurityError');
+      });
+      pendingDelete.resolve(unverified());
+      await vi.waitFor(() =>
+        expect(safeView(second.snapshot())).toEqual({
+          kind: 'problem',
+          message:
+            'There is no active session. Close any other open windows for this address. Allow site storage in your browser and reload this page.',
+          retry: false,
+          canSignOut: false,
+        }),
+      );
+    } else if (mode === 'restart-session-503') {
+      await vi.waitFor(() =>
+        expect(safeView(second.snapshot())).toMatchObject({
+          kind: 'problem',
+          retry: true,
+          canSignOut: false,
+        }),
+      );
+      expect(localStorage.getItem(marker)).not.toBe(markerBefore);
+      await expect(first.copy(revealed.secret)).rejects.toThrow('Access changed');
+      expect(copy.mock.calls.length).toBe(0);
+      expectSecretHidden(secret);
+      sessionUnavailable = false;
+      act(() => second.refresh());
+      await vi.waitFor(() => expect(safeView(second.snapshot())).toMatchObject({ kind: 'guest' }));
+    } else if (mode === 'replaced-hub') {
+      await vi.waitFor(() =>
+        expect(safeView(second.snapshot())).toMatchObject({
+          kind: 'guest',
+          notice: { text: /different Hub/ },
+        }),
+      );
+      expect(localStorage.getItem(marker)).not.toBe(markerBefore);
+      await expect(first.copy(revealed.secret)).rejects.toThrow('Access changed');
+      expect(copy.mock.calls.length).toBe(0);
+      expectSecretHidden(secret);
+    } else {
+      await vi.waitFor(() =>
+        expect(safeView(second.snapshot())).toMatchObject({
+          kind: 'guest',
+          notice: { text: 'There is no active session.' },
+        }),
+      );
+      expect(localStorage.getItem(marker)).not.toBe(markerBefore);
+      await expect(first.copy(revealed.secret)).rejects.toThrow('Access changed');
+      expect(copy.mock.calls.length).toBe(0);
+      expectSecretHidden(secret);
+    }
     expect(restartCalls.filter(({ route }) => route === 'DELETE /session')).toHaveLength(1);
+    vi.restoreAllMocks();
     for (const close of stop.splice(0)) {
       close();
     }
@@ -5090,6 +5179,140 @@ it('still sends DELETE /session, invalidates sibling windows, checks Hub switch 
               ? 'Password changed. Sign in again. Allow site storage in your browser and reload this page.'
               : 'The password change could not be confirmed. Sign out if needed and try signing in with the new password. If you cannot sign in, contact the local operator. Allow site storage in your browser and reload this page.';
     await screen.findByText(expectedMessage);
+    vi.restoreAllMocks();
+  }
+
+  // 6. Preserves uncertain password recovery across concurrent hashchange, and preserves issue/login/invitation-400 guidance on late storage failure.
+  for (const mode of [
+    'password-503-hashchange-401',
+    'password-503-hashchange-storage',
+    'issue-201-storage',
+    'login-200-storage',
+    'accept-400-storage',
+  ] as const) {
+    cleanup();
+    localStorage.clear();
+    const pending = Promise.withResolvers<Response>();
+    let started = false;
+    let passwordSent = false;
+    let signedIn = false;
+    serve((route) => {
+      if (mode.startsWith('password-503-hashchange')) {
+        if (route === 'PUT /me/password') {
+          passwordSent = true;
+          return unavailable();
+        }
+        if (passwordSent && route === 'GET /session') {
+          if (!started) {
+            started = true;
+            return pending.promise;
+          }
+          return unverified();
+        }
+      } else if (mode === 'issue-201-storage') {
+        if (route === 'POST /me/tokens') {
+          started = true;
+          return pending.promise;
+        }
+      } else if (mode === 'login-200-storage') {
+        if (route === 'GET /session') {
+          if (!signedIn) {
+            return unverified();
+          }
+          started = true;
+          return pending.promise;
+        }
+        if (route === 'POST /session') {
+          signedIn = true;
+          return snapshot(admin);
+        }
+      } else if (mode === 'accept-400-storage') {
+        if (route === 'GET /session') {
+          return unverified();
+        }
+        if (route === 'POST /invitations/accept') {
+          started = true;
+          return pending.promise;
+        }
+      }
+    });
+    if (mode === 'accept-400-storage') {
+      history.replaceState(null, '', '/#invite=' + secret);
+    }
+    const client = page();
+    if (mode === 'login-200-storage') {
+      await screen.findByLabelText('Login');
+      input('Login', admin.login);
+      input('Password', password);
+      click('Sign in');
+      await vi.waitFor(() => expect(started).toBe(true));
+      vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
+        throw new DOMException('Denied', 'SecurityError');
+      });
+      pending.resolve(snapshot(admin));
+      await screen.findByText(
+        'Could not confirm sign-in. Check your session and try again. Allow site storage in your browser and reload this page.',
+      );
+    } else if (mode === 'accept-400-storage') {
+      await screen.findByLabelText('New password');
+      input('New password', password);
+      input('Confirm new password', password);
+      click('Accept invitation');
+      await vi.waitFor(() => expect(started).toBe(true));
+      vi.spyOn(Storage.prototype, 'getItem').mockImplementationOnce(() => {
+        throw new DOMException('Denied', 'SecurityError');
+      });
+      pending.resolve(Response.json({ error: 'invalid_request' }, { status: 400 }));
+      await screen.findByText(
+        'Choose a different password. Avoid your agreed login and repeated copies of one character. Allow site storage in your browser, then open the invitation link again.',
+      );
+    } else if (mode === 'issue-201-storage') {
+      await screen.findByText(admin.actorId);
+      input('Token name', token.name);
+      click('Create token');
+      await vi.waitFor(() => expect(started).toBe(true));
+      vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
+        throw new DOMException('Denied', 'SecurityError');
+      });
+      pending.resolve(issued({ ...token, token: secret }));
+      await screen.findByText(
+        'The result could not be verified. Check the list, revoke any unwanted access and create a replacement. Allow site storage in your browser and reload this page.',
+      );
+      expectSecretHidden(secret);
+    } else {
+      await screen.findByText(admin.actorId);
+      act(() =>
+        client.changeCookie({
+          kind: 'password',
+          currentPassword: password,
+          newPassword: password + '2',
+        }),
+      );
+      await vi.waitFor(() => expect(started).toBe(true));
+      if (mode === 'password-503-hashchange-storage') {
+        vi.spyOn(Storage.prototype, 'getItem').mockImplementationOnce(() => {
+          throw new DOMException('Denied', 'SecurityError');
+        });
+      }
+      const unwatch = watchInvitations(client);
+      history.replaceState(null, '', '/#invite=' + secret);
+      act(() => {
+        window.dispatchEvent(new HashChangeEvent('hashchange'));
+      });
+      unwatch();
+      if (mode === 'password-503-hashchange-storage') {
+        await screen.findByText(
+          'The password change could not be confirmed. Sign out if needed and try signing in with the new password. If you cannot sign in, contact the local operator. Allow site storage in your browser, then open the invitation link again.',
+        );
+        pending.resolve(unverified());
+      } else {
+        pending.resolve(unverified());
+        await screen.findByRole('button', { name: 'Accept invitation' });
+        await screen.findByText(
+          'The password change could not be confirmed. Sign out if needed and try signing in with the new password. If you cannot sign in, contact the local operator.',
+        );
+      }
+    }
     vi.restoreAllMocks();
   }
 });
