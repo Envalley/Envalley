@@ -45,7 +45,7 @@ function TeamAccess({ client, team, access }: { client: Client; team: Team; acce
         </form>
         {access.members.length === 0 && (
           <Text color="muted" size="body-s">
-            No one has joined this space yet.
+            This space has no members.
           </Text>
         )}
         <ul className="entries">
@@ -121,14 +121,18 @@ function TeamAccess({ client, team, access }: { client: Client; team: Team; acce
 export function Manage({
   client,
   pane,
+  busy,
 }: {
   client: Client;
   pane: Extract<Pane, { kind: 'manage' }>;
+  busy: boolean;
 }) {
   return (
     <>
       <Section title="Shared spaces" detail="You can manage these spaces even without membership.">
-        <Create client={client} kind="team" label="Space" />
+        <fieldset className="stack" disabled={busy}>
+          <Create client={client} kind="team" label="Space" />
+        </fieldset>
         {pane.teams.length > 0 && (
           <nav aria-label="Shared spaces" className="actions">
             {pane.teams.map(({ id, name }) => (
@@ -145,8 +149,12 @@ export function Manage({
           </nav>
         )}
       </Section>
-      {pane.selected && (
-        <TeamAccess key={pane.selected.team.id} client={client} {...pane.selected} />
+      {pane.selected ? (
+        <fieldset className="stack" disabled={busy} aria-busy={busy}>
+          <TeamAccess key={pane.selected.team.id} client={client} {...pane.selected} />
+        </fieldset>
+      ) : (
+        busy && <Text role="status">Loading members…</Text>
       )}
     </>
   );

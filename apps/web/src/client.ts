@@ -7,6 +7,7 @@ import {
   type Disclosure,
   type Outcome,
   type Pane,
+  type Removal,
   type Selection,
   type Workspace,
 } from './access.js';
@@ -18,7 +19,7 @@ export interface Notice {
 
 export type Dashboard = Workspace & {
   kind: 'dashboard';
-  session: hub.Session;
+  session: hub.LiveSession;
   busy: boolean;
   notice: Notice | null;
   secret: Disclosure | null;
@@ -45,6 +46,11 @@ const lostSecret =
   'The result could not be verified. Check the list, revoke any unwanted access and create a replacement.';
 const lostPassword =
   'The password change could not be confirmed. Sign out if needed and try signing in with the new password. If you cannot sign in, contact the local operator.';
+const lostInvitation =
+  'Could not confirm your account. Try signing in with your agreed login or ask your administrator to check the member list.';
+// Storage and locks are scoped to this origin, including its port. Windows
+// must still coordinate if the operator starts a different store here.
+const sessionKey = 'envalley-session';
 
 function stale(error: unknown) {
   return error instanceof hub.HubError && (error.status === 401 || error.code === 'stale_session');
@@ -107,12 +113,16 @@ export function takeInvitation() {
 export class Client {
   private view: View = { kind: 'waiting' };
   private notify = () => {};
-  private key = '';
+  private connected = false;
   private generation: string | null = null;
   private active = new AbortController();
-  private session: hub.Session | null = null;
+  private session: hub.LiveSession | null = null;
   private selection: Selection = { kind: 'space' };
+  // Only the evidence needed to reconcile a lost reply. Never retain the
+  // original form, a secret, or an instruction to replay a write.
+  private pending: 'password' | 'accept' | 'issue' | Removal | null = null;
   private expiry?: number;
+  private checkingExpiry = false;
   private hideSecret?: number;
 
   constructor(private invitation: string | null) {}
@@ -138,11 +148,44 @@ export class Client {
     return this.active.signal;
   }
 
+  private uncertainty() {
+    switch (this.pending) {
+      case 'password':
+        return lostPassword;
+      case 'accept':
+        return lostInvitation;
+      case 'issue':
+        return lostSecret;
+      default:
+        return uncertain;
+    }
+  }
+
+  private reconcile(notice: Notice | null, pane?: Pane) {
+    if (!this.pending) {
+      return notice;
+    }
+    const active =
+      pane && typeof this.pending === 'object' ? isActive(pane, this.pending) : undefined;
+    const message = this.uncertainty();
+    this.pending = null;
+    if (active === undefined) {
+      return warning(message);
+    }
+    return active
+      ? warning('That access is still active. Review it before trying again.')
+      : success('That access is no longer active.');
+  }
+
   private problem(message: string, retry = true) {
     window.clearTimeout(this.expiry);
+    this.checkingExpiry = false;
     if (!retry) {
       this.session = null;
       this.invitation = null;
+      this.pending = null;
+    } else if (this.pending) {
+      message = this.uncertainty();
     }
     this.begin({ kind: 'problem', message, retry, canSignOut: !!this.session });
   }
@@ -156,7 +199,7 @@ export class Client {
       return false;
     }
     try {
-      if (this.generation === localStorage.getItem(this.key)) {
+      if (this.generation === localStorage.getItem(sessionKey)) {
         return true;
       }
     } catch {
@@ -167,10 +210,10 @@ export class Client {
     return false;
   }
 
-  connect(storeId: string) {
-    this.key = 'envalley-session-' + storeId;
+  connect() {
+    this.connected = true;
     const onStorage = (event: StorageEvent) => {
-      if (event.key === this.key || event.key === null) {
+      if (event.key === sessionKey || event.key === null) {
         this.current(this.active.signal);
       }
     };
@@ -203,36 +246,45 @@ export class Client {
       window.clearTimeout(this.hideSecret);
       this.active.abort();
       this.session = null;
-      this.key = '';
+      this.pending = null;
+      this.connected = false;
       this.view = { kind: 'waiting' };
     };
   }
 
   openInvitation(token: string | null) {
-    this.invitation = token;
-    if (this.key) {
-      this.refresh();
+    this.pending = null;
+    if (this.connected) {
+      this.refresh(null, token);
+    } else {
+      this.invitation = token;
     }
   }
 
   private async locked(signal: AbortSignal, work: () => Promise<void>) {
-    await navigator.locks.request(this.key, { signal }, async () => {
+    await navigator.locks.request(sessionKey, { signal }, async () => {
       if (this.current(signal)) {
         await work();
       }
     });
   }
 
-  refresh(notice: Notice | null = null) {
+  refresh(notice: Notice | null = null, invitation?: string | null) {
     const signal = this.begin();
     try {
       if (!navigator.locks || !crypto.randomUUID) {
         this.problem('Use a browser with Web Locks on HTTPS or localhost.', false);
         return;
       }
-      const marker = localStorage.getItem(this.key);
-      if (this.generation !== marker) {
+      const marker = localStorage.getItem(sessionKey);
+      if (this.generation !== null && this.generation !== marker) {
         this.session = null;
+        this.pending = null;
+        this.invitation = null;
+        notice = changed;
+      }
+      if (invitation !== undefined) {
+        this.invitation = invitation;
       }
       this.generation = marker;
     } catch {
@@ -257,14 +309,26 @@ export class Client {
     });
   }
 
-  private install(session: hub.Session | null, notice: Notice | null, login = '') {
+  private install(session: hub.LiveSession | null, notice: Notice | null, login = '') {
     window.clearTimeout(this.expiry);
-    if (!session || !sameSession(session, this.session)) {
+    const replaced = !sameSession(session, this.session);
+    if (replaced) {
+      this.checkingExpiry = false;
+      if (session || this.pending !== 'password') {
+        this.pending = null;
+      }
+    }
+    if (!session || replaced) {
       this.selection = { kind: 'space' };
     }
     this.session = session;
     if (!session) {
-      this.show({ kind: 'guest', invited: this.invitation !== null, login, notice });
+      this.show({
+        kind: 'guest',
+        invited: this.invitation !== null,
+        login,
+        notice: this.reconcile(notice),
+      });
       return;
     }
     if (this.invitation !== null) {
@@ -273,20 +337,35 @@ export class Client {
         'Sign out and open the invitation link again to create a different account.',
       );
     }
-    const remaining = Date.parse(session.expiresAt) - Date.now();
-    if (remaining > 0) {
-      this.expiry = window.setTimeout(
-        () => this.refresh(),
-        Math.min(remaining, 12 * 60 * 60 * 1000),
-      );
+    if (this.monitor(session)) {
+      this.readPage(session, notice);
     }
-    this.navigate(this.selection, notice);
+  }
+
+  private monitor(session: hub.LiveSession) {
+    window.clearTimeout(this.expiry);
+    const remaining = session.remaining();
+    if (remaining < 1) {
+      // The conservative timer can fire in the last partial second.
+      // Hide the view and allow only one more automatic session check.
+      if (this.checkingExpiry) {
+        this.problem(unavailable);
+        return false;
+      }
+      this.checkingExpiry = true;
+      this.begin();
+      this.expiry = window.setTimeout(() => this.refresh(), 1000);
+      return false;
+    }
+    this.checkingExpiry = false;
+    this.expiry = window.setTimeout(() => this.refresh(), remaining);
+    return true;
   }
 
   private rotate() {
     try {
       const marker = crypto.randomUUID();
-      localStorage.setItem(this.key, marker);
+      localStorage.setItem(sessionKey, marker);
       this.generation = marker;
       return true;
     } catch {
@@ -302,6 +381,7 @@ export class Client {
     const expected = this.session;
     const signal = this.begin();
     this.invitation = null;
+    this.pending = null;
     let fallback = unavailable;
     this.locked(signal, async () => {
       // Sign-out must work even when protected reads cannot be audited.
@@ -333,15 +413,23 @@ export class Client {
             notice = success('Signed out.');
           } else {
             fallback = lostPassword;
+            this.pending = 'password';
             await hub.changePassword(expected, action.currentPassword, action.newPassword);
             notice = success('Password changed. Sign in again.');
           }
           if (this.current(signal)) {
+            this.pending = null;
             this.install(null, notice);
           }
           return;
         }
       } catch (error) {
+        if (!this.current(signal)) {
+          return;
+        }
+        if (error instanceof hub.HubError && error.status < 500) {
+          this.pending = null;
+        }
         notice = stale(error) && action.kind !== 'login' ? changed : explain(error, fallback);
       }
       if (!this.current(signal)) {
@@ -351,12 +439,12 @@ export class Client {
       if (!this.current(signal)) {
         return;
       }
-      if (issued && !sameSession(after, issued)) {
-        notice = after
-          ? changed
-          : danger(
-              'This browser did not keep the secure session cookie. Enable cookies and use HTTPS.',
-            );
+      if (after && !sameSession(after, issued ?? expected)) {
+        notice = changed;
+      } else if (issued && !after) {
+        notice = danger(
+          'This browser did not keep the secure session cookie. Enable cookies and use HTTPS.',
+        );
       }
       if (action.kind === 'logout' && !after) {
         notice = success('There is no active session.');
@@ -373,14 +461,17 @@ export class Client {
     if (this.invitation === null || this.session || !this.current(this.active.signal)) {
       return;
     }
+    const token = this.invitation;
+    this.invitation = null;
+    this.pending = 'accept';
     const signal = this.begin();
     hub
-      .accept(this.invitation, password, signal)
+      .accept(token, password, signal)
       .then(({ login }) => {
         if (!this.current(signal)) {
           return;
         }
-        this.invitation = null;
+        this.pending = null;
         this.install(
           null,
           success('Account created for ' + login + '. Sign in to continue.'),
@@ -391,36 +482,42 @@ export class Client {
         if (!this.current(signal)) {
           return;
         }
-        if (error instanceof hub.HubError && error.status === 409) {
-          this.refresh(changed);
-          return;
+        if (error instanceof hub.HubError && error.status < 500) {
+          this.pending = null;
+          if (error.status === 409) {
+            this.refresh(changed);
+            return;
+          }
+          if (error.code !== 'invalid_invitation') {
+            this.invitation = token;
+          }
         }
-        if (
-          !(error instanceof hub.HubError) ||
-          error.status >= 500 ||
-          error.code === 'invalid_invitation'
-        ) {
-          this.invitation = null;
-        }
-        this.install(
-          null,
-          explain(
-            error,
-            'Could not confirm your account. Try signing in with your agreed login or ask your administrator to check the member list.',
-          ),
-        );
+        this.install(null, explain(error, lostInvitation));
       });
   }
 
-  navigate(selection: Selection, notice: Notice | null = null) {
+  navigate(selection: Selection) {
     const session = this.session;
     if (!session || !this.current(this.active.signal)) {
       return;
     }
     this.selection = selection;
+    this.pending = null;
+    this.readPage(session, null);
+  }
+
+  private readPage(session: hub.LiveSession, notice: Notice | null) {
+    const selection = this.selection;
+    const view = this.view;
+    // Keep the focused team button mounted, without exposing the previous
+    // team's controls while the selected team's access is being loaded.
+    const pane: Pane =
+      selection.kind === 'manage' && view.kind === 'dashboard' && view.pane.kind === 'manage'
+        ? { kind: 'manage', teams: view.pane.teams, selected: null }
+        : { kind: 'loading' };
     const signal = this.begin(
-      this.view.kind === 'dashboard' && sameSession(this.view.session, session)
-        ? { ...this.view, pane: { kind: 'loading' }, busy: true, notice: null, secret: null }
+      view.kind === 'dashboard' && sameSession(view.session, session)
+        ? { ...view, pane, busy: true, notice: null, secret: null }
         : { kind: 'waiting' },
     );
     load(hub.account(session, signal), selection)
@@ -438,6 +535,7 @@ export class Client {
     }
     if (stale(error)) {
       this.session = null;
+      this.pending = null;
       if (recheck) {
         this.refresh(changed);
       } else {
@@ -449,11 +547,18 @@ export class Client {
   }
 
   private display(
-    session: hub.Session,
+    session: hub.LiveSession,
     page: Workspace,
     notice: Notice | null,
     secret: Disclosure | null,
   ) {
+    if (!this.monitor(session)) {
+      return;
+    }
+    this.session = session;
+    if (secret) {
+      this.pending = null;
+    }
     const { pane } = page;
     if (pane.kind === 'space') {
       this.selection = { kind: 'space', id: pane.space.id };
@@ -461,7 +566,7 @@ export class Client {
       this.selection = { kind: 'manage', id: pane.selected.team.id };
     }
     if (secret?.expiresAt) {
-      const remaining = Date.parse(secret.expiresAt) - Date.now();
+      const remaining = session.remaining(secret.expiresAt);
       if (remaining <= 0) {
         secret = null;
         notice = warning('This invitation has expired.');
@@ -469,7 +574,14 @@ export class Client {
         this.hideSecret = window.setTimeout(() => this.dismiss(), remaining);
       }
     }
-    this.show({ kind: 'dashboard', ...page, session, notice, secret, busy: false });
+    this.show({
+      kind: 'dashboard',
+      ...page,
+      session,
+      notice: this.reconcile(notice, pane),
+      secret,
+      busy: false,
+    });
   }
 
   change(action: Action) {
@@ -478,12 +590,18 @@ export class Client {
       return;
     }
     const signal = this.begin({ ...view, busy: true, notice: null, secret: null });
+    this.pending =
+      action.kind === 'remove'
+        ? { resource: action.resource, id: action.id }
+        : ['invitation', 'automation', 'token'].includes(action.kind)
+          ? 'issue'
+          : null;
     this.update(signal, view.session, view.pane, action).catch((error: unknown) =>
       this.failed(signal, error, uncertain),
     );
   }
 
-  private async update(signal: AbortSignal, session: hub.Session, pane: Pane, action: Action) {
+  private async update(signal: AbortSignal, session: hub.LiveSession, pane: Pane, action: Action) {
     const api = hub.account(session, signal);
     let result: Outcome | undefined;
     let notice: Notice | null = null;
@@ -493,22 +611,25 @@ export class Client {
       if (stale(error)) {
         throw error;
       }
-      const oneTime = ['invitation', 'automation', 'token'].includes(action.kind);
-      notice = explain(error, oneTime ? lostSecret : uncertain);
+      if (!this.current(signal)) {
+        return;
+      }
+      if (error instanceof hub.HubError && error.status < 500 && this.pending === 'issue') {
+        this.pending = null;
+      }
+      notice = explain(error, this.uncertainty());
     }
     if (!this.current(signal)) {
       return;
+    }
+    if (result?.kind === 'done') {
+      this.pending = null;
     }
     const selection =
       result?.kind === 'select' ? { kind: 'manage' as const, id: result.id } : this.selection;
     const page = await load(api, selection);
     if (!this.current(signal)) {
       return;
-    }
-    if (action.kind === 'remove' && !result && page.pane.kind !== 'missing') {
-      notice = isActive(page.pane, action)
-        ? warning('That access is still active. Review it before trying again.')
-        : success('That access is no longer active.');
     }
     if (result?.kind === 'issued') {
       const secret = result.reveal(page.pane);
@@ -526,6 +647,7 @@ export class Client {
         });
         return;
       }
+      this.pending = null;
       notice = warning('This access is no longer active. No secret was shown.');
     }
     this.display(session, page, notice, null);
@@ -541,10 +663,18 @@ export class Client {
     if (
       this.view.kind !== 'dashboard' ||
       this.view.secret !== secret ||
-      !this.current(this.active.signal) ||
-      (secret.expiresAt && Date.parse(secret.expiresAt) <= Date.now())
+      !this.current(this.active.signal)
     ) {
       throw new Error('Access changed');
+    }
+    const { session } = this.view;
+    if (session.remaining() <= 0) {
+      this.refresh();
+      throw new Error('Session expired');
+    }
+    if (secret.expiresAt && session.remaining(secret.expiresAt) <= 0) {
+      this.dismiss();
+      throw new Error('Invitation expired');
     }
     await navigator.clipboard.writeText(secret.value);
   }

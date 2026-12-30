@@ -1,5 +1,4 @@
-import { field } from './fields.js';
-import type { ReactNode } from 'react';
+import { useState, type ReactNode } from 'react';
 import {
   Button,
   Card,
@@ -11,6 +10,8 @@ import {
   Text,
 } from '@docouno/unica';
 import type { Client } from './client.js';
+import { check } from './api.js';
+import { field } from './fields.js';
 
 export function Section({
   title,
@@ -47,19 +48,32 @@ export function Create({
   kind: 'team' | 'token' | 'automation';
   label: string;
 }) {
+  const [invalid, setInvalid] = useState(false);
   return (
     <form
       method="post"
       className="inline-form"
       onSubmit={(event) => {
         event.preventDefault();
-        const name = field(new FormData(event.currentTarget), 'name');
+        const raw = field(new FormData(event.currentTarget), 'name');
+        // Keep the first through last non-space code point. The Hub trims
+        // Unicode White_Space, which differs from JavaScript's trim().
+        const name = raw.match(/\P{White_Space}(?:.*\P{White_Space})?/su)?.[0];
+        if (!check.name(name)) {
+          setInvalid(true);
+          event.currentTarget.querySelector('input')?.focus();
+          return;
+        }
         client.change({ kind, name });
         event.currentTarget.reset();
       }}
     >
-      <FormField label={label + ' name'}>
-        <Input required name="name" autoComplete="off" />
+      <FormField
+        label={label + ' name'}
+        status={invalid ? 'danger' : undefined}
+        message={invalid && 'Use 1–80 characters after trimming spaces. Avoid control characters.'}
+      >
+        <Input required name="name" autoComplete="off" onChange={() => setInvalid(false)} />
       </FormField>
       <Button type="submit">Create {label.toLowerCase()}</Button>
     </form>

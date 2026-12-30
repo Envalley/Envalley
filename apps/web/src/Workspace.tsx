@@ -55,6 +55,10 @@ function Reveal({ client, secret }: { client: Client; secret: Disclosure }) {
   );
 }
 
+function spaceLabel(space: Space) {
+  return space.name + (space.kind === 'personal' ? ' (private)' : ' (shared)');
+}
+
 function Tokens({ client, spaces, tokens }: { client: Client; spaces: Space[]; tokens: Token[] }) {
   if (!tokens.length) {
     return (
@@ -63,7 +67,7 @@ function Tokens({ client, spaces, tokens }: { client: Client; spaces: Space[]; t
       </Text>
     );
   }
-  const names = new Map(spaces.map((item) => [item.id, item.name]));
+  const names = new Map(spaces.map((item) => [item.id, spaceLabel(item)]));
   return (
     <ul className="entries">
       {tokens.map(({ id, spaceId, name, createdAt }) => {
@@ -157,16 +161,16 @@ export function Workspace({ client, view }: { client: Client; view: Dashboard })
           <Text weight="medium" color="muted" size="body-s">
             Your spaces
           </Text>
-          {spaces.map(({ id, name, kind }) => (
+          {spaces.map((space) => (
             <Button
-              key={id}
+              key={space.id}
               tone="neutral"
               variant="ghost"
-              aria-current={pane.kind === 'space' && pane.space.id === id}
-              onClick={() => client.navigate({ kind: 'space', id })}
+              aria-current={pane.kind === 'space' && pane.space.id === space.id}
+              onClick={() => client.navigate({ kind: 'space', id: space.id })}
             >
-              <span className={'space-icon ' + kind} aria-hidden="true" />
-              <bdi>{name}</bdi>
+              <span className={'space-icon ' + space.kind} aria-hidden="true" />
+              <bdi>{spaceLabel(space)}</bdi>
             </Button>
           ))}
         </nav>
@@ -207,54 +211,58 @@ export function Workspace({ client, view }: { client: Client; view: Dashboard })
         </div>
         <Message notice={view.notice} />
         {secret && <Reveal client={client} secret={secret} />}
-        <fieldset className="stack" disabled={busy} aria-busy={busy}>
-          {pane.kind === 'missing' && (
-            <Text>You no longer have access to that space. Select another one.</Text>
-          )}
-          {pane.kind === 'space' && (
-            <>
-              <dl className="facts">
-                <div>
-                  <dt>Space ID</dt>
-                  <dd>{pane.space.id}</dd>
-                </div>
-                <div>
-                  <dt>Actor ID</dt>
-                  <dd>{session.actorId}</dd>
-                </div>
-              </dl>
-              <Section
-                title="Personal API tokens"
-                detail={
-                  <>
-                    Use the API as <bdi>{session.login}</bdi> in <bdi>{pane.space.name}</bdi> only.
-                  </>
-                }
-              >
-                <Create client={client} kind="token" label="Token" />
-                <Tokens client={client} spaces={spaces} tokens={pane.tokens} />
-              </Section>
-            </>
-          )}
-          {pane.kind === 'account' && (
-            <>
-              <Section
-                title="Personal API tokens"
-                detail="Choose a space to create a token for it."
-              >
-                <Tokens client={client} spaces={spaces} tokens={pane.tokens} />
-              </Section>
-              <Keys client={client} keys={pane.keys} />
-              <Section
-                title="Password"
-                detail="Changing your password signs you out on all devices."
-              >
-                <PasswordForm client={client} login={session.login} />
-              </Section>
-            </>
-          )}
-          {pane.kind === 'manage' && <Manage client={client} pane={pane} />}
-        </fieldset>
+        {pane.kind === 'manage' ? (
+          <Manage client={client} pane={pane} busy={busy} />
+        ) : (
+          <fieldset className="stack" disabled={busy} aria-busy={busy}>
+            {pane.kind === 'missing' && (
+              <Text>You no longer have access to that space. Select another one.</Text>
+            )}
+            {pane.kind === 'space' && (
+              <>
+                <dl className="facts">
+                  <div>
+                    <dt>Space ID</dt>
+                    <dd>{pane.space.id}</dd>
+                  </div>
+                  <div>
+                    <dt>Actor ID</dt>
+                    <dd>{session.actorId}</dd>
+                  </div>
+                </dl>
+                <Section
+                  title="Personal API tokens"
+                  detail={
+                    <>
+                      Use the API as <bdi>{session.login}</bdi> in{' '}
+                      <bdi>{spaceLabel(pane.space)}</bdi> only.
+                    </>
+                  }
+                >
+                  <Create client={client} kind="token" label="Token" />
+                  <Tokens client={client} spaces={spaces} tokens={pane.tokens} />
+                </Section>
+              </>
+            )}
+            {pane.kind === 'account' && (
+              <>
+                <Section
+                  title="Personal API tokens"
+                  detail="Choose a space to create a token for it."
+                >
+                  <Tokens client={client} spaces={spaces} tokens={pane.tokens} />
+                </Section>
+                <Keys client={client} keys={pane.keys} />
+                <Section
+                  title="Password"
+                  detail="Changing your password signs you out on all devices."
+                >
+                  <PasswordForm client={client} login={session.login} />
+                </Section>
+              </>
+            )}
+          </fieldset>
+        )}
       </div>
     </div>
   );

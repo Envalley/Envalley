@@ -25,7 +25,7 @@ function matches(pattern: RegExp): Check<string> {
 const id = matches(/^[0-9a-f]{32}$/);
 const login = matches(/^[a-z0-9][a-z0-9._-]{0,63}$/);
 const secret = matches(/^[a-zA-Z0-9_-]{43}$/);
-const name = matches(/^\P{Cc}{1,80}$/u);
+const name = matches(/^[^\p{Cc}\p{Cs}]{1,80}$/u);
 const timestamp = (value: unknown): value is string =>
   typeof value === 'string' &&
   /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z$/.test(value) &&
@@ -74,6 +74,7 @@ const tokens = object({ items: array(object(token)) });
 const keys = object({ items: array(key) });
 
 export const check = {
+  name,
   spaces: object({ items: array(space) }),
   teams: object({ items: array(team) }),
   space,
@@ -90,6 +91,7 @@ export const check = {
 
 export type HubStatus = Checked<typeof status>;
 export type Session = Checked<typeof session>;
+export type LiveSession = Session & { remaining: (expiresAt?: string) => number };
 export type Space = Checked<typeof space>;
 export type Team = Checked<typeof team>;
 export type Access = Checked<typeof access>;
@@ -174,9 +176,26 @@ async function change(path: string, options: Options) {
   }
 }
 
-export async function getSession(signal: AbortSignal) {
+export async function getSession(signal: AbortSignal): Promise<LiveSession | null> {
+  const start = performance.now();
+  const wall = Date.now();
   try {
-    return await json(await request('/session', { signal }), 200, session);
+    const response = await request('/session', { signal });
+    const snapshot = await json(response, 200, session);
+    const server = Date.parse(response.headers.get('Date') ?? '');
+    if (!Number.isFinite(server) || Date.parse(snapshot.expiresAt) <= server) {
+      throw new Error('Cannot establish session lifetime');
+    }
+    // Both timestamps come from the server. Charge the whole request and one
+    // second of HTTP Date precision. Elapsed wall time also covers sleep.
+    function remaining(expiresAt?: string) {
+      const duration = Date.parse(expiresAt ?? snapshot.expiresAt) - server;
+      const limit = (expiresAt ? 24 : 12) * 60 * 60 * 1000;
+      return (
+        Math.min(duration, limit) - 1000 - Math.max(performance.now() - start, Date.now() - wall)
+      );
+    }
+    return { ...snapshot, remaining };
   } catch (error) {
     if (error instanceof HubError && error.status === 401 && error.code === 'unauthenticated') {
       return null;

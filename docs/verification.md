@@ -118,13 +118,16 @@ synthetic logins in the browser, independent client and stopped-store checks.
 3. As the member, create one personal token in each team. Use the independent
    client for both. Compare the actor IDs. Read Workshop with the Studio token
    and expect 404. Register two independent Ed25519 public keys. Remove one
-   and revoke one token. The other registrations remain available.
+   and revoke the Workshop token. Verify that only the second key remains
+   and that the Workshop token returns 401. Keep the Studio token active.
 4. Create an automation in Studio. Check its unique actor ID and one-space
    scope. Remove the administrator from Studio. They can still manage it
    but cannot read it under **Your spaces**. The automation keeps working.
-   Add the administrator back and then remove and readmit the other person.
-   Check the old membership ID and token remain invalid. Revoke the automation
-   separately and confirm the same token returns 401 after restart.
+   Add the administrator back. Verify the member's Studio token can still read
+   Studio. Note the member's current membership ID. Remove the member, check
+   the token returns 401, then readmit the member. Verify the membership ID
+   changed and that the old token still returns 401. Revoke the automation
+   separately and confirm its token returns 401 after restart.
 5. In two visible windows of one profile, delay a successful token-creation
    response without logging it. Switch accounts in the other window. Deliver
    the old response. Its secret must never appear in the new context. Repeat

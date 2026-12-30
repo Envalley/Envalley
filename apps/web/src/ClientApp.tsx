@@ -32,9 +32,9 @@ function Wordmark() {
   );
 }
 
-function Access({ client, storeId }: { client: Client; storeId: string }) {
+function Access({ client }: { client: Client }) {
   const view = useSyncExternalStore(client.subscribe, client.snapshot);
-  useEffect(() => client.connect(storeId), [client, storeId]);
+  useEffect(() => client.connect(), [client]);
   const signOut = (
     <Button variant="secondary" size="s" onClick={() => client.changeCookie({ kind: 'logout' })}>
       Sign out
@@ -111,7 +111,7 @@ export function ClientApp({ client }: { client: Client }) {
     <UnicaProvider theme={theme}>
       <main {...getUnicaRootProps({ theme })}>
         {typeof status === 'object' ? (
-          <Access client={client} storeId={status.storeId} />
+          <Access client={client} />
         ) : (
           <div className="entry-area">
             <Wordmark />

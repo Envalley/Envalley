@@ -24,11 +24,10 @@ export interface Workspace {
   pane: Pane;
 }
 
-type Removal = {
-  kind: 'remove';
+export interface Removal {
   resource: 'tokens' | 'ssh-keys' | 'members' | 'invitations' | 'automations';
   id: string;
-};
+}
 
 export type Action =
   | { kind: 'team'; name: string }
@@ -37,7 +36,7 @@ export type Action =
   | { kind: 'member'; login: string }
   | { kind: 'invitation'; login: string }
   | { kind: 'key'; publicKey: string }
-  | Removal;
+  | ({ kind: 'remove' } & Removal);
 
 export interface Disclosure {
   title: string;
@@ -115,18 +114,23 @@ function removalPath(pane: Pane, { resource, id }: Removal) {
 export function isActive(pane: Pane, { resource, id }: Removal) {
   switch (resource) {
     case 'tokens':
-      return (
-        (pane.kind === 'account' || pane.kind === 'space') &&
-        pane.tokens.some((item) => item.id === id)
-      );
+      return pane.kind === 'account' || pane.kind === 'space'
+        ? pane.tokens.some((item) => item.id === id)
+        : undefined;
     case 'ssh-keys':
-      return pane.kind === 'account' && pane.keys.some((item) => item.id === id);
+      return pane.kind === 'account' ? pane.keys.some((item) => item.id === id) : undefined;
     case 'members':
-      return selectedTeam(pane).access.members.some((item) => item.membershipId === id);
+      return pane.kind === 'manage'
+        ? pane.selected?.access.members.some((item) => item.membershipId === id)
+        : undefined;
     case 'invitations':
-      return selectedTeam(pane).access.invitations.some((item) => item.id === id);
+      return pane.kind === 'manage'
+        ? pane.selected?.access.invitations.some((item) => item.id === id)
+        : undefined;
     case 'automations':
-      return selectedTeam(pane).access.automations.some((item) => item.actorId === id);
+      return pane.kind === 'manage'
+        ? pane.selected?.access.automations.some((item) => item.actorId === id)
+        : undefined;
   }
 }
 
