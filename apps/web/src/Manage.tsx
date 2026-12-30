@@ -1,4 +1,5 @@
 import { field } from './fields.js';
+import { distinctLabels } from './labels.js';
 import { Button, Text } from '@docouno/unica';
 import type { Access, Team } from './api.js';
 import type { Client } from './client.js';
@@ -96,11 +97,15 @@ function TeamAccess({ client, team, access }: { client: Client; team: Team; acce
       >
         <Create client={client} kind="automation" label="Automation" />
         <ul className="entries">
-          {access.automations.map(({ actorId, name, createdAt }) => (
+          {distinctLabels(
+            access.automations,
+            ({ name }) => 'Revoke automation ' + name + ' in ' + team.name,
+            ({ actorId }) => actorId,
+          ).map(({ item: { actorId, name, createdAt }, label }) => (
             <Item
               key={actorId}
               action="Revoke"
-              label={'Revoke automation ' + name + ' in ' + team.name}
+              label={label}
               onClick={() =>
                 client.change({ kind: 'remove', resource: 'automations', id: actorId })
               }
@@ -135,7 +140,7 @@ export function Manage({
         </fieldset>
         {pane.teams.length > 0 && (
           <nav aria-label="Shared spaces" className="actions">
-            {pane.teams.map(({ id, name }) => (
+            {distinctLabels(pane.teams, (team) => team.name).map(({ item: { id }, label }) => (
               <Button
                 key={id}
                 variant="secondary"
@@ -143,7 +148,7 @@ export function Manage({
                 aria-current={id === pane.selected?.team.id}
                 onClick={() => client.navigate({ kind: 'manage', id })}
               >
-                <bdi>{name}</bdi>
+                <bdi>{label}</bdi>
               </Button>
             ))}
           </nav>

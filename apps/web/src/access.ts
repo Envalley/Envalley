@@ -111,12 +111,18 @@ function removalPath(pane: Pane, { resource, id }: Removal) {
 }
 
 // A lost response can establish only whether this exact grant is still listed.
-export function isActive(pane: Pane, { resource, id }: Removal) {
+export async function isActive(api: Account, pane: Pane, { resource, id }: Removal) {
   switch (resource) {
-    case 'tokens':
+    case 'tokens': {
+      // The member list can change before we check a lost DELETE. A missing
+      // space is not evidence that the exact token has been revoked.
+      if (pane.kind === 'missing') {
+        return (await api.read('/me/tokens', check.tokens)).items.some((item) => item.id === id);
+      }
       return pane.kind === 'account' || pane.kind === 'space'
         ? pane.tokens.some((item) => item.id === id)
         : undefined;
+    }
     case 'ssh-keys':
       return pane.kind === 'account' ? pane.keys.some((item) => item.id === id) : undefined;
     case 'members':

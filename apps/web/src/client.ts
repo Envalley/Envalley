@@ -40,6 +40,10 @@ const success = (text: string): Notice => ({ tone: 'success', text });
 const warning = (text: string): Notice => ({ tone: 'warning', text });
 const danger = (text: string): Notice => ({ tone: 'danger', text });
 const changed = warning('Your session changed. Check the account before continuing.');
+const switched = warning(
+  'This address now serves a different Hub. Check the Store ID before continuing.',
+);
+const removed = 'Access removed.';
 const unavailable = 'Could not verify access. Check your connection and try again.';
 const uncertain = 'The change could not be confirmed. Check the current list before trying again.';
 const lostSecret =
@@ -58,6 +62,13 @@ function stale(error: unknown) {
 
 function sameSession(left: hub.Session | null, right: hub.Session | null) {
   return left?.actorId === right?.actorId && left?.csrfToken === right?.csrfToken;
+}
+
+function sameSelection(current: Selection, next: Selection) {
+  if (current.kind === 'account' || next.kind === 'account') {
+    return current.kind === next.kind;
+  }
+  return current.kind === next.kind && (!next.id || current.id === next.id);
 }
 
 function explain(error: unknown, fallback: string): Notice {
@@ -113,14 +124,16 @@ export function takeInvitation() {
 export class Client {
   private view: View = { kind: 'waiting' };
   private notify = () => {};
-  private connected = false;
+  private connection: { status: hub.HubStatus; publish: (status: hub.HubStatus) => void } | null =
+    null;
   private generation: string | null = null;
   private active = new AbortController();
-  private session: hub.LiveSession | null = null;
+  // A login reply suffices to sign out. Only a verified GET may open a dashboard.
+  private session: hub.Session | null = null;
   private selection: Selection = { kind: 'space' };
   // Only the evidence needed to reconcile a lost reply. Never retain the
   // original form, a secret, or an instruction to replay a write.
-  private pending: 'password' | 'accept' | 'issue' | Removal | null = null;
+  private pending: 'password' | 'accept' | 'issue' | 'removed' | Removal | null = null;
   private expiry?: number;
   private checkingExpiry = false;
   private hideSecret?: number;
@@ -148,7 +161,7 @@ export class Client {
     return this.active.signal;
   }
 
-  private uncertainty() {
+  private recoveryMessage() {
     switch (this.pending) {
       case 'password':
         return lostPassword;
@@ -156,18 +169,22 @@ export class Client {
         return lostInvitation;
       case 'issue':
         return lostSecret;
+      case 'removed':
+        return removed + ' Could not refresh the list. Retry to see current access.';
       default:
         return uncertain;
     }
   }
 
-  private reconcile(notice: Notice | null, pane?: Pane) {
+  private reconcile(notice: Notice | null, active?: boolean) {
     if (!this.pending) {
       return notice;
     }
-    const active =
-      pane && typeof this.pending === 'object' ? isActive(pane, this.pending) : undefined;
-    const message = this.uncertainty();
+    if (this.pending === 'removed') {
+      this.pending = null;
+      return success(removed);
+    }
+    const message = this.recoveryMessage();
     this.pending = null;
     if (active === undefined) {
       return warning(message);
@@ -181,11 +198,9 @@ export class Client {
     window.clearTimeout(this.expiry);
     this.checkingExpiry = false;
     if (!retry) {
-      this.session = null;
-      this.invitation = null;
-      this.pending = null;
+      this.resetContext();
     } else if (this.pending) {
-      message = this.uncertainty();
+      message = this.recoveryMessage();
     }
     this.begin({ kind: 'problem', message, retry, canSignOut: !!this.session });
   }
@@ -206,12 +221,12 @@ export class Client {
       this.storageBlocked();
       return false;
     }
-    this.refresh(changed);
+    this.recheck({ notice: changed });
     return false;
   }
 
-  connect() {
-    this.connected = true;
+  connect(status: hub.HubStatus, publish: (status: hub.HubStatus) => void) {
+    this.connection = { status, publish };
     const onStorage = (event: StorageEvent) => {
       if (event.key === sessionKey || event.key === null) {
         this.current(this.active.signal);
@@ -236,26 +251,24 @@ export class Client {
     window.addEventListener('pagehide', hide);
     window.addEventListener('pageshow', restore);
     document.addEventListener('visibilitychange', visibility);
-    this.refresh();
+    this.recheck({ initial: true });
     return () => {
       window.removeEventListener('storage', onStorage);
       window.removeEventListener('pagehide', hide);
       window.removeEventListener('pageshow', restore);
       document.removeEventListener('visibilitychange', visibility);
-      window.clearTimeout(this.expiry);
       window.clearTimeout(this.hideSecret);
       this.active.abort();
-      this.session = null;
-      this.pending = null;
-      this.connected = false;
+      this.resetContext();
+      this.connection = null;
       this.view = { kind: 'waiting' };
     };
   }
 
   openInvitation(token: string | null) {
     this.pending = null;
-    if (this.connected) {
-      this.refresh(null, token);
+    if (this.connection) {
+      this.recheck({ invitation: token });
     } else {
       this.invitation = token;
     }
@@ -269,7 +282,51 @@ export class Client {
     });
   }
 
-  refresh(notice: Notice | null = null, invitation?: string | null) {
+  // Guest actions have no session token binding them to an installation.
+  // Recheck the public identity under the same lock, just before sending.
+  private async checkStore(signal: AbortSignal) {
+    const status = await hub.getStatus(AbortSignal.any([signal, AbortSignal.timeout(5000)]));
+    if (!this.current(signal) || !this.connection) {
+      return false;
+    }
+    const previous = this.connection.status;
+    if (previous.runId !== status.runId || previous.storeId !== status.storeId) {
+      this.connection.status = status;
+      this.connection.publish(status);
+    }
+    if (previous.storeId === status.storeId) {
+      return true;
+    }
+    this.resetContext();
+    const session = await hub.getSession(signal);
+    if (this.current(signal)) {
+      this.install(session, switched);
+    }
+    return false;
+  }
+
+  private resetContext() {
+    window.clearTimeout(this.expiry);
+    this.checkingExpiry = false;
+    this.session = null;
+    this.invitation = null;
+    this.pending = null;
+    this.selection = { kind: 'space' };
+  }
+
+  refresh() {
+    this.recheck();
+  }
+
+  private recheck({
+    notice = null,
+    invitation,
+    initial = false,
+  }: {
+    notice?: Notice | null;
+    invitation?: string | null;
+    initial?: boolean;
+  } = {}) {
     const signal = this.begin();
     try {
       if (!navigator.locks || !crypto.randomUUID) {
@@ -278,9 +335,7 @@ export class Client {
       }
       const marker = localStorage.getItem(sessionKey);
       if (this.generation !== null && this.generation !== marker) {
-        this.session = null;
-        this.pending = null;
-        this.invitation = null;
+        this.resetContext();
         notice = changed;
       }
       if (invitation !== undefined) {
@@ -296,6 +351,9 @@ export class Client {
     }
     this.locked(signal, async () => {
       if (this.generation === null && !this.rotate()) {
+        return;
+      }
+      if (!initial && !(await this.checkStore(signal))) {
         return;
       }
       const session = await hub.getSession(signal);
@@ -314,7 +372,7 @@ export class Client {
     const replaced = !sameSession(session, this.session);
     if (replaced) {
       this.checkingExpiry = false;
-      if (session || this.pending !== 'password') {
+      if (session || typeof this.pending === 'object') {
         this.pending = null;
       }
     }
@@ -390,6 +448,12 @@ export class Client {
         if (!this.current(signal)) {
           return;
         }
+        if (
+          action.kind === 'login' &&
+          (!(await this.checkStore(signal)) || !this.current(signal))
+        ) {
+          return;
+        }
         if (!sameSession(before, expected)) {
           this.install(before, changed);
           return;
@@ -435,6 +499,9 @@ export class Client {
       if (!this.current(signal)) {
         return;
       }
+      if (issued) {
+        this.session = issued;
+      }
       const after = await hub.getSession(signal);
       if (!this.current(signal)) {
         return;
@@ -462,9 +529,21 @@ export class Client {
       return;
     }
     const token = this.invitation;
+    const signal = this.begin();
+    this.locked(signal, async () => {
+      if ((await this.checkStore(signal)) && this.current(signal)) {
+        this.submitInvitation(token, password, signal);
+      }
+    }).catch((error: unknown) => {
+      if (this.current(signal)) {
+        this.problem(explain(error, unavailable).text);
+      }
+    });
+  }
+
+  private submitInvitation(token: string, password: string, signal: AbortSignal) {
     this.invitation = null;
     this.pending = 'accept';
-    const signal = this.begin();
     hub
       .accept(token, password, signal)
       .then(({ login }) => {
@@ -485,25 +564,35 @@ export class Client {
         if (error instanceof hub.HubError && error.status < 500) {
           this.pending = null;
           if (error.status === 409) {
-            this.refresh(changed);
+            this.recheck({ notice: changed });
             return;
           }
           if (error.code !== 'invalid_invitation') {
             this.invitation = token;
           }
         }
-        this.install(null, explain(error, lostInvitation));
+        this.install(
+          null,
+          error instanceof hub.HubError && error.code === 'invalid_request'
+            ? danger(
+                'Choose a different password. Avoid your agreed login and repeated copies of one character.',
+              )
+            : explain(error, lostInvitation),
+        );
       });
   }
 
   navigate(selection: Selection) {
-    const session = this.session;
-    if (!session || !this.current(this.active.signal)) {
+    const view = this.view;
+    if (view.kind !== 'dashboard' || !this.current(this.active.signal)) {
+      return;
+    }
+    if (view.busy && sameSelection(this.selection, selection)) {
       return;
     }
     this.selection = selection;
     this.pending = null;
-    this.readPage(session, null);
+    this.readPage(view.session, null);
   }
 
   private readPage(session: hub.LiveSession, notice: Notice | null) {
@@ -521,11 +610,7 @@ export class Client {
         : { kind: 'waiting' },
     );
     load(hub.account(session, signal), selection)
-      .then((page) => {
-        if (this.current(signal)) {
-          this.display(session, page, notice, null);
-        }
-      })
+      .then((page) => this.display(signal, session, page, notice, null))
       .catch((error: unknown) => this.failed(signal, error, unavailable, notice !== changed));
   }
 
@@ -534,10 +619,13 @@ export class Client {
       return;
     }
     if (stale(error)) {
-      this.session = null;
-      this.pending = null;
+      // Recheck before delivering recovery advice to this same session or a
+      // signed-out view. Never carry a resource ID across an auth failure.
+      if (!this.pending || typeof this.pending === 'object') {
+        this.resetContext();
+      }
       if (recheck) {
-        this.refresh(changed);
+        this.recheck({ notice: changed });
       } else {
         this.problem(unavailable);
       }
@@ -546,13 +634,21 @@ export class Client {
     }
   }
 
-  private display(
+  private async display(
+    signal: AbortSignal,
     session: hub.LiveSession,
     page: Workspace,
     notice: Notice | null,
     secret: Disclosure | null,
   ) {
-    if (!this.monitor(session)) {
+    let active: boolean | undefined;
+    if (this.pending && typeof this.pending === 'object') {
+      if (!this.current(signal)) {
+        return;
+      }
+      active = await isActive(hub.account(session, signal), page.pane, this.pending);
+    }
+    if (!this.current(signal) || !this.monitor(session)) {
       return;
     }
     this.session = session;
@@ -578,7 +674,7 @@ export class Client {
       kind: 'dashboard',
       ...page,
       session,
-      notice: this.reconcile(notice, pane),
+      notice: this.reconcile(notice, active),
       secret,
       busy: false,
     });
@@ -608,22 +704,23 @@ export class Client {
     try {
       result = await perform(api, pane, action);
     } catch (error) {
-      if (stale(error)) {
-        throw error;
-      }
       if (!this.current(signal)) {
         return;
+      }
+      if (stale(error)) {
+        this.pending = null;
+        throw error;
       }
       if (error instanceof hub.HubError && error.status < 500 && this.pending === 'issue') {
         this.pending = null;
       }
-      notice = explain(error, this.uncertainty());
+      notice = explain(error, this.recoveryMessage());
     }
     if (!this.current(signal)) {
       return;
     }
     if (result?.kind === 'done') {
-      this.pending = null;
+      this.pending = action.kind === 'remove' ? 'removed' : null;
     }
     const selection =
       result?.kind === 'select' ? { kind: 'manage' as const, id: result.id } : this.selection;
@@ -643,14 +740,14 @@ export class Client {
             this.install(user, changed);
             return;
           }
-          this.display(user, page, null, secret);
+          await this.display(signal, user, page, null, secret);
         });
         return;
       }
       this.pending = null;
       notice = warning('This access is no longer active. No secret was shown.');
     }
-    this.display(session, page, notice, null);
+    await this.display(signal, session, page, notice, null);
   }
 
   dismiss() {

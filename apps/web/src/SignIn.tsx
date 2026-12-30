@@ -27,8 +27,15 @@ export function Message({ notice }: { notice: Notice | null }) {
 }
 
 export function LoginField({ member = false, initial = '' }) {
+  const [invalid, setInvalid] = useState(false);
+  const guidance =
+    'Use 1–64 characters. Start with a letter or digit. Letters, digits, periods, underscores and hyphens are allowed.';
   return (
-    <FormField label={member ? 'Member login' : 'Login'}>
+    <FormField
+      label={member ? 'Member login' : 'Login'}
+      status={invalid ? 'danger' : undefined}
+      message={invalid && guidance}
+    >
       <Input
         name="login"
         required
@@ -36,9 +43,10 @@ export function LoginField({ member = false, initial = '' }) {
         defaultValue={initial}
         autoCapitalize="none"
         spellCheck={false}
-        maxLength={64}
         pattern="[A-Za-z0-9][A-Za-z0-9._\-]{0,63}"
-        title="Start with a letter or digit. Use letters, digits, periods, underscores and hyphens."
+        title={guidance}
+        onInvalid={() => setInvalid(true)}
+        onChange={() => setInvalid(false)}
       />
     </FormField>
   );
@@ -83,7 +91,10 @@ export function PasswordForm({ client, login }: { client: Client; login?: string
           </FormField>
         </>
       )}
-      <FormField label="New password" description="Use 15–256 characters. Spaces are allowed.">
+      <FormField
+        label="New password"
+        description="Use 15–256 characters. Spaces are allowed. Your password must differ from your login even if you change the capitalization."
+      >
         <Input required type="password" name="password" autoComplete="new-password" />
       </FormField>
       <FormField label="Confirm new password">

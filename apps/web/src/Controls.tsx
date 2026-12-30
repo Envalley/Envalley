@@ -94,7 +94,14 @@ export function Item({
   return (
     <li>
       <div className="item">{children}</div>
-      <Button size="s" tone="danger" variant="secondary" aria-label={label} onClick={onClick}>
+      <Button
+        size="s"
+        tone="danger"
+        variant="secondary"
+        data-remove=""
+        aria-label={label}
+        onClick={onClick}
+      >
         {action}
       </Button>
     </li>

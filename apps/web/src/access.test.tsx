@@ -128,7 +128,7 @@ function page() {
 
 function open() {
   const client = new Client(null);
-  stop.push(client.connect());
+  stop.push(client.connect(status, vi.fn()));
   return client;
 }
 
@@ -171,9 +171,10 @@ it('confirms the secure cookie before loading Personal and sends the current CSR
   input('Password', password);
   click('Sign in');
   await screen.findByRole('heading', { name: 'Personal' });
-  expect(calls.slice(1, 5).map((call) => [call.route, call.locked])).toEqual([
+  expect(calls.slice(1, 6).map((call) => [call.route, call.locked])).toEqual([
     ['GET /session', true],
     ['GET /session', true],
+    ['GET /status', true],
     ['POST /session', true],
     ['GET /session', true],
   ]);
@@ -192,6 +193,110 @@ it('confirms the secure cookie before loading Personal and sends the current CSR
   expect(localStorage.length).toBe(1);
   expect(localStorage.getItem(marker)).toMatch(/^[a-f0-9-]{36}$/);
   expect(sessionStorage.length).toBe(0);
+});
+
+it('allows immediate sign-out when login succeeded but the cookie check failed', async () => {
+  let signedIn = false;
+  const calls = serve((name) => {
+    if (name === 'GET /session') {
+      return signedIn ? unavailable() : unverified();
+    }
+    if (name === 'POST /session') {
+      signedIn = true;
+      return snapshot(admin);
+    }
+    if (name === 'DELETE /session') {
+      return ok();
+    }
+  });
+  page();
+  await screen.findByLabelText('Login');
+  input('Login', admin.login);
+  input('Password', password);
+  click('Sign in');
+  await screen.findByRole('button', { name: 'Retry' });
+  expect(screen.queryByText(admin.login)).toBeNull();
+  expect(screen.queryByText(admin.actorId)).toBeNull();
+  expect(calls.some(({ route }) => route === 'GET /spaces')).toBe(false);
+  const boundary = calls.length;
+  click('Sign out');
+  await screen.findByLabelText('Login');
+  expect(calls.slice(boundary)).toMatchObject([
+    {
+      route: 'DELETE /session',
+      locked: true,
+      init: { headers: { 'X-CSRF-Token': admin.csrfToken } },
+    },
+  ]);
+});
+
+it.each(['sign-in', 'acceptance'])(
+  'does not send a queued %s to a replacement store',
+  async (operation) => {
+    const replacement = { storeId: '0'.repeat(32), runId: '1'.repeat(32) };
+    let replaced = false;
+    const calls = serve((name) => {
+      if (name === 'GET /session') {
+        return unverified();
+      }
+      if (name === 'GET /status' && replaced) {
+        return Response.json(replacement);
+      }
+    });
+    if (operation === 'acceptance') {
+      history.replaceState(null, '', '/#invite=' + secret);
+    }
+    page();
+    await screen.findByLabelText(operation === 'acceptance' ? 'New password' : 'Login');
+    const gate = Promise.withResolvers<void>();
+    const lock = navigator.locks.request(marker, {}, () => gate.promise);
+    if (operation === 'acceptance') {
+      input('New password', password);
+      input('Confirm new password', password);
+      click('Accept invitation');
+    } else {
+      input('Login', admin.login);
+      input('Password', password);
+      click('Sign in');
+    }
+    expect(calls.map(({ route }) => route)).toEqual(['GET /status', 'GET /session']);
+    replaced = true;
+    gate.resolve();
+    await lock;
+    await screen.findAllByText(/different Hub/);
+    expect(screen.getByText(replacement.storeId)).toBeDefined();
+    expect(screen.getByText(replacement.runId)).toBeDefined();
+    expect(screen.getByLabelText<HTMLInputElement>('Login').value).toBe('');
+    expect(screen.getByLabelText<HTMLInputElement>('Password').value).toBe('');
+    expect(screen.queryByRole('button', { name: 'Accept invitation' })).toBeNull();
+    expect(
+      calls.filter(({ route }) => route === 'GET /status').map(({ locked }) => locked),
+    ).toEqual([false, true]);
+    expect(calls.some(({ route }) => route.startsWith('POST'))).toBe(false);
+  },
+);
+
+it('cancels a queued guest submission before it can check or use another store', async () => {
+  const hidden = visibilityChange();
+  const calls = serve((route) => (route === 'GET /session' ? unverified() : undefined));
+  page();
+  await screen.findByLabelText('Login');
+  const gate = Promise.withResolvers<void>();
+  const lock = navigator.locks.request(marker, {}, () => gate.promise);
+  input('Login', admin.login);
+  input('Password', password);
+  click('Sign in');
+  hidden(true);
+  gate.resolve();
+  await lock;
+  hidden(false);
+  expect((await screen.findByLabelText<HTMLInputElement>('Login')).value).toBe('');
+  expect(calls.map(({ route }) => route)).toEqual([
+    'GET /status',
+    'GET /session',
+    'GET /status',
+    'GET /session',
+  ]);
 });
 
 it('explains HTTPS when the browser drops the cookie', async () => {
@@ -287,6 +392,90 @@ it('keeps a password change uncertain after a lost response and a 401', async ()
     'GET /session',
   ]);
 });
+it('retains the password recovery instructions through a successful session read and a later 401', async () => {
+  let lost = false;
+  let expired = false;
+  const calls = serve((route) => {
+    if (route === 'PUT /me/password') {
+      lost = true;
+      return Promise.reject(new Error('lost'));
+    }
+    if (lost && route === 'GET /spaces') {
+      expired = true;
+      return unverified();
+    }
+    if (expired && route === 'GET /status') {
+      return Response.json({ ...status, runId: '9'.repeat(32) });
+    }
+    if (expired && route === 'GET /session') {
+      return unverified();
+    }
+  });
+  const client = page();
+  await screen.findByText('Actor ID');
+  act(() =>
+    client.changeCookie({
+      kind: 'password',
+      currentPassword: password,
+      newPassword: password + '2',
+    }),
+  );
+  await screen.findByLabelText('Login');
+  await screen.findAllByText(
+    /password change could not be confirmed.*try signing in with the new password/,
+  );
+  expect(screen.getByText('9'.repeat(32))).toBeDefined();
+  expect(calls.slice(-5).map(({ route }) => route)).toEqual([
+    'PUT /me/password',
+    'GET /session',
+    'GET /spaces',
+    'GET /status',
+    'GET /session',
+  ]);
+  expect(calls.filter(({ route }) => route.startsWith('PUT'))).toHaveLength(1);
+});
+
+it.each(['list', 'session', 'same session', 'different account'])(
+  'preserves issuance recovery advice only for the original context after a 401 during verification, %s',
+  async (step) => {
+    let issuedToken = false;
+    const calls = serve((route) => {
+      if (route === 'POST /me/tokens') {
+        issuedToken = true;
+        return issued({ ...token, token: secret });
+      }
+      if (issuedToken && route === 'GET /me/tokens') {
+        return step === 'session' ? Response.json({ items: [token] }) : unverified();
+      }
+      if (issuedToken && route === 'GET /session') {
+        issuedToken = false;
+        if (step === 'same session') {
+          return snapshot(admin);
+        }
+        return step === 'different account' ? snapshot(colleague) : unverified();
+      }
+    });
+    page();
+    await screen.findByLabelText('Token name');
+    input('Token name', token.name);
+    click('Create token');
+    if (step === 'different account') {
+      await screen.findByText(colleague.actorId);
+      expect(screen.queryAllByText(/result could not be verified/)).toHaveLength(0);
+    } else {
+      if (step === 'same session') {
+        await screen.findByText(admin.actorId);
+      } else {
+        await screen.findByLabelText('Login');
+      }
+      await screen.findAllByText(/result could not be verified.*revoke any unwanted access/);
+    }
+    expect(screen.queryByText(secret)).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Copy' })).toBeNull();
+    expect(calls.filter(({ route }) => route.startsWith('POST'))).toHaveLength(1);
+  },
+);
+
 it('keeps the cookie lock through unmount and lets the next window observe the completed logout', async () => {
   const delayed = Promise.withResolvers<Response>();
   const started = Promise.withResolvers<void>();
@@ -495,6 +684,170 @@ it.each([true, false])(
     expect(calls.filter(({ route }) => route.startsWith('DELETE'))).toHaveLength(1);
   },
 );
+it.each([
+  { where: 'list', retry: false, active: false },
+  { where: 'space', retry: false, active: true },
+  { where: 'list', retry: true, active: true },
+  { where: 'space', retry: true, active: false },
+])(
+  'checks a lost token DELETE when the space disappears at $where, retry $retry',
+  async ({ where, retry, active }) => {
+    const grant = { ...token, spaceId: shared.id };
+    const removal = 'DELETE /me/tokens/' + grant.id;
+    let lost = false;
+    let unavailableOnce = retry;
+    let missing = where === 'list';
+    const calls = serve((route) => {
+      if (route === removal) {
+        lost = true;
+        return Promise.reject(new Error('lost'));
+      }
+      if (lost && route === 'GET /spaces') {
+        if (unavailableOnce) {
+          unavailableOnce = false;
+          return unavailable();
+        }
+        if (missing) {
+          return Response.json({ items: [personal] });
+        }
+      }
+      if (lost && route === 'GET /spaces/' + shared.id) {
+        missing = true;
+        return Response.json({ error: 'not_found' }, { status: 404 });
+      }
+      if (route === 'GET /me/tokens') {
+        return Response.json({
+          items: [lost && !active ? { ...grant, id: '9'.repeat(32) } : grant],
+        });
+      }
+    });
+    page();
+    await screen.findByText('Actor ID');
+    click('Research (shared)');
+    const label = 'Revoke token Deploy in Research (shared)';
+    await screen.findByRole('button', { name: label });
+    click(label);
+    if (retry) {
+      await screen.findByRole('button', { name: 'Retry' });
+      click('Retry');
+    }
+    await screen.findByText(/no longer have access to that space/);
+    await screen.findAllByText(
+      active ? /That access is still active/ : /That access is no longer active/,
+    );
+    expect(screen.queryByLabelText('Token name')).toBeNull();
+    expect(calls.at(-1)?.route).toBe('GET /me/tokens');
+    expect(
+      calls.filter(({ route }) => route.startsWith('DELETE')).map(({ route }) => route),
+    ).toEqual([removal]);
+  },
+);
+
+it('keeps the original membership ID when reselecting a team during verification', async () => {
+  const started = Promise.withResolvers<void>();
+  const checkMembers = Promise.withResolvers<Response>();
+  const removal = 'DELETE ' + managed + '/members/' + '3'.repeat(32);
+  let lost = false;
+  const calls = serve((route) => {
+    if (route === removal) {
+      lost = true;
+      return Promise.reject(new Error('lost'));
+    }
+    if (lost && route === 'GET ' + managed + '/access') {
+      started.resolve();
+      return checkMembers.promise;
+    }
+  });
+  page();
+  await screen.findByText('Actor ID');
+  click('Manage spaces');
+  const label = 'Remove south from Research';
+  await screen.findByRole('button', { name: label });
+  click(label);
+  await started.promise;
+  const pending = calls.at(-1);
+  click('Research');
+  click('Manage spaces');
+  expect(pending?.init.signal?.aborted).toBe(false);
+  checkMembers.resolve(
+    Response.json({
+      ...access,
+      revision: 6,
+      members: access.members.map((member) =>
+        member.login === 'south' ? { ...member, membershipId: '9'.repeat(32) } : member,
+      ),
+    }),
+  );
+  await screen.findAllByText(/That access is no longer active/);
+  expect(button(label)).toBeDefined();
+  expect(calls.filter(({ route }) => route === 'GET ' + managed + '/access')).toHaveLength(2);
+  expect(calls.filter(({ route }) => route.startsWith('DELETE')).map(({ route }) => route)).toEqual(
+    [removal],
+  );
+});
+
+it.each(['Account', 'Personal (private)'])(
+  'does not interrupt a pending change on a second click on %s',
+  async (selection) => {
+    const reply = Promise.withResolvers<Response>();
+    const calls = serve((route) => {
+      if (route === 'GET /me/tokens') {
+        return Response.json({ items: [token] });
+      }
+      if (route === 'DELETE /me/tokens/' + token.id) {
+        return reply.promise;
+      }
+    });
+    page();
+    await screen.findByText('Actor ID');
+    if (selection === 'Account') {
+      click(selection);
+      await screen.findByLabelText('SSH public key');
+    }
+    click('Revoke token Deploy in Personal (private)');
+    const pending = calls.at(-1);
+    click(selection);
+    expect(pending?.init.signal?.aborted).toBe(false);
+    reply.reject(new Error('lost'));
+    await screen.findAllByText(/That access is still active/);
+    expect(calls.filter(({ route }) => route.startsWith('DELETE'))).toHaveLength(1);
+  },
+);
+
+it.each([true, false])(
+  'confirms a successful DELETE even when the next list requires Retry, %s',
+  async (failure) => {
+    let removed = false;
+    let fail = failure;
+    const calls = serve((route) => {
+      if (route === 'GET /me/tokens') {
+        if (removed && fail) {
+          return unavailable();
+        }
+        return Response.json({ items: removed ? [] : [token] });
+      }
+      if (route === 'DELETE /me/tokens/' + token.id) {
+        removed = true;
+        return ok();
+      }
+    });
+    page();
+    await screen.findByText('Actor ID');
+    click('Revoke token Deploy in Personal (private)');
+    if (failure) {
+      await screen.findAllByText(/Access removed. Could not refresh the list/);
+      expect(screen.queryByText(/change could not be confirmed/)).toBeNull();
+      fail = false;
+      click('Retry');
+    }
+    await screen.findAllByText('Access removed.');
+    expect(
+      screen.queryByRole('button', { name: 'Revoke token Deploy in Personal (private)' }),
+    ).toBeNull();
+    expect(calls.filter(({ route }) => route.startsWith('DELETE'))).toHaveLength(1);
+  },
+);
+
 it('clears an invitation immediately and never applies a late acceptance to a replacement link', async () => {
   const pending = Promise.withResolvers<Response>();
   const calls = serve((name) => {
@@ -516,6 +869,7 @@ it('clears an invitation immediately and never applies a late acceptance to a re
   expect(calls.some(({ route }) => route.startsWith('POST'))).toBe(false);
   input('Confirm new password', password);
   click('Accept invitation');
+  await vi.waitFor(() => expect(calls.at(-1)?.route).toBe('POST /invitations/accept'));
   expect(calls.at(-1)?.init.headers).toMatchObject({ 'X-Envalley-Request': '1' });
   history.replaceState(null, '', '/#invite=' + 'y'.repeat(43));
   act(() => client.openInvitation(takeInvitation()));
@@ -767,7 +1121,7 @@ it('never offers an invitation again after leaving during acceptance, even if a 
   input('New password', password);
   input('Confirm new password', password);
   click('Accept invitation');
-  expect(calls.at(-1)?.route).toBe('POST /invitations/accept');
+  await vi.waitFor(() => expect(calls.at(-1)?.route).toBe('POST /invitations/accept'));
   hidden(true);
   expect(calls.at(-1)?.init.signal?.aborted).toBe(true);
   hidden(false);
@@ -1017,7 +1371,7 @@ it.each(['Space', 'Automation', 'Token'])(
   },
 );
 it('coordinates an old window with a new one after replacing the store at this origin', async () => {
-  const replacement = { ...status, storeId: '0'.repeat(32) };
+  const replacement = { storeId: '0'.repeat(32), runId: '1'.repeat(32) };
   let replaced = false;
   let signedOut = false;
   let created = false;
@@ -1045,24 +1399,27 @@ it('coordinates an old window with a new one after replacing the store at this o
   replaced = true;
   click('Refresh');
   await screen.findByText(colleague.actorId);
+  expect(screen.getByText(replacement.storeId)).toBeDefined();
+  expect(screen.getByText(replacement.runId)).toBeDefined();
+  expect(screen.queryByText(status.storeId)).toBeNull();
+  expect(screen.queryByText(status.runId)).toBeNull();
   input('Token name', token.name);
   click('Create token');
   await screen.findByText(secret);
   const oldMarker = localStorage.getItem(marker);
   const second = page();
-  await screen.findByText(replacement.storeId);
-  await screen.findAllByText('Actor ID');
   await vi.waitFor(() => expect(second.snapshot().kind).toBe('dashboard'));
+  expect(screen.getAllByText(replacement.storeId)).toHaveLength(2);
   act(() => second.changeCookie({ kind: 'logout' }));
   await screen.findByLabelText('Login');
   expect(localStorage.length).toBe(1);
   expect(localStorage.getItem(marker)).not.toBe(oldMarker);
   act(() => {
     window.dispatchEvent(new StorageEvent('storage', { key: marker }));
-    first.change({ kind: 'token', name: 'Stale action' });
   });
   expect(screen.queryByText(secret)).toBeNull();
   await vi.waitFor(() => expect(first.snapshot().kind).toBe('guest'));
+  act(() => first.change({ kind: 'token', name: 'Stale action' }));
   expect(calls.filter(({ route }) => route.startsWith('POST'))).toHaveLength(1);
 });
 
@@ -1164,7 +1521,7 @@ it('limits automatic reads if the Hub keeps reporting a session in its last seco
   expect(client.snapshot().kind).toBe('waiting');
   await vi.advanceTimersByTimeAsync(60_000);
   expect(client.snapshot()).toMatchObject({ kind: 'problem', retry: true });
-  expect(calls.map(({ route }) => route)).toEqual(['GET /session', 'GET /session']);
+  expect(calls.map(({ route }) => route)).toEqual(['GET /session', 'GET /status', 'GET /session']);
 });
 
 it('does not disclose a link whose time elapsed during final session verification', async () => {
@@ -1229,4 +1586,238 @@ it('does not carry a lost password result to a different account', async () => {
     }),
   );
   expect(calls.filter(({ route }) => route.startsWith('PUT'))).toHaveLength(1);
+});
+it.each(['removed', 'read failed', 'moved focus'])(
+  'returns keyboard focus to the removal result unless the user moved on, %s',
+  async (outcome) => {
+    const user = userEvent.setup();
+    const response = Promise.withResolvers<Response>();
+    let deleted = false;
+    serve((route) => {
+      if (route === 'GET /me/tokens') {
+        return deleted && outcome === 'read failed'
+          ? unavailable()
+          : Response.json({ items: deleted ? [] : [token] });
+      }
+      if (route === 'DELETE /me/tokens/' + token.id) {
+        deleted = true;
+        return response.promise;
+      }
+    });
+    page();
+    await screen.findByText('Actor ID');
+    const remove = button('Revoke token Deploy in Personal (private)');
+    remove.focus();
+    await user.keyboard('{Enter}');
+    expect(deleted).toBe(true);
+    if (outcome === 'moved focus') {
+      button('Account').focus();
+    }
+    response.resolve(ok());
+    await screen.findAllByText(/Access removed/);
+    if (outcome === 'moved focus') {
+      expect(document.activeElement).toBe(button('Account'));
+    } else {
+      expect(document.activeElement).not.toBe(document.body);
+      expect(document.activeElement?.textContent).toContain('Access removed.');
+      expect(document.activeElement?.getAttribute('tabindex')).toBe('-1');
+    }
+  },
+);
+
+it('disambiguates complete token labels only when names and spaces read alike', async () => {
+  const qa = { ...shared, id: '9'.repeat(32), name: 'QA in Research' };
+  const one = { ...token, name: 'Deploy in QA', spaceId: shared.id };
+  const two = { ...token, id: '3'.repeat(32), spaceId: qa.id };
+  let removed = false;
+  const calls = serve((route) => {
+    if (route === 'GET /spaces') {
+      return Response.json({ items: [personal, shared, qa] });
+    }
+    if (route === 'GET /me/tokens') {
+      return Response.json({ items: removed ? [one] : [one, two] });
+    }
+    if (route === 'DELETE /me/tokens/' + two.id) {
+      removed = true;
+      return ok();
+    }
+  });
+  page();
+  await screen.findByText('Actor ID');
+  click('Account');
+  await screen.findByLabelText('SSH public key');
+  const label = 'Revoke token Deploy in QA in Research (shared)';
+  expect(button(label + ' · ' + one.id).closest('li')?.textContent).toContain(one.id);
+  expect(button(label + ' · ' + two.id).closest('li')?.textContent).toContain(two.id);
+  click(label + ' · ' + two.id);
+  await screen.findAllByText('Access removed.');
+  expect(button(label)).toBeDefined();
+  expect(calls.filter(({ route }) => route.startsWith('DELETE')).map(({ route }) => route)).toEqual(
+    ['DELETE /me/tokens/' + two.id],
+  );
+});
+
+it('distinguishes spaces, tokens and automations whose whitespace collapses in accessible names', async () => {
+  const one = { ...team, name: 'Data Lab' };
+  const two = { ...team, id: '9'.repeat(32), name: 'Data  Lab' };
+  const secondSpace = { ...two, membershipId: '3'.repeat(32) };
+  const automation = {
+    name: 'Build tool',
+    id: '2'.repeat(32),
+    actorId: 'b'.repeat(32),
+    spaceId: two.id,
+    createdAt: token.createdAt,
+  };
+  const similar = {
+    ...automation,
+    name: 'Build  tool',
+    id: '4'.repeat(32),
+    actorId: 'c'.repeat(32),
+  };
+  const first = { ...token, spaceId: two.id, name: 'Deploy QA' };
+  const second = { ...first, id: 'e'.repeat(32), name: 'Deploy  QA' };
+  let revoked = false;
+  const calls = serve((route) => {
+    if (route === 'GET /spaces') {
+      return Response.json({ items: [personal, { ...shared, name: one.name }, secondSpace] });
+    }
+    if (route === 'GET /spaces/' + two.id) {
+      return Response.json(secondSpace);
+    }
+    if (route === 'GET /admin/spaces') {
+      return Response.json({ items: [one, two] });
+    }
+    if (route === 'GET /admin/spaces/' + two.id + '/access') {
+      return Response.json({
+        ...access,
+        automations: revoked ? [automation] : [automation, similar],
+      });
+    }
+    if (route === 'GET /me/tokens') {
+      return Response.json({ items: [first, second] });
+    }
+    if (route === 'DELETE /admin/spaces/' + two.id + '/automations/' + similar.actorId) {
+      revoked = true;
+      return ok();
+    }
+  });
+  page();
+  await screen.findByText('Actor ID');
+  expect(button('Data Lab (shared) · ' + one.id)).toBeDefined();
+  click('Data Lab (shared) · ' + two.id);
+  await screen.findByText(two.id);
+  expect(button('Revoke token Deploy QA in Data Lab (shared) · ' + first.id)).toBeDefined();
+  expect(button('Revoke token Deploy QA in Data Lab (shared) · ' + second.id)).toBeDefined();
+  click('Manage spaces');
+  await screen.findByLabelText('Member login');
+  expect(button('Data Lab · ' + one.id)).toBeDefined();
+  click('Data Lab · ' + two.id);
+  await screen.findByText(similar.actorId);
+  expect(button('Revoke automation Build tool in Data Lab · ' + automation.actorId)).toBeDefined();
+  click('Revoke automation Build tool in Data Lab · ' + similar.actorId);
+  await screen.findAllByText('Access removed.');
+  expect(calls.filter(({ route }) => route.startsWith('DELETE')).map(({ route }) => route)).toEqual(
+    ['DELETE /admin/spaces/' + two.id + '/automations/' + similar.actorId],
+  );
+});
+
+it('identifies an SSH key by its fingerprint and account scope', async () => {
+  const key = {
+    id: '9'.repeat(32),
+    fingerprint: 'SHA256:' + 'x'.repeat(43),
+    createdAt: token.createdAt,
+  };
+  let removed = false;
+  const calls = serve((route) => {
+    if (route === 'GET /me/ssh-keys') {
+      return Response.json({ items: removed ? [] : [key] });
+    }
+    if (route === 'DELETE /me/ssh-keys/' + key.id) {
+      removed = true;
+      return ok();
+    }
+  });
+  page();
+  await screen.findByText('Actor ID');
+  click('Account');
+  await screen.findByText(/Keys belong to your account across all your spaces/);
+  click('Remove key ' + key.fingerprint + ' from account ' + admin.login);
+  await screen.findAllByText('Access removed.');
+  expect(calls.filter(({ route }) => route.startsWith('DELETE')).map(({ route }) => route)).toEqual(
+    ['DELETE /me/ssh-keys/' + key.id],
+  );
+});
+it.each(['Add existing', 'Invite new', 'Sign in'])(
+  'keeps pasted logins intact and rejects 65 characters before %s',
+  async (action) => {
+    const user = userEvent.setup();
+    const signingIn = action === 'Sign in';
+    const calls = serve((route) => {
+      if (signingIn && route === 'GET /session') {
+        return unverified();
+      }
+      if (route.startsWith('POST')) {
+        return Response.json({ error: 'invalid_request' }, { status: 400 });
+      }
+    });
+    page();
+    if (!signingIn) {
+      await screen.findByText('Actor ID');
+      click('Manage spaces');
+    }
+    const label = signingIn ? 'Login' : 'Member login';
+    const field = await screen.findByLabelText<HTMLInputElement>(label);
+    if (signingIn) {
+      input('Password', password);
+    }
+    const valid = 'n'.repeat(64);
+    field.focus();
+    await user.paste(valid + 'x');
+    click(action);
+    expect(field.value).toBe(valid + 'x');
+    expect(screen.getAllByText(/Use 1–64 characters/).length).toBeGreaterThan(0);
+    expect(calls.some(({ route }) => route.startsWith('POST'))).toBe(false);
+    input(label, valid);
+    click(action);
+    await screen.findAllByText(/Check the values/);
+    const post = calls.find(({ route }) => route.startsWith('POST'));
+    expect(post?.init.body).toContain(JSON.stringify(valid));
+  },
+);
+
+it('explains the invitation password rule without exposing the login and allows a corrected password', async () => {
+  const login = 'agreed-login-for-invite';
+  let rejected = false;
+  const calls = serve((route) => {
+    if (route === 'GET /session') {
+      return unverified();
+    }
+    if (route === 'POST /invitations/accept') {
+      if (!rejected) {
+        rejected = true;
+        return Response.json({ error: 'invalid_request' }, { status: 400 });
+      }
+      return issued({ actorId: colleague.actorId, login, spaceId: team.id });
+    }
+  });
+  history.replaceState(null, '', '/#invite=' + secret);
+  page();
+  await screen.findByLabelText('New password');
+  expect(screen.getByText(/must differ from your login/)).toBeDefined();
+  input('New password', login);
+  input('Confirm new password', login);
+  click('Accept invitation');
+  await screen.findAllByText(/Choose a different password.*agreed login/);
+  expect(screen.queryByText(login)).toBeNull();
+  expect(screen.getByLabelText<HTMLInputElement>('New password').value).toBe('');
+  input('New password', password);
+  input('Confirm new password', password);
+  click('Accept invitation');
+  expect((await screen.findByLabelText<HTMLInputElement>('Login')).value).toBe(login);
+  expect(
+    calls.filter(({ route }) => route.startsWith('POST')).map(({ init }) => init.body),
+  ).toEqual([
+    JSON.stringify({ token: secret, password: login }),
+    JSON.stringify({ token: secret, password }),
+  ]);
 });

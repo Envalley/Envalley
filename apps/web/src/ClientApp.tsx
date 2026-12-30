@@ -1,4 +1,11 @@
-import { useEffect, useState, useSyncExternalStore } from 'react';
+import {
+  useEffect,
+  useLayoutEffect,
+  useReducer,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from 'react';
 import {
   Alert,
   AlertActions,
@@ -34,7 +41,19 @@ function Wordmark() {
 
 function Access({ client }: { client: Client }) {
   const view = useSyncExternalStore(client.subscribe, client.snapshot);
-  useEffect(() => client.connect(), [client]);
+  const keyboardRemoval = useRef(false);
+  const feedback = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    if (!keyboardRemoval.current || (view.kind === 'dashboard' && view.busy)) {
+      return;
+    }
+    keyboardRemoval.current = false;
+    // Disabling or removing a focused button can leave focus on the body.
+    // Respect any new focus chosen while the request was in flight.
+    if (document.activeElement === document.body) {
+      feedback.current?.focus();
+    }
+  }, [view]);
   const signOut = (
     <Button variant="secondary" size="s" onClick={() => client.changeCookie({ kind: 'logout' })}>
       Sign out
@@ -42,7 +61,15 @@ function Access({ client }: { client: Client }) {
   );
   if (view.kind === 'dashboard') {
     return (
-      <div className="signed-in">
+      <div
+        className="signed-in"
+        onClickCapture={(event) => {
+          keyboardRemoval.current =
+            event.detail === 0 &&
+            event.target instanceof Element &&
+            event.target.closest('button[data-remove]') === document.activeElement;
+        }}
+      >
         <header className="heading">
           <Wordmark />
           <div className="actions">
@@ -51,7 +78,7 @@ function Access({ client }: { client: Client }) {
             {signOut}
           </div>
         </header>
-        <Workspace client={client} view={view} />
+        <Workspace client={client} view={view} feedback={feedback} />
       </div>
     );
   }
@@ -60,17 +87,19 @@ function Access({ client }: { client: Client }) {
       <Wordmark />
       {view.kind === 'waiting' && <Spinner size="s" tone="accent" aria-label="Checking access" />}
       {view.kind === 'problem' && (
-        <Alert status="danger" role="alert">
-          <AlertTitle>{view.message}</AlertTitle>
-          {view.retry && (
-            <AlertActions>
-              <Button size="s" onClick={() => client.refresh()}>
-                Retry
-              </Button>
-              {view.canSignOut && signOut}
-            </AlertActions>
-          )}
-        </Alert>
+        <div ref={feedback} tabIndex={-1}>
+          <Alert status="danger" role="alert">
+            <AlertTitle>{view.message}</AlertTitle>
+            {view.retry && (
+              <AlertActions>
+                <Button size="s" onClick={() => client.refresh()}>
+                  Retry
+                </Button>
+                {view.canSignOut && signOut}
+              </AlertActions>
+            )}
+          </Alert>
+        </div>
       )}
       {view.kind === 'guest' && (
         <SignIn client={client} login={view.login} invited={view.invited} notice={view.notice} />
@@ -81,11 +110,10 @@ function Access({ client }: { client: Client }) {
 
 export function ClientApp({ client }: { client: Client }) {
   const [status, setStatus] = useState<HubStatus | 'loading' | 'error'>('loading');
+  const [attempt, retry] = useReducer((current: number) => current + 1, 0);
 
   useEffect(() => {
-    if (status !== 'loading') {
-      return;
-    }
+    let disconnect: (() => void) | undefined;
     const controller = new AbortController();
     const { signal } = controller;
     const timeout = setTimeout(() => {
@@ -97,6 +125,9 @@ export function ClientApp({ client }: { client: Client }) {
       clearTimeout(timeout);
       if (!signal.aborted) {
         setStatus(result);
+        if (typeof result === 'object') {
+          disconnect = client.connect(result, setStatus);
+        }
       }
     }
 
@@ -104,8 +135,9 @@ export function ClientApp({ client }: { client: Client }) {
     return () => {
       clearTimeout(timeout);
       controller.abort();
+      disconnect?.();
     };
-  }, [status]);
+  }, [attempt, client]);
 
   return (
     <UnicaProvider theme={theme}>
@@ -119,7 +151,13 @@ export function ClientApp({ client }: { client: Client }) {
               <Alert status="danger">
                 <AlertTitle>Could not load Hub status.</AlertTitle>
                 <AlertActions>
-                  <Button size="s" onClick={() => setStatus('loading')}>
+                  <Button
+                    size="s"
+                    onClick={() => {
+                      setStatus('loading');
+                      retry();
+                    }}
+                  >
                     Retry
                   </Button>
                 </AlertActions>

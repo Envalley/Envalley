@@ -1,5 +1,6 @@
 import { field } from './fields.js';
-import { useLayoutEffect, useRef } from 'react';
+import { distinctLabels } from './labels.js';
+import { useLayoutEffect, useRef, type Ref } from 'react';
 import {
   Badge,
   Button,
@@ -68,21 +69,26 @@ function Tokens({ client, spaces, tokens }: { client: Client; spaces: Space[]; t
     );
   }
   const names = new Map(spaces.map((item) => [item.id, spaceLabel(item)]));
+  const rows = distinctLabels(
+    tokens,
+    ({ name, spaceId }) => 'Revoke token ' + name + ' in ' + (names.get(spaceId) ?? spaceId),
+  );
   return (
     <ul className="entries">
-      {tokens.map(({ id, spaceId, name, createdAt }) => {
+      {rows.map(({ item: { id, spaceId, name, createdAt }, label, duplicate }) => {
         const space = names.get(spaceId) ?? spaceId;
         return (
           <Item
             key={id}
             action="Revoke"
-            label={'Revoke token ' + name + ' in ' + space}
+            label={label}
             onClick={() => client.change({ kind: 'remove', resource: 'tokens', id })}
           >
             <bdi>{name}</bdi>
             <Text size="body-s" color="muted">
               <bdi>{space}</bdi> · Created <When at={createdAt} />
             </Text>
+            {duplicate && <code>{id}</code>}
           </Item>
         );
       })}
@@ -90,11 +96,11 @@ function Tokens({ client, spaces, tokens }: { client: Client; spaces: Space[]; t
   );
 }
 
-function Keys({ client, keys }: { client: Client; keys: SshKey[] }) {
+function Keys({ client, keys, login }: { client: Client; keys: SshKey[]; login: string }) {
   return (
     <Section
       title="SSH keys"
-      detail="Paste one OpenSSH Ed25519 public key. Keep your private key on your device."
+      detail="Keys belong to your account across all your spaces. Paste one OpenSSH Ed25519 public key. Keep your private key on your device."
     >
       <form
         className="stack"
@@ -123,7 +129,7 @@ function Keys({ client, keys }: { client: Client; keys: SshKey[] }) {
           <Item
             key={id}
             action="Remove"
-            label={'Remove key ' + fingerprint}
+            label={'Remove key ' + fingerprint + ' from account ' + login}
             onClick={() => client.change({ kind: 'remove', resource: 'ssh-keys', id })}
           >
             <code>{fingerprint}</code>
@@ -152,7 +158,15 @@ function paneTitle(pane: Pane) {
   }
 }
 
-export function Workspace({ client, view }: { client: Client; view: Dashboard }) {
+export function Workspace({
+  client,
+  view,
+  feedback,
+}: {
+  client: Client;
+  view: Dashboard;
+  feedback: Ref<HTMLDivElement>;
+}) {
   const { session, spaces, pane, secret, busy } = view;
   return (
     <div className="workspace">
@@ -161,7 +175,7 @@ export function Workspace({ client, view }: { client: Client; view: Dashboard })
           <Text weight="medium" color="muted" size="body-s">
             Your spaces
           </Text>
-          {spaces.map((space) => (
+          {distinctLabels(spaces, spaceLabel).map(({ item: space, label }) => (
             <Button
               key={space.id}
               tone="neutral"
@@ -170,7 +184,7 @@ export function Workspace({ client, view }: { client: Client; view: Dashboard })
               onClick={() => client.navigate({ kind: 'space', id: space.id })}
             >
               <span className={'space-icon ' + space.kind} aria-hidden="true" />
-              <bdi>{spaceLabel(space)}</bdi>
+              <bdi>{label}</bdi>
             </Button>
           ))}
         </nav>
@@ -209,7 +223,11 @@ export function Workspace({ client, view }: { client: Client; view: Dashboard })
             Refresh
           </Button>
         </div>
-        <Message notice={view.notice} />
+        {view.notice && (
+          <div ref={feedback} tabIndex={-1}>
+            <Message notice={view.notice} />
+          </div>
+        )}
         {secret && <Reveal client={client} secret={secret} />}
         {pane.kind === 'manage' ? (
           <Manage client={client} pane={pane} busy={busy} />
@@ -252,7 +270,7 @@ export function Workspace({ client, view }: { client: Client; view: Dashboard })
                 >
                   <Tokens client={client} spaces={spaces} tokens={pane.tokens} />
                 </Section>
-                <Keys client={client} keys={pane.keys} />
+                <Keys client={client} keys={pane.keys} login={session.login} />
                 <Section
                   title="Password"
                   detail="Changing your password signs you out on all devices."
