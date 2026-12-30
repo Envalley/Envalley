@@ -3,7 +3,9 @@
 Use a clean checkout, disposable stores and the [pinned archive](../README.md#prepare-unica-first).
 Keep test executables outside the checkout. Record the commit with `git rev-parse HEAD`.
 The automated tests use temporary directories, real subprocesses and loopback
-sockets. The following checks cover the installation and the build workflow.
+sockets. Use synthetic data. Do not retain terminal contents, request or
+response bodies, authorization headers, secrets, cookies or unredacted
+screenshots. Check for synthetic values in logs without printing them.
 
 ## Clean build
 
@@ -22,67 +24,162 @@ sockets. The following checks cover the installation and the build workflow.
 
 ## Standalone runtime
 
-Copy the executable alone to a clean Debian 12 x86-64 system. As a non-root
-user in a writable directory, unset `HOST` and `PORT`. Run `./envalley-hub init data`
-once and `./envalley-hub serve data`. Verify the only listener for that process
-is `127.0.0.1:8080`. Keep that Hub running and use another terminal for
-the following requests.
+Copy only `dist/envalley-hub` into a writable directory on a clean Debian 12
+x86-64 system. Use a non-root account. Keep outbound networking disabled for
+this test. Unset `HOST`, `PORT` and `ENVALLEY_PUBLIC_ORIGIN`.
+
+1. Interrupt `./envalley-hub init abandoned` during password entry. Expect
+   no store and restored terminal echo. Repeat with mismatched confirmation.
+   Run `./envalley-hub init data` with a fresh login and a password of at
+   least 15 characters. Check that the input stays hidden. Confirm directory
+   mode 0700 and file modes 0600. A second init of `data` must fail even
+   with valid input.
+2. Run `./envalley-hub inspect data` before serving. Expect exit 0, one
+   administrator and one personal membership. In a separate new installation,
+   repeat initialization with a private input pipe containing the login and
+   the same password twice, each on a complete line.
+3. Start `./envalley-hub serve data`. Check the only listener for that process
+   is `127.0.0.1:8080`. Use the printed `http://localhost:8080/` in a browser.
+   Confirm that private data is hidden before sign-in. From a second terminal
+   check the public and anonymous responses.
 
 ```sh
-origin=http://127.0.0.1:8080
+origin=http://localhost:8080
 curl -i "$origin/api/status"
 curl -i -H 'Accept: text/html' "$origin/api/absent"
 curl -i "$origin/assets/missing.js"
 curl -i -X POST "$origin/api/status"
+curl -i -X PATCH "$origin/api/session"
 curl -i -H 'Origin: http://localhost:9000' "$origin/api/status"
+curl -i "$origin/api/spaces"
 ```
 
-Expect a pair of IDs, a JSON 404, a Web 404 without HTML, a JSON 405 with
-`Allow: GET, HEAD` and no `Access-Control-Allow-Origin`. In a browser, check
-that both IDs match the direct response. At 360 CSS pixels both must remain
-readable and selectable without horizontal scrolling. Check for the
-`frost-light` theme, successfully loaded JS and CSS and no external requests.
-In a separate browser test, block the API request and reload. Remove the
-block and activate **Retry** with the keyboard. Expect one new request and
-the connected state.
+Expect a pair of IDs, a JSON 404, a Web 404 without HTML, two JSON 405s,
+public status without `Access-Control-Allow-Origin`, and an uncached JSON
+401. Compare `Allow` as a set. Status allows GET and HEAD. Session allows
+GET, HEAD, POST and DELETE.
 
-With the first process idle, run `PORT=0 timeout 2 ./envalley-hub serve data`.
-Expect exit 1 with a store ownership error before the timeout. The original
-process must return both original values. Repeat via a symlink to the
-directory. After SIGINT, SIGTERM and SIGKILL, wait for the owner to exit,
-restart and compare IDs. Only the run ID should change. Use only the PID
-of your own test process. After shutdown, an independent SQLite reader
-should see that same store ID in `SELECT store_id FROM hub_metadata WHERE id=1`.
+Check the footer against the two public IDs. Verify the `frost-light` theme,
+JS and CSS, no external requests and readable, selectable IDs at 360 CSS px
+without horizontal scrolling. Block the status request and reload. Remove
+the block and use **Retry** from the keyboard. Expect one new status request
+and the sign-in form. Try a wrong password, then sign in and reload. Verify
+the same account and personal space. Open another profile and sign in again.
+Sign out in one profile. Refresh the other and check it remains signed in.
+Sign back in to the first, change the password in **Account** and confirm
+both profiles now require the new password.
 
-With the previous owner stopped, run `PORT=0 ./envalley-hub serve data`.
-Check the printed port against the bound socket. Set `origin` to the new URL
-and run `curl -i "$origin/api/status"`. Expect the same store ID and a new run ID.
-Stop this Hub and wait for it to exit.
+### Ownership and recovery
 
-For the output tests, set `PORT` to a known free loopback port and poll the
-API directly. Connect stdout to a pipe whose reader stays open without
-draining it. Fill the pipe before startup and, in a separate run, after the
-address appears.
-Check that GET works, both SIGINT and SIGTERM allow a clean exit on their
-respective runs, and the next Hub can reopen the store.
+- With the first process idle, run `PORT=0 timeout 2 ./envalley-hub serve data`
+  and `./envalley-hub inspect data`. Both should exit 1 with a busy-store error.
+  Repeat through an alias of the directory. The original process must return
+  both original IDs.
+- Sign in before each of SIGINT, SIGTERM and SIGKILL. Signal only your own
+  process. Wait for exit, inspect the stopped store, restart and reload.
+  Expect a new run ID, the original store ID and no session. Repeat with
+  `PORT=0` and compare the printed port with the actual listener. After exit
+  compare the store ID independently with
+  `SELECT store_id FROM hub_metadata WHERE id=1` in read-only SQLite.
+- Bind the complete test directory at two paths in a disposable container.
+  Start on one path and expect a busy store on the other. On the stopped
+  installation mount a disposable marker over just one file at a time.
+  Cover `installation.json`, `hub.sqlite3`, `hub.sqlite3-wal`, `hub.sqlite3-shm`
+  and `hub.sqlite3-journal`. Expect a separate-mount error and intact marker.
+- On a separate stopped test store move the database and all SQLite sidecars
+  out together. Leave its local record in place. `inspect` should return 2
+  and identify the installation as inspection only. Serving and password
+  reset must fail. Without the record even inspection must fail with exit 1.
+- `make test app=hub` also covers full output pipes, interruption before
+  and after SQLite commits, a committed WAL with an incomplete main file,
+  and refusal to repair inconsistent stores. The shutdown test sends SIGTERM
+  during an incomplete HTTP body and a stalled response. It checks the
+  five-second network grace period, a ten-second outer limit, directory
+  ownership and one accepted change after its client disconnects.
 
-With the same full pipe on stdout and stderr, run `init` on a new path.
-Expect exit 0 within two seconds and a store that opens successfully.
-While its owner is idle, run a second `serve` with `PORT=0` and both outputs
-on the full pipe. Expect exit 1 within two seconds, with unchanged IDs from
-the owner. Keep the reader open without draining the pipe until each exit.
+## Access across spaces
 
-In a disposable container, bind the complete test directory at two paths.
-Start the Hub on the first path and verify that the second reports a busy
-store. Also bind just its `hub.sqlite3` into a separate empty directory.
-Opening that directory must fail with a mount error before readiness. Repeat
-the individual mount check for each of `hub.sqlite3-wal`, `hub.sqlite3-shm`
-and `hub.sqlite3-journal` on a stopped test store using a disposable marker
-file as the source. Its contents must stay intact.
+Use the [HTTPS setup and client example](access.md) with a test certificate
+trusted by two independent profiles. Expose only the TLS proxy to the
+second profile. Disable access logs and traffic capture. Use the same
+synthetic logins in the browser, independent client and stopped-store checks.
 
-`make test app=hub` also interrupts initialization before and after commit,
-compares the main file alone to the complete WAL store, holds a request open
-during shutdown and checks rejected stores for unintended changes.
+1. As the administrator create **Studio**. Invite a new login. Open the link in
+   the second profile and confirm the fragment disappears. Cancel the link
+   before submission. Expect rejection. Issue a new link, confirm its origin
+   and accept it once. Sign in as the member and verify their personal space
+   and Studio. Add the same login to **Workshop** using **Add existing**.
+2. Compare the shared space and actor IDs in both profiles. The shared ID
+   matches and actor IDs differ. A member has no administrative controls.
+   Use [the documented HTTP calls](openapi.yaml) to confirm that the other
+   person's personal space is hidden even by exact ID and that an unrelated
+   parent and child ID cannot be combined. Verify a write originating on
+   another port returns 403 and changes no grant.
+3. As the member, create one personal token in each team. Use the independent
+   client for both. Compare the actor IDs. Read Workshop with the Studio token
+   and expect 404. Register two independent Ed25519 public keys. Remove one
+   and revoke one token. The other registrations remain available.
+4. Create an automation in Studio. Check its unique actor ID and one-space
+   scope. Remove the administrator from Studio. They can still manage it
+   but cannot read it under **Your spaces**. The automation keeps working.
+   Add the administrator back and then remove and readmit the other person.
+   Check the old membership ID and token remain invalid. Revoke the automation
+   separately and confirm the same token returns 401 after restart.
+5. In two visible windows of one profile, delay a successful token-creation
+   response without logging it. Switch accounts in the other window. Deliver
+   the old response. Its secret must never appear in the new context. Repeat
+   with a delayed sign-out response. A new sign-in must wait for the cookie
+   change. Drop a revocation reply and verify the original ID against the
+   current list. Do not retry by name.
+6. On a disposable installation, create an unused invitation, a personal
+   token, a key registration and an automation. Stop the Hub. Run
+   `./envalley-hub reset-password data LOGIN` for the issuer. Compare
+   `inspect` before and after. The personal token, key and invitation should
+   be gone. The automation and memberships must still work after restart.
+
+### Revocation and audit
+
+`make test` runs the [paired-stream checks](../apps/hub/src/access/tests/streams.rs)
+through the same decision service as HTTP. No external SSH server or guest
+is involved. To see the timing line on its own, run
+
+```sh
+make exec app=hub command='cargo test --locked --offline --lib exclusion_under_backpressure -- --nocapture'
+```
+
+Check the 20-request baseline (target below 50 ms), then p95 for 100 protected
+reads with a paused reader (below one second). The test pauses both a complete
+chunk and a partial write between the 4096-byte relay buffer and 64-byte
+endpoints. Removal must prevent further handoff before the success response.
+Observe both endpoints close within five seconds. Already accepted bytes
+can still arrive. Release a pending opening only after readmission and verify
+it fails. Confirm the other person, spaces and automation keep transferring.
+
+For an independent audit check, stop the test Hub. Use a read-only SQLite
+connection to the complete store. Compare membership IDs, initiators,
+affected actors and event order with the observed outcomes. `inspect` only
+shows the most recent 100 events. For earlier decisions, select just the
+fields needed for comparison.
+
+```sql
+SELECT sequence, action, initiator, subject_id, credential_kind, credential_id,
+       space_id, target_id, grant_id, attempt_id, result, reason, suppressed
+FROM access_events
+WHERE action IN ('remove_member', 'pending', 'open', 'stop', 'close', 'confirmed')
+ORDER BY sequence;
+```
+
+Match an excluded membership to channel events by `grant_id`, and phases by
+`attempt_id`. The real browser scenarios exercise HTTP. Only the paired-stream
+tests create channel events. A local close alone produces no peer confirmation.
+
+To exercise a storage failure, use a small dedicated test filesystem for
+one disposable store. Establish two browser sessions. Fill only that filesystem
+with a disposable file until event writes fail. A protected refresh must
+hide private data and the operator should receive a storage diagnostic.
+**Sign out** in the established context must still send DELETE without a
+successful preliminary read and return 204. Free the test space and verify
+that the first session is gone and the second still works.
 
 ## Rebuild and failure checks
 
@@ -91,9 +188,9 @@ directory cleanup. Keep DevKit development services stopped.
 
 1. Run `make build` and start an independent copy A. Open the page with normal
    browser caching. Compare both IDs to a direct GET.
-2. Change only the visible `Hub status` heading in `apps/web/src/ClientApp.tsx`.
+2. Change only the visible `Hub status` footer label in `apps/web/src/ClientApp.tsx`.
    Rebuild, stop A, then start copy B with the same store and origin. Reload
-   the same tab normally. Verify the new heading, unchanged store ID and new
+   the same tab normally. Verify the new label, unchanged store ID and new
    run ID against the API.
 3. For each failure below, start with a successful B build and an executable
    at `dist/envalley-hub`. Introduce just that failure, run the command, and
@@ -138,20 +235,24 @@ build and the installed executable keeps its checksum, inode and timestamp.
 
 ## Two development stands
 
-Create two non-overlapping sibling Worktrunk checkouts at the same commit.
-Follow the [development instructions](../README.md#daily-development) in each
-with independent archive copies and stores. Start one with `make up app=web`
-and the other with `make up`. Use `make info json=1` to find the service IDs
-and loopback URLs.
+Use two separate sibling Worktrunk checkouts at the same commit, with
+independent archives and synthetic stores. Follow the [development
+instructions](../README.md#daily-development) in each tree. Before starting,
+write each leased Web origin to that tree's `.local-data/web-origin`. Run
+`make up app=web` in one and `make up` in the other. Compare the actual
+ports with `make info json=1`.
 
 - Inspect both Hub containers with `docker inspect`. Verify matching non-root
-  UIDs, distinct host ports and distinct writable data mounts. Inspect each
-  Web container for the empty tmpfs at `/workspace/.local-data`. Confirm
-  `docker exec "$WEB_ID" test ! -f /workspace/.local-data/hub.sqlite3` succeeds.
-- Compare each browser result with the direct Hub and Vite-proxied responses.
-  Repeat the Origin header check against Vite. Expect different store IDs.
-- Stop and restart only the first stand. Its store ID must persist and its
-  run ID must change. Both IDs on the second stand must remain unchanged.
-- Stop both with `make down cleanup=1`. Confirm stopped services and released
-  ports with `make info json=1`. Verify both stores before removing disposable
-  trees.
+  UIDs, distinct loopback ports and independent writable data mounts. Check
+  each Web container has an empty tmpfs at `/workspace/.local-data`. Confirm
+  that neither the database nor `installation.json` is visible there.
+- Open both **localhost Web** URLs in the same browser profile. Sign in with
+  distinct logins. Compare each footer with the direct Hub and Vite-proxied
+  status. Expect different store IDs. Verify that Host and Origin on each
+  sign-in match the leased Web address at the Hub. Inspect only those two
+  header values. A mismatched Host or Origin must fail. Signing out of
+  one installation must leave the other session active.
+- Restart only the first stand. Its store ID must persist and its run ID
+  must change. Both IDs on the second stand must remain unchanged.
+- Stop disposable stands with `make down cleanup=1`. Verify stopped services,
+  released ports and both stopped stores before removing disposable trees.

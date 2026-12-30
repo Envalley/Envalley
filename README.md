@@ -1,17 +1,16 @@
 # Envalley Hub
 
-One Linux executable serves a React status page and a read-only HTTP API. The Hub
-stores its identity in a local SQLite database. The page shows which store and
-which running process answered its request.
+Run one Linux executable to manage personal and shared spaces. It contains
+the Web client, HTTP API and SQLite. You can sign in, invite a teammate and
+grant an automated client access to one space. No external account service,
+mail server, JavaScript runtime or separate database is required.
 
 ## Run the Hub
 
-Copy just `dist/envalley-hub` to a machine of the build architecture with
-standard Linux runtime libraries (tested on Debian 12 x86-64). Use an unprivileged
-account and a local filesystem with file locking and SQLite WAL support.
-The kernel and any container policy must allow `openat2` (Linux 5.6 or newer).
-The executable contains SQLite and the Web files. It needs no source tree,
-Docker, JavaScript runtime or external database.
+Copy `dist/envalley-hub` to a machine of the build architecture with standard
+Linux runtime libraries (tested on Debian 12 x86-64). Use a dedicated,
+unprivileged user on a local filesystem with file locking and SQLite WAL
+support. The kernel and container policy must allow `openat2` (Linux 5.6+).
 
 ```sh
 # Once, under an existing writable parent
@@ -21,62 +20,121 @@ Docker, JavaScript runtime or external database.
 ./envalley-hub serve ./hub-data
 ```
 
-Open [http://127.0.0.1:8080/](http://127.0.0.1:8080/) and compare both IDs with
-`curl -fsS http://127.0.0.1:8080/api/status`. Use the printed address if you set
-`HOST` (an IP address) or `PORT` (decimal 0–65535, with 0 for an available port).
-Keep the listener on loopback. The status endpoint has no authentication or TLS.
-Stop with Ctrl+C or SIGTERM. Wait for exit before starting another instance.
-Check the exit code of `init` and failed launches. A stalled output pipe
-can prevent the last message from reaching its reader.
+1. At `init`, enter the administrator login, a new password and its confirmation.
+   All three prompts hide input. Only this local command creates the administrator.
+   It creates a new directory and exits.
+2. Open the **Open** URL printed by `serve`, normally
+   [http://localhost:8080/](http://localhost:8080/). Use `localhost` in the
+   browser even though the listening socket is `127.0.0.1`. Sign in with
+   the credentials you just created. Your **Personal** space opens first.
+3. Under **Account**, you can change your password or register an OpenSSH
+   Ed25519 public key. Under **Manage spaces**, create a space and invite
+   another person. For access from another machine, set up
+   [HTTPS before creating the invitation](docs/access.md#network-access).
+   A localhost link points to the recipient's own computer.
 
-`init` creates a new private directory (mode 0700 before any additional umask
-restrictions), commits one store ID and exits. `serve` requires the existing
-directory and `hub.sqlite3`. Both commands interpret relative paths from the
-working directory. One Hub owns the directory even when idle. A second owner
-fails immediately, including through an alias of the directory.
+Use a current browser with secure cookies, Web Locks and site storage enabled.
+Use plain HTTP only on a trusted local machine with trusted localhost services.
+Ports on one host share cookies. The installation ID in each cookie name
+lets independent installations coexist. It does not isolate a service from
+other services on that host.
 
-- **Store in use** — stop the owning Hub or use a separate store. Changing the
-  port cannot give another Hub ownership.
-- **Open failed** — check the path, permissions, local locking and available
-  space. Keep the whole directory together, including any SQLite journal files.
-  Mount the directory as a unit. The Hub rejects links and individual mounts
-  for the database and its journal files. Never replace or edit files under a
-  running Hub. After a process crash, start `serve` on the same directory.
-- **Interrupted initialization** — confirm the creator exited. If the directory
-  exists, establish where it came from before opening it. Stop if unsure.
-  Try `HOST=127.0.0.1 PORT=0 ./envalley-hub serve ./hub-data` and keep a working
-  store. Resolve ownership or access errors before proceeding. Only for a known
-  new, incomplete initialization, preserve the entire directory separately
-  and run `init` on an unused path.
+Set `HOST` to a listening IP address and `PORT` to a decimal number from 0
+through 65535. Port 0 selects a free port. A non-loopback listener requires
+an explicit `ENVALLEY_PUBLIC_ORIGIN`. The Hub speaks HTTP. Keep the listener
+private and terminate TLS at the [proxy](docs/access.md#network-access).
+Stop with Ctrl+C or SIGTERM and wait for exit. Allow five seconds for slow
+HTTP connections plus time to finish accepted changes on disk.
+
+### Local operator
+
+- Logins have 1–64 ASCII letters or digits, with `.`, `_` and `-` also allowed
+  after the first character. They are stored in lowercase. Passwords have
+  15–256 Unicode scalar values after NFC normalization. Spaces and case
+  matter. Use one line without NUL, CR or LF. Avoid the login itself and
+  repetitions of a single character.
+- For unattended use, provide the same fields over **private standard input**,
+  one complete UTF-8 line per field, including the final newline. Never put
+  passwords in command arguments, environment variables, URLs or shell history.
+  Check the exit code even if output is blocked or interrupted.
+- The user who initialized the directory owns it (0700) and its independent
+  `installation.json` record (0600). Keep the record, `hub.sqlite3` and all
+  SQLite sidecars private and together. Mount the directory as a unit.
+  Links and individual mounts for those files are rejected. Never edit or
+  replace them while the Hub runs. The local operator has direct control of
+  the installation. Granting Web access does not confer that authority.
+
+Stop the Hub before either operator command.
+
+```sh
+./envalley-hub inspect ./hub-data
+```
+
+`inspect` uses the operating-system owner and local record, without signing in.
+It reports installation and history IDs, recorded active grants and the last
+100 access events by ID when readable. Exit 0 means the checks passed.
+Exit 2 means **inspection only**. The database is missing, inconsistent or
+unavailable for normal use. Exit 1 means the command failed, for example
+because the directory is busy or the local record could not be verified.
+Inspection neither repairs the database nor enables access.
+
+**Resetting a forgotten password revokes that person's personal API tokens
+and SSH registrations and cancels their unused invitations.** Memberships
+and independent automations remain. Supply the new password twice and
+deliver it privately to the account holder. Replace `LOGIN` with their login.
+
+```sh
+./envalley-hub reset-password ./hub-data LOGIN
+./envalley-hub inspect ./hub-data
+```
+
+For a known password use **Account** in the browser. This signs the person
+out of all sessions while preserving tokens, SSH keys and invitations.
+
+### Start and recovery problems
+
+- **Store in use** — wait for the owner to exit or choose another installation.
+  Only one process can own a directory, even when idle or reached via an alias.
+- **Open failed** — check the path, user, permissions, local locking, disk
+  space and `inspect` output. This build accepts one schema. Preserve any
+  incompatible store intact and use a new directory for a fresh installation.
+- **Interrupted operation** — inspect the stopped installation before retrying.
+  A crash can happen after commit but before the reply. A consistent store
+  can reopen with its committed changes. For a known incomplete new install,
+  preserve the whole directory and initialize an unused path. Do not copy
+  back individual files or infer authorization from a database copy.
 - **Bind failed** — check the address and choose a free port, then retry `serve`.
 
 ## HTTP contract
 
-`GET /api/status` returns `200 application/json` and `Cache-Control: no-store`.
-Both fields are public identifiers of 32 lowercase hexadecimal digits.
+The [OpenAPI document](docs/openapi.yaml) specifies the routes, request bodies,
+authorization and errors. See [access and API examples](docs/access.md) for
+team setup, one-time secrets, client requests and recovery after lost replies.
+
+`GET /api/status` is public. It returns uncached JSON with two public IDs.
 
 ```json
 {"storeId":"0123456789abcdef0123456789abcdef","runId":"fedcba9876543210fedcba9876543210"}
 ```
 
-The store ID survives restarts. The run ID changes on each start. The page
-requests the pair once, with a five-second timeout and a **Retry** button on
-failure. **Connected** means the Hub answered that request. At startup the Hub
-checks the schema, WAL, full synchronization and write access by beginning and
-rolling back a transaction. The status response makes no promise about a
-future commit or remaining disk space.
+The store ID survives restarts. The run ID changes on each start. Compare
+the page footer with `curl -fsS http://localhost:8080/api/status`. **Connected**
+means that status request succeeded. The page offers **Retry** after a
+failure or five seconds without a response. Startup checks the schema,
+installation identity, WAL, full synchronization and write access. A status
+response cannot predict the success of the next write.
 
 | Request | Response |
 | --- | --- |
 | `GET /` | Embedded HTML, `no-store` |
 | `GET /assets/<fingerprinted file>` | JavaScript or CSS, immutable for one year |
-| Unknown API path, including `/api` and `/api/status/` | `404` with `{"error":"not_found"}` |
-| Unsupported method on `/api/status` | `405` with `{"error":"method_not_allowed"}` |
-| Unknown Web path or missing asset | `404` without the Web page |
-| Unsupported method on a known Web resource | `405` |
+| Unknown API path, including `/api` and `/api/status/` | JSON `404 not_found` |
+| Unsupported method on a known API path | JSON `405 method_not_allowed` with the route's `Allow` list |
+| Missing Web page or asset | `404` without HTML |
+| Unsupported method on a known Web resource | `405` with `Allow: GET, HEAD` |
 
-Query strings do not affect routing. `HEAD` returns the GET headers without a
-body. API errors are uncached JSON. All 405 responses include `Allow: GET, HEAD`.
+Query strings do not affect routing. `HEAD` applies the same checks as
+`GET` and omits the body. All API responses use `Cache-Control: no-store`.
 
 ## Build from a clean checkout
 
@@ -152,26 +210,41 @@ parallel stands. For example, `wt switch --create --no-cd --yes hub-experiment`
 creates a branch. Check `wt list` for the actual path and base. Leave autostart
 off until each tree has its archive, dependencies and data.
 
-For each development checkout, run setup and build as above, then use the same
-non-root user for initialization and Compose.
+For each development checkout, prepare the archive, run setup and build,
+then initialize as the same non-root user who runs Compose. Use synthetic
+credentials and data. The following commands also use `jq`.
 
 ```sh
 dist/envalley-hub init .local-data  # once per tree
-make up
 make info json=1
-make down
 ```
 
-The development mount requires the exact name `.local-data`. For a confirmed
-incomplete initialization, stop the owner and move the whole directory aside
-before repeating `dist/envalley-hub init .local-data`.
+If `.result.standPorts` has no Web lease, reserve this tree's ports with
+`sh .devkit/runtime/devkit.sh cli stand reserve .`. While the stand is stopped,
+write its assigned Web origin to the local data directory.
 
-DevKit leases loopback ports for the Hub and Vite. Vite proxies `/api` to that
-tree's Hub. `make up app=web` starts both. The Hub binds `.local-data` at
-`/var/lib/envalley` and Web masks that directory in its workspace. Use synthetic
-development data. `make down` preserves the store and leases. `make down cleanup=1`
-releases ports. Removing a worktree can discard everything inside it, including
-the store.
+```sh
+web_port="$(make info json=1 | jq -er '
+  .result.standPorts[] | select(.service == "web" and .hostIp == "127.0.0.1") | .first
+')" &&
+  printf 'http://localhost:%s\n' "$web_port" > .local-data/web-origin &&
+  make up
+make info json=1
+printf 'Open http://localhost:%s/\n' "$web_port"
+```
+
+Check the actual lease before signing in. Use the printed **Web** URL. Vite
+proxies `/api` with that Host and Origin. The direct Hub port also serves
+public status. `make up app=web` starts both services. The Hub reads one
+origin from its data mount at `/var/lib/envalley/web-origin`. Web masks
+`.local-data` with an empty tmpfs.
+
+`make down` keeps the data and leases. `make down cleanup=1` releases the ports.
+After a lease change, stop this tree and repeat the origin step. Before
+removing a worktree, check for any data you need to keep, including ignored
+files. For an interrupted init, follow [the recovery
+instructions](#start-and-recovery-problems) and keep the development mount
+name `.local-data`.
 
 See the [verification guide](docs/verification.md) for runtime and rebuild
 checks, and the [DevKit workflow](.devkit/runtime/GUIDE.md) for tooling.
