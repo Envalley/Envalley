@@ -56,7 +56,7 @@ async fn stale_password_results_cannot_change_or_create_a_session() {
     hub.shutdown().await.unwrap();
     assert_eq!(
         store
-            .read_stopped()
+            .read_only()
             .query_one("SELECT revision FROM accounts", [], |row| row
                 .get::<_, i64>(0))
             .unwrap(),
@@ -184,7 +184,7 @@ async fn admission_limits_use_sliding_windows_and_restart_cleanly() {
     let hub = store.start();
     Client::new(&hub).login("admin", &store.password).await;
     hub.shutdown().await.unwrap();
-    let db = store.read_stopped();
+    let db = store.read_only();
     let suppressed:i64=db.query_one(
         "SELECT sum(suppressed) FROM access_events WHERE initiator='anonymous' AND reason='invalid_invitation'",[],|r|r.get(0)
     ).unwrap();
@@ -226,7 +226,7 @@ async fn invitation_is_consumed_only_once_and_rechecked_after_computation() {
     assert_eq!(member.get("/me").await["actorId"], account["actorId"]);
     assert_eq!(admin.access(&team).await["revision"], 6);
     hub.shutdown().await.unwrap();
-    let db = store.read_stopped();
+    let db = store.read_only();
     let counts=db.query_one("SELECT (SELECT count(*) FROM accounts),(SELECT count(*) FROM memberships),
         (SELECT count(*) FROM invitations WHERE outcome='accepted'),(SELECT count(*) FROM invitations WHERE outcome IS NULL)",
         [],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?,r.get::<_,i64>(3)?))).unwrap();

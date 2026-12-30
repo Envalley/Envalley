@@ -16,7 +16,7 @@ use crate::{
         Access,
         contract::{self as api, *},
     },
-    security::{self, Purpose},
+    security::Purpose,
 };
 
 #[derive(Clone)]
@@ -251,9 +251,9 @@ impl App {
             Ok(api::Response::SignedIn {
                 snapshot,
                 cookie,
-                expires,
+                expiry,
             }) => {
-                let ttl = (expires - security::now() - 1).clamp(0, 43200);
+                let ttl = expiry.remaining();
                 (
                     [(header::SET_COOKIE, self.set_cookie(&cookie, ttl))],
                     Json(snapshot),
@@ -289,7 +289,7 @@ impl App {
         }
     }
 
-    fn set_cookie(&self, value: &str, ttl: i64) -> String {
+    fn set_cookie(&self, value: &str, ttl: u64) -> String {
         format!(
             "{}={value}; Path=/; Max-Age={ttl}; Secure; HttpOnly; SameSite=Lax",
             self.cookie

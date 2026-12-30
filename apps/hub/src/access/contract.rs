@@ -59,7 +59,7 @@ pub enum Response {
     SignedIn {
         snapshot: Value,
         cookie: String,
-        expires: i64,
+        expiry: super::clock::Expiry,
     },
     SignedOut,
 }

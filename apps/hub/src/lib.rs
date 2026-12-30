@@ -12,6 +12,19 @@ pub mod store;
 #[path = "../tests/support/mod.rs"]
 mod support;
 
+// Only the test executable can stop at these points inside the real transactions.
+#[cfg(test)]
+fn pause_at(stage: &str) {
+    use std::{
+        env,
+        io::{self, Read},
+    };
+    if env::var("HUB_STORE_PAUSE").as_deref() == Ok(stage) {
+        println!("{stage}");
+        io::stdin().read_exact(&mut [0]).unwrap();
+    }
+}
+
 pub use access::Hub;
 pub use server::serve;
 

@@ -14,7 +14,10 @@ use tower::ServiceExt;
 
 mod browser;
 mod credentials;
+mod passwords;
+mod recovery;
 mod spaces;
+mod streams;
 
 const ORIGIN: &str = "http://localhost:9000";
 const CSRF: &str = "x-csrf-token";
@@ -65,9 +68,13 @@ struct Installation {
 
 impl Installation {
     fn new() -> Self {
+        Self::with_login("Admin")
+    }
+
+    fn with_login(login: &str) -> Self {
         let root = tempfile::tempdir().unwrap();
         let password = secret();
-        Store::init(&root.path().join("data"), "Admin", &password).unwrap();
+        Store::init(&root.path().join("data"), login, &password).unwrap();
         Self { root, password }
     }
 
@@ -76,7 +83,7 @@ impl Installation {
         Hub::start(store, ORIGIN).unwrap()
     }
 
-    fn read_stopped(&self) -> Connection {
+    fn read_only(&self) -> Connection {
         Connection::open_with_flags(
             self.root.path().join("data/hub.sqlite3"),
             OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -403,10 +410,6 @@ impl Client {
         }
     }
 }
-
-mod streams;
-
-mod passwords;
 
 pub(super) struct Pause {
     ready: tokio::sync::oneshot::Sender<()>,

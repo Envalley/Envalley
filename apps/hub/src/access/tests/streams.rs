@@ -387,7 +387,7 @@ async fn exclusion_under_backpressure_stops_exact_grants_before_acknowledgement(
     for channel in [fresh, other_link, personal_link] {
         channel.closed().await;
     }
-    let db = store.read_stopped();
+    let db = store.read_only();
     let admin_id = admin_id.as_str().unwrap();
     let actor = actor.as_str().unwrap();
     assert!(
@@ -560,7 +560,7 @@ async fn key_proofs_and_token_revocations_are_registration_specific() {
     }
     second_private.exchange().await;
     hub.shutdown().await.unwrap();
-    assert!(store.read_stopped().prepare(
+    assert!(store.read_only().prepare(
         "SELECT 1 FROM access_events WHERE attempt_id=? AND initiator=? AND credential_kind='ssh_key' AND credential_id=? AND action='open'"
     ).unwrap().exists(params![attempt,field(&actor,"actorId"),id(&registration)]).unwrap());
 }
@@ -601,7 +601,7 @@ async fn cleanup_survives_full_queues_and_lost_replies_without_another_request()
     let user = Client::new(&hub).login("admin", &store.password).await;
     let team = user.team("Team").await;
     let target = object(&hub, &team).await;
-    let db = store.read_stopped();
+    let db = store.read_only();
     for generation in 1..=2 {
         let mut tickets = Vec::new();
         for _ in 0..128 {

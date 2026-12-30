@@ -274,13 +274,13 @@ impl Owner {
                         identity:Identity{
                             actor:version.actor, method:Method::Session, credential:id(), scope:None,
                         },
-                        login:version.login, admin, csrf:security::secret(), expiry:Expiry::new(now),
+                        login:version.login, admin, csrf:security::secret(), expiry:Expiry::new(&owner.clock),
                     };
                     session.identity.identify(event);
                     let snapshot=session.snapshot()?;
-                    let expires=session.expiry.utc;
+                    let expiry=session.expiry.clone();
                     established=Some((digest,session));
-                    Ok(Response::SignedIn{snapshot,cookie,expires})
+                    Ok(Response::SignedIn{snapshot,cookie,expiry})
                 }
                 Proof::Login(None)=>Err(INVALID_CREDENTIALS),
                 Proof::Change(version)=>{

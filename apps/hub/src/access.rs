@@ -140,10 +140,18 @@ impl Owner {
             let changed =
                 tx.transaction_state(Some(rusqlite::MAIN_DB))? == rusqlite::TransactionState::Write;
             self.record(&event)?;
+            #[cfg(test)]
+            if changed {
+                crate::pause_at("Before commit");
+            }
             if tx.commit().is_err() {
                 audit_failure();
                 uncertain = changed;
                 return Err(UNAVAILABLE);
+            }
+            #[cfg(test)]
+            if changed {
+                crate::pause_at("Committed");
             }
             Ok(result)
         })();

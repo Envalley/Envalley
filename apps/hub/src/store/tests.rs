@@ -1,9 +1,4 @@
-use std::{
-    env, fs,
-    io::{self, Read},
-    os::unix::process::ExitStatusExt,
-    process::Command,
-};
+use std::{env, fs, os::unix::process::ExitStatusExt, process::Command};
 
 use rustix::process::Signal;
 use tempfile::tempdir;
@@ -45,14 +40,6 @@ fn actual_sqlite_settings_and_write_availability() {
     // A lifetime write transaction would prevent this independent writer.
     let other = connect(&dir.join(DATABASE), OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
     other.execute_batch("BEGIN IMMEDIATE; ROLLBACK;").unwrap();
-}
-
-// Only the test executable can stop at these points inside the real transactions.
-pub(super) fn pause(stage: &str) {
-    if env::var("HUB_STORE_PAUSE").as_deref() == Ok(stage) {
-        println!("{stage}");
-        io::stdin().read_exact(&mut [0]).unwrap();
-    }
 }
 
 fn interrupt(root: &Path, command: &str, stage: &str) {

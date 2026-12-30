@@ -172,11 +172,11 @@ fn credentials(login: &str, password: &str) -> Result<(String, String)> {
 
 fn commit(tx: Transaction<'_>) -> Result<()> {
     #[cfg(test)]
-    tests::pause("Before commit");
+    crate::pause_at("Before commit");
     tx.commit()
         .context("Cannot confirm commit. Run inspect before retrying")?;
     #[cfg(test)]
-    tests::pause("Committed");
+    crate::pause_at("Committed");
     Ok(())
 }
 

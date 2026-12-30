@@ -41,22 +41,35 @@ impl Clock {
 pub(super) const LIFETIME: u64 = 12 * 60 * 60;
 
 #[derive(Clone)]
-pub(super) struct Expiry {
-    pub utc: i64,
+pub(crate) struct Expiry {
+    clock: Clock,
+    pub(super) utc: i64,
     boot: Duration,
     ended: Arc<AtomicBool>,
 }
 
 impl Expiry {
-    pub fn new(start: Time) -> Self {
+    pub(super) fn new(clock: &Clock) -> Self {
+        let start = clock.read();
         Self {
+            clock: clock.clone(),
             utc: start.utc + LIFETIME as i64,
             boot: start.boot + Duration::from_secs(LIFETIME),
             ended: Arc::default(),
         }
     }
 
-    pub fn expired(&self, now: Time) -> bool {
+    // A delayed response must not grant the cookie another full lifetime.
+    pub(crate) fn remaining(&self) -> u64 {
+        let now = self.clock.read();
+        if self.expired(now) {
+            return 0;
+        }
+        let wall = (self.utc - now.utc - 1) as u64;
+        wall.min((self.boot - now.boot).as_secs())
+    }
+
+    pub(super) fn expired(&self, now: Time) -> bool {
         if now.utc >= self.utc || now.boot >= self.boot {
             self.ended.store(true, Ordering::Release);
         }

@@ -49,7 +49,7 @@ impl Installation {
         };
         let anchor = create_file(&owner, ANCHOR)?;
         #[cfg(test)]
-        super::tests::pause("Created anchor");
+        crate::pause_at("Created anchor");
         serde_json::to_writer(&anchor, &record)?;
         anchor.sync_all().context("Cannot sync installation.json")?;
         ensure!(

@@ -75,7 +75,7 @@ async fn invitations_reserve_one_login_and_can_be_canceled_or_used_only_once() {
     assert_eq!(after["members"].as_array().unwrap().len(), 2);
     hub.shutdown().await.unwrap();
 
-    let db = store.read_stopped();
+    let db = store.read_only();
     for (record, outcome) in [(&canceled, "cancelled"), (&current, "accepted")] {
         let matches: bool = db
             .query_one(
@@ -262,7 +262,7 @@ async fn membership_and_tokens_are_bound_to_the_exact_space_and_grant_across_res
 
     // The failed stale requests left no third membership or token.
     {
-        let db = store.read_stopped();
+        let db = store.read_only();
         for (table, old, current) in [
             (
                 "memberships",
@@ -393,5 +393,62 @@ async fn the_last_member_can_leave_without_stranding_management_or_automation() 
     assert!(next["actorId"] != actor_id && id(&next) != id(&machine));
     admin.call("DELETE", &remove, Value::Null, 404).await;
     visitor.bearer(field(&next, "token")).get(&path).await;
+    hub.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn the_web_access_fixture_matches_a_real_team() {
+    let store = Installation::with_login("north");
+    let (hub, time) = store.timed();
+    time.0.lock().unwrap().utc = 1_893_456_000; // 2030-01-01T00:00:00Z
+    let visitor = Client::new(&hub);
+    let north = visitor.login("north", &store.password).await;
+    let first = north.team("First").await;
+    let invitation = north.invite(&first, "south", 1).await;
+    visitor
+        .create(
+            "/invitations/accept",
+            json!({
+                "token":invite_code(&invitation), "password":secret()
+            }),
+        )
+        .await;
+    let team = north.team("Second").await;
+    let person = north.get("/me").await;
+    let space = north.get(&format!("/spaces/{team}")).await;
+    let south = north
+        .create(
+            &format!("/admin/spaces/{team}/members"),
+            json!({"login":"south", "revision":1}),
+        )
+        .await;
+    let east = north.invite(&team, "east", 2).await;
+    time.advance(3600, 3600);
+    let build = north
+        .create(
+            &format!("/admin/spaces/{team}/automations"),
+            json!({"name":"Build", "revision":3}),
+        )
+        .await;
+
+    // Replace only generated IDs, using the independent responses that issued them.
+    let mut expected: Value =
+        serde_json::from_str(include_str!("../../../../../fixtures/access.json")).unwrap();
+    expected["members"][0]["actorId"] = person["actorId"].clone();
+    expected["members"][0]["membershipId"] = space["membershipId"].clone();
+    for key in ["actorId", "membershipId"] {
+        expected["members"][1][key] = south[key].clone();
+    }
+    expected["invitations"][0]["id"] = east["id"].clone();
+    for key in ["id", "actorId"] {
+        expected["automations"][0][key] = build[key].clone();
+    }
+    expected["automations"][0]["spaceId"] = team.clone().into();
+    let mut actual = north.access(&team).await;
+    actual["members"]
+        .as_array_mut()
+        .unwrap()
+        .sort_by(|a, b| field(a, "login").cmp(field(b, "login")));
+    assert!(actual == expected);
     hub.shutdown().await.unwrap();
 }
