@@ -51,7 +51,7 @@ it('rejects a signIn SessionSnapshot whose storeId does not match the expected s
       }),
     ),
   );
-  await expect(signIn('north', 'example password', example.storeId)).rejects.toThrow(
-    'Unexpected Hub session',
-  );
+  await expect(
+    signIn('north', 'example password', example.storeId).then(() => undefined),
+  ).rejects.toThrow('Unexpected Hub session');
 });

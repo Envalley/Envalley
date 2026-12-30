@@ -1050,58 +1050,89 @@ it.each(['account_exists', 'login_reserved', 'stale_access'])(
     expect(calls.filter(({ route }) => route === 'GET ' + managed + '/access')).toHaveLength(2);
   },
 );
-it.each(['Web Locks', 'site storage', 'site storage getItem'] as const)(
-  'blocks access when %s is unavailable',
-  async (feature) => {
-    const label = feature === 'Web Locks' ? 'Web Locks' : 'site storage';
-    const locks = navigator.locks;
-    for (const scenario of ['plain', 'invited', 'hashchange', 'background-invited'] as const) {
-      cleanup();
-      Object.defineProperty(navigator, 'locks', { value: locks, configurable: true });
-      const hidden = visibilityChange();
-      const calls = serve();
-      if (feature === 'Web Locks') {
-        Reflect.deleteProperty(navigator, 'locks');
-      } else if (feature === 'site storage') {
-        vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
-          throw new DOMException('Denied');
-        });
-      } else {
-        vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
-          throw new DOMException('Denied');
-        });
-      }
-      if (scenario === 'background-invited') {
-        hidden(true);
-      }
-      if (scenario === 'invited' || scenario === 'background-invited') {
-        history.replaceState(null, '', '/#invite=' + secret);
-      }
-      const client = page();
-      await vi.waitFor(() => expect(calls.map(({ route }) => route)).toEqual(['GET /status']));
-      if (scenario === 'background-invited') {
-        if (feature !== 'site storage') {
-          await screen.findAllByText(/open the invitation link again/);
-        }
-        hidden(false);
-      }
-      await screen.findAllByText(new RegExp(label));
-      if (scenario === 'plain') {
-        expect(screen.queryByText(/open the invitation link again/)).toBeNull();
-      } else if (scenario === 'hashchange') {
-        expect(screen.queryByText(/open the invitation link again/)).toBeNull();
-        act(() => client.openInvitation(secret));
-        await screen.findAllByText(/open the invitation link again/);
-      } else {
-        await screen.findAllByText(/open the invitation link again/);
-      }
-      expect(calls.map(({ route }) => route)).toEqual(['GET /status']);
-      expect(screen.queryByText(admin.actorId)).toBeNull();
-      vi.restoreAllMocks();
-    }
+it.each([
+  'Web Locks',
+  'Web Locks SecurityError',
+  'site storage',
+  'site storage existing marker',
+  'site storage getItem',
+] as const)('blocks access when %s is unavailable', async (feature) => {
+  const label = feature.startsWith('Web Locks') ? 'Web Locks' : 'site storage';
+  const locks = navigator.locks;
+  for (const scenario of ['plain', 'invited', 'hashchange', 'background-invited'] as const) {
+    cleanup();
+    localStorage.clear();
     Object.defineProperty(navigator, 'locks', { value: locks, configurable: true });
-  },
-);
+    const hidden = visibilityChange();
+    const calls = serve();
+    const getItemSpy = vi.spyOn(Storage.prototype, 'getItem');
+    if (feature === 'site storage existing marker') {
+      localStorage.setItem(marker, 'existing-generation');
+    }
+    if (feature === 'Web Locks') {
+      Reflect.deleteProperty(navigator, 'locks');
+    } else if (feature === 'Web Locks SecurityError') {
+      Object.defineProperty(navigator, 'locks', {
+        configurable: true,
+        value: {
+          request: () => Promise.reject(new DOMException('Denied', 'SecurityError')),
+        },
+      });
+    } else if (feature === 'site storage' || feature === 'site storage existing marker') {
+      vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+        throw new DOMException('Denied');
+      });
+    } else {
+      getItemSpy.mockImplementation(() => {
+        throw new DOMException('Denied');
+      });
+    }
+    if (scenario === 'background-invited') {
+      hidden(true);
+    }
+    if (scenario === 'invited' || scenario === 'background-invited') {
+      history.replaceState(null, '', '/#invite=' + secret);
+    }
+    const client = page();
+    await vi.waitFor(() => expect(calls.map(({ route }) => route)).toEqual(['GET /status']));
+    if (scenario === 'background-invited') {
+      if (feature === 'Web Locks' || feature === 'site storage getItem') {
+        await screen.findAllByText(/open the invitation link again/);
+      } else {
+        // Wait until Client.connect() runs recheck() while hidden (3rd getItem: ClientApp + connect + recheck).
+        await vi.waitFor(() =>
+          expect(
+            getItemSpy.mock.calls.filter(([key]) => key === marker).length,
+          ).toBeGreaterThanOrEqual(3),
+        );
+      }
+      hidden(false);
+    }
+    await screen.findAllByText(new RegExp(label));
+    expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
+    if (scenario === 'plain') {
+      expect(screen.queryByText(/open the invitation link again/)).toBeNull();
+    } else if (scenario === 'hashchange') {
+      expect(screen.queryByText(/open the invitation link again/)).toBeNull();
+      const unwatch = watchInvitations(client);
+      history.replaceState(null, '', '/#invite=' + secret);
+      act(() => {
+        window.dispatchEvent(new HashChangeEvent('hashchange'));
+      });
+      unwatch();
+      await screen.findAllByText(/open the invitation link again/);
+    } else {
+      await screen.findAllByText(/open the invitation link again/);
+    }
+    hidden(true);
+    hidden(false);
+    await screen.findAllByText(new RegExp(label));
+    expect(calls.map(({ route }) => route)).toEqual(['GET /status']);
+    expect(screen.queryByText(admin.actorId)).toBeNull();
+    vi.restoreAllMocks();
+  }
+  Object.defineProperty(navigator, 'locks', { value: locks, configurable: true });
+});
 
 it('cancels the previous space read and never replaces an account with its late result', async () => {
   const pending = Promise.withResolvers<Response>();
@@ -4589,6 +4620,9 @@ it('detects Hub switch during cold start with or without localStorage change, an
   serve((route) => {
     if (route === 'GET /status') {
       altStatus += 1;
+      if (altStatus > 2) {
+        return unavailable();
+      }
       return Response.json(altStatus % 2 === 1 ? status : hubB);
     }
     if (route === 'GET /session') {
@@ -4607,10 +4641,12 @@ it('detects Hub switch during cold start with or without localStorage change, an
   expect(altSpaces).toBe(2);
   expect(screen.queryByRole('button', { name: 'Sign out' })).toBeNull();
 
-  // 6. Store switch detected during update() reveal-check hides Hub A dashboard immediately before checkStore publishes Hub B or second GET /session resolves.
+  // 6. Store switch detected during update() reveal-check hides Hub A dashboard immediately before GET /status or second GET /session resolves.
   cleanup();
+  const holdSwitchStatus = Promise.withResolvers<Response>();
   const holdSwitchSession = Promise.withResolvers<Response>();
   let createdToken = false;
+  let statusHeld = false;
   let revealChecks = 0;
   const switchCalls = serve((route) => {
     if (route === 'POST /me/tokens') {
@@ -4621,7 +4657,8 @@ it('detects Hub switch during cold start with or without localStorage change, an
       return Response.json({ items: createdToken ? [token] : [] });
     }
     if (createdToken && route === 'GET /status') {
-      return Response.json(hubB);
+      statusHeld = true;
+      return holdSwitchStatus.promise;
     }
     if (createdToken && route === 'GET /session') {
       revealChecks += 1;
@@ -4632,6 +4669,11 @@ it('detects Hub switch during cold start with or without localStorage change, an
   await screen.findByText(admin.actorId);
   input('Token name', token.name);
   click('Create token');
+  await vi.waitFor(() => expect(statusHeld).toBe(true));
+  expect(screen.queryByText(admin.actorId)).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Sign out' })).toBeNull();
+  expectSecretHidden(secret);
+  holdSwitchStatus.resolve(Response.json(hubB));
   await vi.waitFor(() => expect(revealChecks).toBe(2));
   expect(screen.getByText(hubB.storeId)).toBeDefined();
   expect(screen.queryByText(admin.actorId)).toBeNull();
@@ -4643,21 +4685,129 @@ it('detects Hub switch during cold start with or without localStorage change, an
   expect(switchCalls.filter(({ route }) => route === 'POST /me/tokens')).toHaveLength(1);
 });
 
-it('still sends DELETE /session and reports the real outcome when localStorage.setItem fails mid-session', async () => {
-  for (const outcome of ['204', '503', '401'] as const) {
+it('still sends DELETE /session, invalidates sibling windows, checks Hub switch on 401, and preserves outcomes when localStorage fails mid-session', async () => {
+  const hubB = { storeId: 'e'.repeat(32), runId: 'f'.repeat(32) };
+
+  // 1. Two visible windows: setItem throws QuotaExceededError while removeItem works -> sibling secret is hidden and copy() fails.
+  const copy = vi.fn<() => Promise<void>>().mockResolvedValue(undefined);
+  Object.defineProperty(navigator, 'clipboard', {
+    value: { writeText: copy },
+    configurable: true,
+  });
+  let issuedToken = false;
+  let signedOut = false;
+  const twoWindowCalls = serve((route) => {
+    if (route === 'POST /me/tokens') {
+      issuedToken = true;
+      return issued({ ...token, token: secret });
+    }
+    if (route === 'GET /me/tokens') {
+      return Response.json({ items: issuedToken ? [token] : [] });
+    }
+    if (route === 'DELETE /session') {
+      signedOut = true;
+      return ok();
+    }
+  });
+  const first = page();
+  await screen.findByText(admin.actorId);
+  input('Token name', token.name);
+  click('Create token');
+  await expectSecretVisible(secret);
+  const revealed = first.snapshot();
+  if (revealed.kind !== 'dashboard' || !revealed.secret) {
+    throw new Error('Expected revealed secret in first window');
+  }
+  const passive = open();
+  const second = open();
+  await vi.waitFor(() =>
+    expect([passive.snapshot().kind, second.snapshot().kind]).toEqual(['dashboard', 'dashboard']),
+  );
+  vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+    throw new DOMException('QuotaExceededError');
+  });
+  act(() => second.changeCookie({ kind: 'logout' }));
+  await vi.waitFor(() =>
+    expect(second.snapshot()).toEqual({
+      kind: 'problem',
+      message: 'Signed out. Allow site storage in your browser and reload this page.',
+      retry: false,
+      canSignOut: false,
+    }),
+  );
+  expect(signedOut).toBe(true);
+  expect(localStorage.getItem(marker)).toBeNull();
+  const deleteCall = twoWindowCalls.find(({ route }) => route === 'DELETE /session');
+  expect(header(deleteCall?.init, 'X-CSRF-Token') === admin.csrfToken).toBe(true);
+  // Active copy guard rejects immediately even before the cross-tab storage event fires.
+  await expect(first.copy(revealed.secret)).rejects.toThrow('Access changed');
+  expect(copy).not.toHaveBeenCalled();
+  expectSecretHidden(secret);
+  // Passive sibling window clears its dashboard on the storage event from removeItem.
+  expect(passive.snapshot().kind).toBe('dashboard');
+  act(() => {
+    window.dispatchEvent(new StorageEvent('storage', { key: marker }));
+  });
+  await vi.waitFor(() =>
+    expect(passive.snapshot()).toEqual({
+      kind: 'problem',
+      message: 'Allow site storage in your browser and reload this page.',
+      retry: false,
+      canSignOut: false,
+    }),
+  );
+  vi.restoreAllMocks();
+  for (const close of stop.splice(0)) {
+    close();
+  }
+
+  // 2. Complete storage failure (setItem + removeItem both throw) warns to close other open windows on 204 and 503.
+  for (const outcome of ['204', '503'] as const) {
     cleanup();
-    let signedOut = false;
-    const calls = serve((route, init) => {
+    localStorage.clear();
+    const calls = serve((route) => {
       if (route === 'DELETE /session') {
-        expect(header(init, 'X-CSRF-Token') === admin.csrfToken).toBe(true);
-        if (outcome === '503') {
+        return outcome === '503' ? unavailable() : ok();
+      }
+    });
+    page();
+    await screen.findByText(admin.actorId);
+    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new DOMException('Denied');
+    });
+    vi.spyOn(Storage.prototype, 'removeItem').mockImplementation(() => {
+      throw new DOMException('Denied');
+    });
+    click('Sign out');
+    const expectedMessage =
+      outcome === '204'
+        ? 'Signed out. Close any other open windows for this address. Allow site storage in your browser and reload this page.'
+        : 'Could not confirm sign-out. Check your session or sign out again. Close any other open windows for this address. Allow site storage in your browser and reload this page.';
+    await screen.findByText(expectedMessage);
+    const del = calls.find(({ route }) => route === 'DELETE /session');
+    expect(header(del?.init, 'X-CSRF-Token') === admin.csrfToken).toBe(true);
+    expect(screen.queryByText(admin.actorId)).toBeNull();
+    vi.restoreAllMocks();
+  }
+
+  // 3. DELETE /session 401 under storage failure checks GET /status (same Hub, replaced Hub B, or 503).
+  for (const mode of ['same-hub', 'replaced-hub', 'status-503'] as const) {
+    cleanup();
+    localStorage.clear();
+    let deleteSent = false;
+    const calls = serve((route) => {
+      if (route === 'DELETE /session') {
+        deleteSent = true;
+        return unverified();
+      }
+      if (deleteSent && route === 'GET /status') {
+        if (mode === 'replaced-hub') {
+          return Response.json(hubB);
+        }
+        if (mode === 'status-503') {
           return unavailable();
         }
-        if (outcome === '401') {
-          return unverified();
-        }
-        signedOut = true;
-        return ok();
+        return Response.json(status);
       }
     });
     page();
@@ -4666,35 +4816,123 @@ it('still sends DELETE /session and reports the real outcome when localStorage.s
       throw new DOMException('QuotaExceededError');
     });
     click('Sign out');
-    await screen.findAllByText(
-      outcome === '204'
-        ? /Signed out\. Allow site storage/
-        : outcome === '401'
-          ? /There is no active session\. Allow site storage/
-          : /Could not confirm sign-out\..*Allow site storage/,
-    );
-    expect(calls.filter(({ route }) => route === 'DELETE /session')).toHaveLength(1);
-    expect(signedOut).toBe(outcome === '204');
-    expect(screen.queryByText(admin.actorId)).toBeNull();
+    const expectedMessage =
+      mode === 'same-hub'
+        ? 'There is no active session. Allow site storage in your browser and reload this page.'
+        : mode === 'replaced-hub'
+          ? 'This address now serves a different Hub. Check the Store ID before continuing. Allow site storage in your browser and reload this page.'
+          : 'Could not confirm sign-out. Check your session or sign out again. Allow site storage in your browser and reload this page.';
+    await screen.findByText(expectedMessage);
+    if (mode === 'replaced-hub') {
+      expect(screen.getByText(hubB.storeId)).toBeDefined();
+      expect(screen.queryByText(/There is no active session/)).toBeNull();
+    }
+    const del = calls.find(({ route }) => route === 'DELETE /session');
+    expect(header(del?.init, 'X-CSRF-Token') === admin.csrfToken).toBe(true);
+    vi.restoreAllMocks();
+  }
+
+  // 4. Late getItem failure after DELETE /session or PUT /me/password is already in flight preserves exact outcome and concurrent hashchange invitation guidance.
+  for (const kind of [
+    'logout-204',
+    'logout-503',
+    'logout-204-invited',
+    'password-204',
+    'password-503',
+  ] as const) {
+    cleanup();
+    localStorage.clear();
+    const reply = Promise.withResolvers<Response>();
+    let sent = false;
+    serve((route) => {
+      if (route === 'DELETE /session' || route === 'PUT /me/password') {
+        sent = true;
+        return reply.promise;
+      }
+    });
+    const client = page();
+    await screen.findByText(admin.actorId);
+    act(() => {
+      if (kind.startsWith('password')) {
+        client.changeCookie({
+          kind: 'password',
+          currentPassword: password,
+          newPassword: password + '2',
+        });
+      } else {
+        client.changeCookie({ kind: 'logout' });
+      }
+    });
+    await vi.waitFor(() => expect(sent).toBe(true));
+    vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
+      throw new DOMException('SecurityError');
+    });
+    if (kind === 'logout-204-invited') {
+      const unwatch = watchInvitations(client);
+      history.replaceState(null, '', '/#invite=' + secret);
+      act(() => {
+        window.dispatchEvent(new HashChangeEvent('hashchange'));
+      });
+      unwatch();
+      await screen.findByText(
+        'Allow site storage in your browser, then open the invitation link again.',
+      );
+    }
+    reply.resolve(kind.endsWith('503') ? unavailable() : ok());
+    const expectedMessage =
+      kind === 'logout-204'
+        ? 'Signed out. Allow site storage in your browser and reload this page.'
+        : kind === 'logout-503'
+          ? 'Could not confirm sign-out. Check your session or sign out again. Allow site storage in your browser and reload this page.'
+          : kind === 'logout-204-invited'
+            ? 'Signed out. Allow site storage in your browser, then open the invitation link again.'
+            : kind === 'password-204'
+              ? 'Password changed. Sign in again. Allow site storage in your browser and reload this page.'
+              : 'The password change could not be confirmed. Sign out if needed and try signing in with the new password. If you cannot sign in, contact the local operator. Allow site storage in your browser and reload this page.';
+    await screen.findByText(expectedMessage);
     vi.restoreAllMocks();
   }
 });
 
-it('does not install a session or schedule expiry timers after disconnecting during readSession', async () => {
-  vi.useFakeTimers();
-  const pending = Promise.withResolvers<Response>();
-  const calls = serve((route) => (route === 'GET /session' ? pending.promise : undefined));
-  const client = new Client(null);
-  const disconnect = client.connect(status, vi.fn(), sessionMarker());
-  await vi.advanceTimersByTimeAsync(0);
-  expect(calls.map(({ route }) => route)).toEqual(['GET /session']);
-  const ending = { ...admin, expiresAt: new Date(serverStart + 900).toISOString() };
-  pending.resolve(snapshot(ending, new Date(serverStart)));
-  // Yield until GET /session's JSON body resolves, then disconnect during readSession's return hop.
-  await Promise.resolve();
-  await Promise.resolve();
-  disconnect();
-  await vi.advanceTimersByTimeAsync(5000);
-  expect(client.snapshot().kind).toBe('waiting');
-  expect(calls.map(({ route }) => route)).toEqual(['GET /session']);
+it('does not install a session or schedule expiry timers after disconnecting during readSession return hop', async () => {
+  for (const mode of ['normal', 'last-second'] as const) {
+    vi.useFakeTimers();
+    localStorage.clear();
+    const pending = Promise.withResolvers<Response>();
+    const calls = serve((route) => (route === 'GET /session' ? pending.promise : undefined));
+    const client = new Client(null);
+    const disconnect = client.connect(status, vi.fn(), sessionMarker());
+    await vi.advanceTimersByTimeAsync(0);
+    expect(calls.map(({ route }) => route)).toEqual(['GET /session']);
+
+    // Intercept readSession()'s synchronous this.current(signal) check right before
+    // `return { ok: true, session }`, and disconnect in the microtask strictly before
+    // recheck() resumes after `await this.readSession(signal)`.
+    let disconnected = false;
+    const spy = vi.spyOn(Storage.prototype, 'getItem').mockImplementation(function (
+      this: Storage,
+      key: string,
+    ) {
+      spy.mockRestore();
+      queueMicrotask(() => {
+        disconnected = true;
+        disconnect();
+      });
+      return this.getItem(key);
+    });
+
+    const body =
+      mode === 'last-second'
+        ? { ...admin, expiresAt: new Date(serverStart + 900).toISOString() }
+        : { ...admin, expiresAt: new Date(serverStart + 60_000).toISOString() };
+    pending.resolve(snapshot(body, new Date(serverStart)));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(disconnected).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(client.snapshot().kind).toBe('waiting');
+    expect(calls.map(({ route }) => route)).toEqual(['GET /session']);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(calls.map(({ route }) => route)).toEqual(['GET /session']);
+    vi.useRealTimers();
+  }
 });

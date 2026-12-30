@@ -341,6 +341,15 @@ export class Client {
     );
   }
 
+  private locksBlocked(invited = this.invitation !== null) {
+    this.problem(
+      invited
+        ? 'Use a browser with Web Locks on HTTPS or localhost, then open the invitation link again.'
+        : 'Use a browser with Web Locks on HTTPS or localhost.',
+      false,
+    );
+  }
+
   private current(signal: AbortSignal) {
     if (signal.aborted || !this.connection) {
       return false;
@@ -355,19 +364,6 @@ export class Client {
     }
     this.recheck({ notice: this.generation === null ? null : changed });
     return false;
-  }
-
-  private sameContext(
-    connection: NonNullable<Client['connection']>,
-    storeId: string,
-    generation: string | null,
-  ) {
-    return (
-      this.connection === connection &&
-      connection.status.storeId === storeId &&
-      this.generation === generation &&
-      this.current(this.active.signal)
-    );
   }
 
   connect(
@@ -429,11 +425,23 @@ export class Client {
   }
 
   private async locked(signal: AbortSignal, work: () => Promise<void>) {
-    await navigator.locks.request(sessionKey, { signal }, async () => {
-      if (this.current(signal)) {
-        await work();
+    let entered = false;
+    try {
+      await navigator.locks.request(sessionKey, { signal }, async () => {
+        entered = true;
+        if (this.current(signal)) {
+          await work();
+        }
+      });
+    } catch (error) {
+      if (!entered && error instanceof DOMException && error.name === 'SecurityError') {
+        if (!signal.aborted && this.connection) {
+          this.locksBlocked();
+        }
+        return;
       }
-    });
+      throw error;
+    }
   }
 
   // Verify the identity shown to the user before sending guest credentials.
@@ -519,12 +527,7 @@ export class Client {
     const invited = (invitation !== undefined ? invitation : this.invitation) !== null;
     try {
       if (!navigator.locks || !crypto.randomUUID) {
-        this.problem(
-          invited
-            ? 'Use a browser with Web Locks on HTTPS or localhost, then open the invitation link again.'
-            : 'Use a browser with Web Locks on HTTPS or localhost.',
-          false,
-        );
+        this.locksBlocked(invited);
         return;
       }
       const marker = localStorage.getItem(sessionKey);
@@ -550,8 +553,17 @@ export class Client {
       return;
     }
     this.locked(signal, async () => {
-      if (this.generation === null && !this.rotate()) {
-        return;
+      if (this.generation === null) {
+        if (!this.rotate()) {
+          return;
+        }
+      } else {
+        try {
+          localStorage.setItem(sessionKey, this.generation);
+        } catch {
+          this.storageBlocked();
+          return;
+        }
       }
       if (!initial && (!(await this.checkStore(signal)) || !this.current(signal))) {
         return;
@@ -721,23 +733,55 @@ export class Client {
         }
       }
       let rotated = false;
+      let invalidated = false;
       let storageFailed = false;
-      if (action.kind === 'logout') {
+      const advanceLogout = (expectedMarker: string | null) => {
         try {
           const marker = localStorage.getItem(sessionKey);
-          if (verifiedSession && beforeGeneration === marker) {
+          if (marker !== expectedMarker) {
+            this.generation = marker;
+            return false;
+          }
+          try {
             const next = crypto.randomUUID();
             localStorage.setItem(sessionKey, next);
             this.generation = next;
             rotated = true;
-          } else {
-            this.generation = marker;
+            invalidated = true;
+            return true;
+          } catch {
+            storageFailed = true;
+            if (marker !== null) {
+              try {
+                localStorage.removeItem(sessionKey);
+                this.generation = null;
+                invalidated = true;
+              } catch {
+                // Other windows could not be notified; warn in the terminal message.
+              }
+            }
+            return false;
           }
         } catch {
           storageFailed = true;
+          return false;
+        }
+      };
+      if (action.kind === 'logout') {
+        if (verifiedSession) {
+          advanceLogout(beforeGeneration);
+        } else {
+          try {
+            this.generation = localStorage.getItem(sessionKey);
+          } catch {
+            storageFailed = true;
+          }
         }
       } else if (!this.rotate()) {
         return;
+      } else {
+        rotated = true;
+        invalidated = true;
       }
       // Never pass the view's cancellation signal to a cookie writer. The
       // lock outlives the component and covers delivery of Set-Cookie.
@@ -756,22 +800,41 @@ export class Client {
         ) {
           return;
         }
-        try {
-          if (localStorage.getItem(sessionKey) !== generation) {
-            return;
-          }
-          const next = crypto.randomUUID();
-          localStorage.setItem(sessionKey, next);
-          this.generation = next;
-          generation = next;
-          rotated = true;
-        } catch {
-          storageFailed = true;
+        if (advanceLogout(generation)) {
+          generation = this.generation;
         }
       };
-      const storageLogoutMessage = (prefix: string) => {
-        if (this.connection === connection && connection.status.storeId === storeId) {
-          this.problem(prefix + ' Allow site storage in your browser and reload this page.', false);
+      const contextState = (): 'same' | 'other' | 'storage' => {
+        if (
+          this.connection !== connection ||
+          connection.status.storeId !== storeId ||
+          this.generation !== generation
+        ) {
+          return 'other';
+        }
+        try {
+          return localStorage.getItem(sessionKey) === generation ? 'same' : 'other';
+        } catch {
+          return 'storage';
+        }
+      };
+      const storageOutcome = (prefix: string, warnOtherWindows = false, allowReplaced = false) => {
+        if (
+          this.connection === connection &&
+          (allowReplaced || connection.status.storeId === storeId)
+        ) {
+          const invited =
+            this.invitation !== null ||
+            (this.view.kind === 'problem' &&
+              !this.view.retry &&
+              this.view.message.includes('open the invitation link again'));
+          const closeOthers = warnOtherWindows
+            ? ' Close any other open windows for this address.'
+            : '';
+          const reload = invited
+            ? ' Allow site storage in your browser, then open the invitation link again.'
+            : ' Allow site storage in your browser and reload this page.';
+          this.problem(prefix + closeOthers + reload, false);
         }
       };
       try {
@@ -780,7 +843,12 @@ export class Client {
           issued = await hub.signIn(action.login, action.password, storeId);
           // Hiding the view cannot cancel Set-Cookie. Preserve sign-out
           // under this lock, even if a new view is waiting to verify it.
-          if (this.sameContext(connection, storeId, generation)) {
+          const state = contextState();
+          if (state === 'storage') {
+            storageOutcome(fallback);
+            return;
+          }
+          if (state === 'same') {
             this.session = issued;
             this.loginRunId = runId;
             this.staleSession = false;
@@ -790,10 +858,6 @@ export class Client {
             fallback = 'Could not confirm sign-out. Check your session or sign out again.';
             await hub.signOut(expected);
             rotateLogout();
-            if (storageFailed) {
-              storageLogoutMessage('Signed out.');
-              return;
-            }
             notice = success('Signed out.');
           } else {
             fallback = lostPassword;
@@ -801,11 +865,19 @@ export class Client {
             await hub.changePassword(expected, action.currentPassword, action.newPassword);
             notice = success('Password changed. Sign in again.');
           }
-          if (this.sameContext(connection, storeId, generation)) {
+          const state = storageFailed ? 'storage' : contextState();
+          if (state === 'storage') {
+            storageOutcome(notice.text, action.kind === 'logout' && !invalidated);
+            return;
+          }
+          if (state === 'same') {
             this.session = null;
             this.pending = { kind: 'settled', notice, scope: 'session' };
-          }
-          if (this.current(signal)) {
+            if (!signal.aborted && this.connection) {
+              this.pending = null;
+              this.install(null, notice);
+            }
+          } else if (this.current(signal)) {
             this.pending = null;
             this.install(null, notice);
           }
@@ -815,15 +887,39 @@ export class Client {
         if (error instanceof hub.HubError && error.status < 500) {
           const sessionStale = hub.stale(error) && action.kind !== 'login';
           const explained = sessionStale ? changed : explain(error, fallback);
-          if (action.kind === 'logout' && storageFailed) {
-            storageLogoutMessage(
-              error.status === 401 && error.code === 'unauthenticated'
-                ? 'There is no active session.'
-                : explained.text,
-            );
+          const state = storageFailed ? 'storage' : contextState();
+          if (state === 'storage') {
+            if (action.kind === 'logout' && sessionStale) {
+              try {
+                const next = await hub.getStatus(AbortSignal.timeout(5000));
+                if (this.connection !== connection || connection.status.storeId !== storeId) {
+                  return;
+                }
+                if (
+                  next.runId !== connection.status.runId ||
+                  next.storeId !== connection.status.storeId
+                ) {
+                  connection.status = next;
+                  connection.publish(next);
+                }
+                if (next.storeId !== storeId) {
+                  storageOutcome(switched.text, false, true);
+                  return;
+                }
+                storageOutcome(
+                  error.status === 401 && error.code === 'unauthenticated'
+                    ? 'There is no active session.'
+                    : explained.text,
+                );
+              } catch {
+                storageOutcome(fallback);
+              }
+              return;
+            }
+            storageOutcome(explained.text);
             return;
           }
-          if (this.sameContext(connection, storeId, generation)) {
+          if (state === 'same') {
             if (sessionStale) {
               this.staleSession = true;
             }
@@ -868,15 +964,13 @@ export class Client {
         } else {
           if (action.kind === 'logout') {
             rotateLogout();
-            if (storageFailed) {
-              storageLogoutMessage(fallback);
-              return;
-            }
           }
-          if (
-            (action.kind === 'logout' || action.kind === 'login') &&
-            this.sameContext(connection, storeId, generation)
-          ) {
+          const state = storageFailed ? 'storage' : contextState();
+          if (state === 'storage') {
+            storageOutcome(fallback, action.kind === 'logout' && !invalidated);
+            return;
+          }
+          if ((action.kind === 'logout' || action.kind === 'login') && state === 'same') {
             this.pending = { kind: 'uncertain', what: action.kind };
           }
           if (!this.current(signal)) {
@@ -915,11 +1009,26 @@ export class Client {
       }
       this.install(after, notice, action.kind === 'login' ? action.login : '');
     };
+    let entered = false;
     const pending =
       action.kind === 'logout'
-        ? navigator.locks.request(sessionKey, {}, run)
+        ? navigator.locks.request(sessionKey, {}, async () => {
+            entered = true;
+            await run();
+          })
         : this.locked(signal, run);
     pending.catch((error: unknown) => {
+      if (
+        action.kind === 'logout' &&
+        !entered &&
+        error instanceof DOMException &&
+        error.name === 'SecurityError'
+      ) {
+        if (this.connection === connection && connection.status.storeId === beforeStore) {
+          this.locksBlocked();
+        }
+        return;
+      }
       if (this.current(signal)) {
         this.problem(explain(error, fallback).text);
       }
