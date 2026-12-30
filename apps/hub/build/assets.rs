@@ -61,7 +61,7 @@ pub fn collect(root: &Path) -> Result<BTreeMap<String, &'static str>, String> {
     if !has_script || !has_css {
         return Err("index.html must reference JavaScript and CSS".into());
     }
-    // Vite copies public files to the root and emits bundled files under assets.
+    // Reject extra output in either directory, including copied files and split chunks.
     for (dir, prefix) in [(root, ""), (&root.join("assets"), "/assets")] {
         for entry in dir.read_dir().map_err(|e| e.to_string())? {
             let name = entry.map_err(|e| e.to_string())?.file_name();

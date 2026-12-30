@@ -54,6 +54,10 @@ it('announces loading and then both IDs from the response without polling', asyn
 
 it.each([
   ['503 with valid status', Response.json(example, { status: 503 })],
+  [
+    'valid JSON with HTML content type',
+    new Response(JSON.stringify(example), { headers: { 'Content-Type': 'text/html' } }),
+  ],
   ['HTML', new Response('<p>private detail</p>', { headers: { 'Content-Type': 'text/html' } })],
   [
     'malformed JSON',
