@@ -10,9 +10,7 @@ use tempfile::tempdir;
 
 use super::*;
 
-#[path = "../../tests/support/mod.rs"]
-#[allow(dead_code)]
-mod support;
+use crate::support;
 
 const ORIGINAL: &str = "A synthetic first password";
 const REPLACEMENT: &str = "A synthetic replacement password";

@@ -31,6 +31,8 @@ pub(crate) struct Access {
     queue: Arc<Mutex<Queue>>,
     worker: Thread,
     pub(super) computations: Arc<Semaphore>,
+    #[cfg(test)]
+    pub(super) pauses: Arc<Mutex<VecDeque<super::tests::Pause>>>,
     pub(super) stopped: watch::Receiver<()>,
 }
 
@@ -112,6 +114,8 @@ impl Hub {
             queue,
             worker: handle.thread().clone(),
             computations: Arc::new(Semaphore::new(2)),
+            #[cfg(test)]
+            pauses: Arc::default(),
             stopped,
         };
         Ok(Self {

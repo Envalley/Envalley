@@ -66,12 +66,16 @@ impl Process {
     }
 
     pub fn wait(&mut self) -> ExitStatus {
+        self.wait_within(TIMEOUT)
+    }
+
+    pub fn wait_within(&mut self, timeout: Duration) -> ExitStatus {
         let start = Instant::now();
         loop {
             if let Some(status) = self.child.try_wait().unwrap() {
                 return status;
             }
-            assert!(start.elapsed() < TIMEOUT, "child did not exit");
+            assert!(start.elapsed() < timeout, "child did not exit");
             thread::sleep(Duration::from_millis(5));
         }
     }

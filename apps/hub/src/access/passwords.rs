@@ -146,9 +146,16 @@ impl Access {
                 })
                 .await;
         };
+        #[cfg(test)]
+        let pause = self.pauses.lock().unwrap().pop_front();
         let verified = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            work.compute()
+            let result = work.compute();
+            #[cfg(test)]
+            if let Some(pause) = pause {
+                pause.wait();
+            }
+            result
         })
         .await
         .map_err(|_| UNAVAILABLE)?;

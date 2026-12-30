@@ -68,3 +68,6 @@ pub async fn serve(
     hub.shutdown().await?;
     result
 }
+
+#[cfg(test)]
+mod tests;

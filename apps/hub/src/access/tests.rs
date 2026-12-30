@@ -340,3 +340,107 @@ fn invite_code(invitation: &Value) -> &str {
         .strip_prefix(&format!("{ORIGIN}/#invite="))
         .unwrap()
 }
+
+use super::{
+    clock::{Clock, Time},
+    contract::Credentials,
+};
+use crate::security::Purpose;
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+struct Manual(Arc<Mutex<Time>>);
+
+impl Manual {
+    fn advance(&self, utc: i64, boot: u64) {
+        let mut now = self.0.lock().unwrap();
+        now.utc += utc;
+        now.boot += Duration::from_secs(boot);
+    }
+}
+
+impl Installation {
+    fn timed(&self) -> (Hub, Manual) {
+        let clock = Manual(Arc::new(Mutex::new(Time {
+            utc: crate::security::now(),
+            boot: Duration::ZERO,
+        })));
+        let store = Store::open(&self.root.path().join("data")).unwrap();
+        let hub = Hub::start_at(
+            store,
+            ORIGIN,
+            Clock {
+                controlled: Some(clock.0.clone()),
+            },
+        )
+        .unwrap();
+        (hub, clock)
+    }
+}
+
+impl Client {
+    fn credentials(&self) -> Credentials {
+        if let Some(bearer) = self.headers.get(header::AUTHORIZATION) {
+            let value = bearer.to_str().unwrap().strip_prefix("Bearer ").unwrap();
+            Credentials::Bearer {
+                personal: Purpose::Personal.digest(value).unwrap(),
+                automation: Purpose::Automation.digest(value).unwrap(),
+            }
+        } else {
+            Credentials::Browser {
+                session: self.headers.get(header::COOKIE).map(|h| {
+                    Purpose::Session
+                        .digest(h.to_str().unwrap().split_once('=').unwrap().1)
+                        .unwrap()
+                }),
+                csrf: self
+                    .headers
+                    .get(CSRF)
+                    .map(|h| h.to_str().unwrap().to_owned()),
+            }
+        }
+    }
+}
+
+mod streams;
+
+mod passwords;
+
+pub(super) struct Pause {
+    ready: tokio::sync::oneshot::Sender<()>,
+    resume: std::sync::mpsc::Receiver<()>,
+}
+
+impl Pause {
+    pub(super) fn wait(self) {
+        self.ready.send(()).unwrap();
+        self.resume.recv_timeout(Duration::from_secs(10)).unwrap();
+    }
+}
+
+async fn paused(
+    hub: &Hub,
+    client: &Client,
+    method: &str,
+    path: &str,
+    data: Value,
+    status: u16,
+) -> (std::sync::mpsc::Sender<()>, tokio::task::JoinHandle<Value>) {
+    let (release, resume) = std::sync::mpsc::channel();
+    let (ready, point) = tokio::sync::oneshot::channel();
+    hub.access
+        .pauses
+        .lock()
+        .unwrap()
+        .push_back(Pause { ready, resume });
+    let request = client.request(method, path, data);
+    let client = client.clone();
+    let task = tokio::spawn(async move { client.send(request, status).await.1 });
+    tokio::time::timeout(Duration::from_secs(5), point)
+        .await
+        .unwrap()
+        .unwrap();
+    (release, task)
+}

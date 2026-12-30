@@ -8,6 +8,10 @@ mod security;
 mod server;
 pub mod store;
 
+#[cfg(test)]
+#[path = "../tests/support/mod.rs"]
+mod support;
+
 pub use access::Hub;
 pub use server::serve;
 

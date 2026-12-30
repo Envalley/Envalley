@@ -1,0 +1,862 @@
+//! The only transport adapter in these tests uses paired in-memory streams.
+//! All access changes travel through the actual HTTP service.
+use std::{
+    io,
+    pin::Pin,
+    task::{Context, Poll},
+    time::Instant,
+};
+
+use super::*;
+use crate::access::{
+    channels::{Evidence, Pending, Target},
+    contract::{self, NOT_FOUND, UNAVAILABLE},
+};
+use crate::security;
+use rusqlite::{OptionalExtension, params};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf, duplex},
+    sync::oneshot,
+    time::timeout,
+};
+
+const DEADLINE: Duration = Duration::from_secs(5);
+
+fn lookup(db: &Connection, id: &str) -> rusqlite::Result<Option<Target>> {
+    db.query_row(
+        "SELECT space,version FROM objects WHERE id=?",
+        [id],
+        |row| {
+            Ok(Target {
+                id: id.into(),
+                space: row.get(0)?,
+                version: row.get::<_, u32>(1)? as u64,
+            })
+        },
+    )
+    .optional()
+}
+
+async fn object(hub: &Hub, space: &str) -> Target {
+    let target = Target {
+        id: security::id(),
+        space: space.into(),
+        version: 1,
+    };
+    let copy = target.clone();
+    hub.access.call(false,move|owner|{
+        owner.db.execute_batch("CREATE TEMP TABLE IF NOT EXISTS objects(id TEXT PRIMARY KEY, space TEXT, version INTEGER)")?;
+        owner.db.execute("INSERT INTO objects VALUES (?,?,1)",params![copy.id,copy.space])?;
+        Ok(())
+    }).await.unwrap();
+    target
+}
+
+async fn pending(hub: &Hub, client: &Client, target: &Target) -> contract::Result<Pending> {
+    hub.access
+        .pending(
+            Evidence::Request(client.credentials()),
+            target.space.clone(),
+            target.id.clone(),
+            lookup,
+        )
+        .await
+}
+
+struct Link {
+    source: DuplexStream,
+    peer: DuplexStream,
+    task: tokio::task::JoinHandle<io::Result<()>>,
+    attempt: String,
+}
+
+async fn opening(hub: &Hub, pending: Pending, target: &Target) -> Link {
+    let (a, source) = duplex(64);
+    let (b, peer) = duplex(64);
+    let attempt = pending.attempt_id();
+    let active = pending
+        .activate(&hub.access, target.clone(), [Box::new(a), Box::new(b)])
+        .await
+        .unwrap();
+    Link {
+        source,
+        peer,
+        task: tokio::spawn(active.run()),
+        attempt,
+    }
+}
+
+async fn link(hub: &Hub, user: &Client, target: &Target) -> Link {
+    opening(hub, pending(hub, user, target).await.unwrap(), target).await
+}
+
+impl Link {
+    async fn exchange(&mut self) {
+        timeout(DEADLINE, async {
+            self.peer.write_all(b"back").await.unwrap();
+            self.source.write_all(b"ping").await.unwrap();
+            let mut chunk = [0; 4];
+            self.source.read_exact(&mut chunk).await.unwrap();
+            assert_eq!(&chunk, b"back");
+            self.peer.read_exact(&mut chunk).await.unwrap();
+            assert_eq!(&chunk, b"ping");
+        })
+        .await
+        .unwrap()
+    }
+    async fn closed(mut self) {
+        timeout(DEADLINE, async {
+            let _ = self.task.await.unwrap();
+            for side in [&mut self.source, &mut self.peer] {
+                assert!(side.write_all(b"after").await.is_err());
+                assert_eq!(side.read(&mut [0]).await.unwrap(), 0);
+            }
+        })
+        .await
+        .unwrap()
+    }
+}
+
+async fn refused(hub: &Hub, pending: Pending, target: &Target, expected: contract::Error) {
+    let (a, mut source) = duplex(1);
+    let (b, mut peer) = duplex(1);
+    let result = pending
+        .activate(&hub.access, target.clone(), [Box::new(a), Box::new(b)])
+        .await;
+    assert!(matches!(result,Err(error) if error==expected));
+    for side in [&mut source, &mut peer] {
+        assert_eq!(
+            timeout(DEADLINE, side.read(&mut [0]))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+    }
+}
+
+// Hold transport readiness after the relay has read its chunk, optionally
+// accepting a prefix. A partial write must not authorize the remainder.
+struct Slow {
+    endpoint: DuplexStream,
+    prefix: usize,
+    paused: Option<oneshot::Sender<()>>,
+    ready: oneshot::Receiver<()>,
+}
+
+impl AsyncRead for Slow {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.endpoint).poll_read(cx, buffer)
+    }
+}
+
+impl AsyncWrite for Slow {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if self.prefix > 0 {
+            let n = self.prefix.min(data.len());
+            let poll = Pin::new(&mut self.endpoint).poll_write(cx, &data[..n]);
+            if let Poll::Ready(Ok(n)) = poll {
+                self.prefix -= n;
+            }
+            return poll;
+        }
+        if let Some(paused) = self.paused.take() {
+            let _ = paused.send(());
+        }
+        if Pin::new(&mut self.ready).poll(cx).is_pending() {
+            return Poll::Pending;
+        }
+        Pin::new(&mut self.endpoint).poll_write(cx, data)
+    }
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+async fn slow(
+    hub: &Hub,
+    user: &Client,
+    target: &Target,
+    prefix: usize,
+) -> (Link, oneshot::Sender<()>) {
+    let opening = pending(hub, user, target).await.unwrap();
+    let attempt = opening.attempt_id();
+    let (a, mut source) = duplex(64);
+    let (b, peer) = duplex(64);
+    let (paused, blocked) = oneshot::channel();
+    let (release, ready) = oneshot::channel();
+    let slow = Slow {
+        endpoint: b,
+        prefix,
+        paused: Some(paused),
+        ready,
+    };
+    let active = opening
+        .activate(&hub.access, target.clone(), [Box::new(a), Box::new(slow)])
+        .await
+        .unwrap();
+    let task = tokio::spawn(active.run());
+    source.write_all(b"marked payload").await.unwrap();
+    timeout(DEADLINE, blocked).await.unwrap().unwrap();
+    // Fill the upstream window while the marker is out of the local buffer.
+    source.write_all(&[1; 64]).await.unwrap();
+    (
+        Link {
+            source,
+            peer,
+            task,
+            attempt,
+        },
+        release,
+    )
+}
+
+async fn enrolled(hub: &Hub, password: &str) -> (Client, Client, String) {
+    let visitor = Client::new(hub);
+    let admin = visitor.login("admin", password).await;
+    let team = admin.team("Team").await;
+    let invitation = admin.invite(&team, "member", 1).await;
+    let password = secret();
+    visitor
+        .create(
+            "/invitations/accept",
+            json!({"token":invite_code(&invitation),"password":password}),
+        )
+        .await;
+    let member = visitor.login("member", &password).await;
+    (admin, member, team)
+}
+
+async fn latency(client: &Client, path: &str, count: usize) -> Duration {
+    let mut samples = Vec::new();
+    for _ in 0..count {
+        let start = Instant::now();
+        client.get(path).await;
+        samples.push(start.elapsed());
+    }
+    samples.sort();
+    samples[(95 * count).div_ceil(100) - 1]
+}
+
+#[tokio::test]
+async fn exclusion_under_backpressure_stops_exact_grants_before_acknowledgement() {
+    let store = Installation::new();
+    let hub = store.start();
+    let (a, b, team) = enrolled(&hub, &store.password).await;
+    let team_path = format!("/spaces/{team}");
+    let other = a.team("Other").await;
+    let u_member = a
+        .create(
+            &format!("/admin/spaces/{other}/members"),
+            json!({"login":"member","revision":1}),
+        )
+        .await;
+    let admin_id = a.get("/me").await["actorId"].clone();
+    let actor = b.get("/me").await["actorId"].clone();
+    let personal = b.get("/spaces").await["items"][0].clone();
+    let group = b.get(&team_path).await;
+    let membership = field(&group, "membershipId");
+    let primary = object(&hub, &team).await;
+    let secondary = object(&hub, &other).await;
+    let private = object(&hub, id(&personal)).await;
+    let machine = a
+        .create(
+            &format!("/admin/spaces/{team}/automations"),
+            json!({"name":"build","revision":3}),
+        )
+        .await;
+    let machine_client = a.bearer(field(&machine, "token"));
+    let first = b.issue(&group, "one").await;
+    let second = b.issue(&group, "two").await;
+    let t1 = b.bearer(field(&first, "token"));
+    let t2 = b.bearer(field(&second, "token"));
+    let mut controls = [
+        link(&hub, &a, &primary).await,
+        link(&hub, &b, &secondary).await,
+        link(&hub, &b, &private).await,
+        link(&hub, &machine_client, &primary).await,
+    ];
+    for control in &mut controls {
+        control.exchange().await;
+    }
+    for user in [&a, &b] {
+        assert!(matches!(
+            hub.access
+                .pending(
+                    Evidence::Request(user.credentials()),
+                    team.clone(),
+                    secondary.id.clone(),
+                    lookup
+                )
+                .await,
+            Err(NOT_FOUND)
+        ));
+    }
+    assert!(matches!(pending(&hub, &a, &private).await, Err(NOT_FOUND)));
+    let route = format!("/admin/spaces/{team}/members");
+    let mut live = link(&hub, &b, &primary).await;
+    let opening = pending(&hub, &b, &primary).await.unwrap();
+    let stopped = opening.stopped();
+    let pending_id = opening.attempt_id();
+    a.call(
+        "DELETE",
+        &format!("{route}/{}", field(&u_member, "membershipId")),
+        Value::Null,
+        404,
+    )
+    .await;
+    live.exchange().await;
+    controls[1].exchange().await;
+    let baseline = latency(&a, &team_path, 20).await;
+    let (held, resume) = slow(&hub, &t1, &primary, 0).await;
+    let (mut partial, release) = slow(&hub, &t2, &primary, 3).await;
+    let p95 = latency(&a, &team_path, 100).await;
+    let start = Instant::now();
+    a.delete(&format!("{route}/{membership}")).await;
+    let ack = start.elapsed();
+    assert!(*stopped.borrow());
+    assert!(live.source.write_all(b"after").await.is_err());
+    let _ = resume.send(());
+    let _ = release.send(());
+    let mut accepted = [0; 3];
+    partial.peer.read_exact(&mut accepted).await.unwrap();
+    assert_eq!(&accepted, b"mar");
+    let attempts = [
+        live.attempt.clone(),
+        held.attempt.clone(),
+        partial.attempt.clone(),
+        pending_id,
+    ];
+    held.closed().await;
+    partial.closed().await;
+    live.closed().await;
+    let closed = start.elapsed();
+    println!(
+        "20 baseline p95 {baseline:?}, 100 stalled p95 {p95:?}, revoked by {ack:?}, EOF observed at {closed:?}"
+    );
+    assert!(closed < DEADLINE && p95 < Duration::from_secs(1));
+    assert!(matches!(pending(&hub, &b, &primary).await, Err(NOT_FOUND)));
+
+    let new = a
+        .create(&route, json!({"login":"member","revision":5}))
+        .await;
+    assert_ne!(field(&new, "membershipId"), membership);
+    refused(&hub, opening, &primary, NOT_FOUND).await;
+    for client in [&t1, &t2] {
+        client.call("GET", &team_path, Value::Null, 401).await;
+    }
+    let mut fresh = link(&hub, &b, &primary).await;
+    fresh.exchange().await;
+    for control in &mut controls {
+        control.exchange().await;
+    }
+    a.delete(&format!(
+        "{route}/{}",
+        field(&a.get(&team_path).await, "membershipId")
+    ))
+    .await;
+    a.call("GET", &team_path, Value::Null, 404).await;
+    let [admin_link, other_link, personal_link, mut automation_link] = controls;
+    admin_link.closed().await;
+    assert_eq!(
+        machine_client.get("/me").await["actorId"],
+        machine["actorId"]
+    );
+    automation_link.exchange().await;
+    a.create(&route, json!({"login":"admin","revision":7}))
+        .await;
+    a.delete(&format!(
+        "/admin/spaces/{team}/automations/{}",
+        field(&machine, "actorId")
+    ))
+    .await;
+    automation_link.closed().await;
+    fresh.exchange().await;
+    hub.shutdown().await.unwrap();
+    for channel in [fresh, other_link, personal_link] {
+        channel.closed().await;
+    }
+    let db = store.read_stopped();
+    let admin_id = admin_id.as_str().unwrap();
+    let actor = actor.as_str().unwrap();
+    assert!(
+        db.prepare(
+            "SELECT 1 FROM access_events WHERE action='remove_member' AND initiator=?
+        AND subject_id=? AND space_id=? AND target_id=? AND result='allowed'"
+        )
+        .unwrap()
+        .exists(params![admin_id, actor, team, membership])
+        .unwrap()
+    );
+    for (index, attempt) in attempts.iter().enumerate() {
+        let actions = db
+            .prepare(
+                "SELECT action FROM access_events WHERE attempt_id=? AND initiator=? AND space_id=?
+            AND result='allowed' ORDER BY sequence",
+            )
+            .unwrap()
+            .query_map(params![attempt, actor, team], |r| r.get::<_, String>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        if index == 3 {
+            assert_eq!(actions, ["pending", "stop", "close"]);
+        } else {
+            assert_eq!(actions, ["pending", "open", "stop", "close"]);
+        }
+    }
+    for (record, expected_actor) in [
+        (&first, actor),
+        (&second, actor),
+        (&machine, field(&machine, "actorId")),
+    ] {
+        assert!(db.prepare("SELECT 1 FROM access_events WHERE action='open' AND initiator=? AND credential_id=? AND space_id=?")
+            .unwrap().exists(params![expected_actor,id(record),team]).unwrap());
+    }
+}
+
+use ssh_key::{HashAlg, PrivateKey, PublicKey, SshSig};
+
+struct Challenge {
+    registration: String,
+    key: PublicKey,
+    message: String,
+}
+
+impl Challenge {
+    async fn start(hub: &Hub, key: &PublicKey) -> contract::Result<Self> {
+        let public = key.to_openssh().unwrap();
+        let registration = hub
+            .access
+            .call(false, move |owner| {
+                owner
+                    .db
+                    .query_row(
+                        "SELECT id FROM ssh_keys WHERE public_key=? AND revoked_at IS NULL",
+                        [public],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                    .ok_or(NOT_FOUND)
+            })
+            .await?;
+        Ok(Self {
+            registration,
+            key: key.clone(),
+            message: secret(),
+        })
+    }
+
+    fn sign(&self, client: &PrivateKey) -> SshSig {
+        client
+            .sign("access-test", HashAlg::Sha256, self.message.as_bytes())
+            .unwrap()
+    }
+
+    async fn prove(
+        self,
+        hub: &Hub,
+        signature: SshSig,
+        target: &Target,
+    ) -> contract::Result<Pending> {
+        self.key
+            .verify("access-test", self.message.as_bytes(), &signature)
+            .map_err(|_| contract::UNAUTHENTICATED)?;
+        let proof = Evidence::Ssh {
+            registration: self.registration,
+            key: self.key.to_openssh().unwrap(),
+        };
+        hub.access
+            .pending(proof, target.space.clone(), target.id.clone(), lookup)
+            .await
+    }
+}
+
+async fn signed(hub: &Hub, key: &PrivateKey, target: &Target) -> Pending {
+    let challenge = Challenge::start(hub, key.public_key()).await.unwrap();
+    let signature = challenge.sign(key);
+    challenge.prove(hub, signature, target).await.unwrap()
+}
+
+#[tokio::test]
+async fn key_proofs_and_token_revocations_are_registration_specific() {
+    let store = Installation::new();
+    let hub = store.start();
+    let (a, b, team) = enrolled(&hub, &store.password).await;
+    let group = b.get(&format!("/spaces/{team}")).await;
+    let personal = b.get("/spaces").await["items"][0].clone();
+    let private = object(&hub, id(&personal)).await;
+    let shared = object(&hub, &team).await;
+    let actor = b.get("/me").await;
+    let generate =
+        || PrivateKey::random(&mut rand_core::OsRng, ssh_key::Algorithm::Ed25519).unwrap();
+    let (first, second) = (generate(), generate());
+    let register = |key: &PrivateKey| {
+        b.create(
+            "/me/ssh-keys",
+            json!({"publicKey":key.public_key().to_openssh().unwrap()}),
+        )
+    };
+    let registration = register(&first).await;
+    register(&second).await;
+    let wrong = Challenge::start(&hub, first.public_key()).await.unwrap();
+    let signature = wrong.sign(&second);
+    assert!(matches!(
+        wrong.prove(&hub, signature, &shared).await,
+        Err(contract::UNAUTHENTICATED)
+    ));
+    let late = Challenge::start(&hub, first.public_key()).await.unwrap();
+    let late_proof = late.sign(&first);
+    let key_open = signed(&hub, &first, &shared).await;
+    let mut group_key = opening(&hub, signed(&hub, &first, &shared).await, &shared).await;
+    let personal_key = opening(&hub, signed(&hub, &first, &private).await, &private).await;
+    let mut control = opening(&hub, signed(&hub, &second, &shared).await, &shared).await;
+    let mut second_private = opening(&hub, signed(&hub, &second, &private).await, &private).await;
+    let mut browser = link(&hub, &b, &shared).await;
+    let token = b.issue(&group, "team").await;
+    let client = b.bearer(field(&token, "token"));
+    let token_wait = pending(&hub, &client, &shared).await.unwrap();
+    let mut api = link(&hub, &client, &shared).await;
+    group_key.exchange().await;
+    let attempt = group_key.attempt.clone();
+    b.delete(&format!("/me/ssh-keys/{}", id(&registration)))
+        .await;
+    group_key.closed().await;
+    personal_key.closed().await;
+    assert!(*key_open.stopped().borrow());
+    let next = register(&first).await;
+    assert_ne!(id(&next), id(&registration));
+    assert!(matches!(
+        late.prove(&hub, late_proof, &shared).await,
+        Err(contract::UNAUTHENTICATED)
+    ));
+    refused(&hub, key_open, &shared, NOT_FOUND).await;
+    let mut rekeyed = opening(&hub, signed(&hub, &first, &shared).await, &shared).await;
+    api.exchange().await;
+    b.delete(&format!("/me/tokens/{}", id(&token))).await;
+    api.closed().await;
+    refused(&hub, token_wait, &shared, NOT_FOUND).await;
+    for link in [&mut browser, &mut control, &mut rekeyed] {
+        link.exchange().await;
+    }
+    a.delete(&format!(
+        "/admin/spaces/{team}/members/{}",
+        field(&group, "membershipId")
+    ))
+    .await;
+    for link in [browser, control, rekeyed] {
+        link.closed().await;
+    }
+    second_private.exchange().await;
+    hub.shutdown().await.unwrap();
+    assert!(store.read_stopped().prepare(
+        "SELECT 1 FROM access_events WHERE attempt_id=? AND initiator=? AND credential_kind='ssh_key' AND credential_id=? AND action='open'"
+    ).unwrap().exists(params![attempt,field(&actor,"actorId"),id(&registration)]).unwrap());
+}
+
+async fn pause(hub: &Hub) -> std::sync::mpsc::Sender<()> {
+    let (release, wait) = std::sync::mpsc::channel();
+    let (arrive, entered) = oneshot::channel();
+    let access = hub.access.clone();
+    tokio::spawn(async move {
+        access
+            .call(false, move |_| {
+                let _ = arrive.send(());
+                let _ = wait.recv_timeout(DEADLINE);
+                Ok(())
+            })
+            .await
+            .unwrap()
+    });
+    entered.await.unwrap();
+    release
+}
+
+// Poll through enqueue, then discard the receiver while the owner is paused.
+fn disconnect(future: impl Future) {
+    let mut request = std::pin::pin!(future);
+    assert!(
+        request
+            .as_mut()
+            .poll(&mut Context::from_waker(std::task::Waker::noop()))
+            .is_pending()
+    );
+}
+
+#[tokio::test]
+async fn cleanup_survives_full_queues_and_lost_replies_without_another_request() {
+    let store = Installation::new();
+    let hub = store.start();
+    let user = Client::new(&hub).login("admin", &store.password).await;
+    let team = user.team("Team").await;
+    let target = object(&hub, &team).await;
+    let db = store.read_stopped();
+    for generation in 1..=2 {
+        let mut tickets = Vec::new();
+        for _ in 0..128 {
+            tickets.push(pending(&hub, &user, &target).await.unwrap());
+        }
+        assert!(matches!(
+            pending(&hub, &user, &target).await,
+            Err(UNAVAILABLE)
+        ));
+        let resume = pause(&hub).await;
+        for (priority, limit) in [(true, 16), (false, 128)] {
+            for _ in 0..limit {
+                disconnect(hub.access.call(priority, |_| Ok(())));
+            }
+            assert_eq!(
+                hub.access.call(priority, |_| Ok(())).await,
+                Err(UNAVAILABLE)
+            );
+        }
+        drop(tickets);
+        resume.send(()).unwrap();
+        timeout(DEADLINE, async {
+            while db
+                .query_one(
+                    "SELECT count(*) FROM access_events WHERE action='close'",
+                    [],
+                    |r| r.get::<_, u32>(0),
+                )
+                .unwrap()
+                < generation * 128
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+    let resume = pause(&hub).await;
+    disconnect(pending(&hub, &user, &target));
+    resume.send(()).unwrap();
+    // An ordered read observes release of the unclaimed response.
+    assert_eq!(
+        hub.access
+            .call(false, |owner| Ok(owner.channels.len()))
+            .await,
+        Ok(0)
+    );
+    let token = user
+        .issue(&user.get(&format!("/spaces/{team}")).await, "lost response")
+        .await;
+    let api = user.bearer(field(&token, "token"));
+    let resume = pause(&hub).await;
+    disconnect(user.delete(&format!("/me/tokens/{}", id(&token))));
+    resume.send(()).unwrap();
+    assert!(
+        user.get("/me/tokens").await["items"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    api.call("GET", "/me", Value::Null, 401).await;
+    hub.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn the_final_transport_step_checks_both_clocks_even_while_the_owner_is_paused() {
+    for by_wall_time in [true, false] {
+        let store = Installation::new();
+        let (hub, time) = store.timed();
+        let visitor = Client::new(&hub);
+        let user = visitor.login("admin", &store.password).await;
+        let team = user.team("Team").await;
+        let primary = object(&hub, &team).await;
+        let (one, release_one) = slow(&hub, &user, &primary, 0).await;
+        let (two, release_two) = slow(&hub, &user, &primary, 0).await;
+        time.advance(3600, 3600);
+        let newer = visitor.login("admin", &store.password).await;
+        let mut unrelated = link(&hub, &newer, &primary).await;
+        let resume = pause(&hub).await;
+        if by_wall_time {
+            time.advance(39600, 0);
+        } else {
+            time.advance(-600, 39600);
+        }
+        release_one.send(()).unwrap();
+        one.closed().await;
+        if by_wall_time {
+            time.advance(-39600, 0);
+        }
+        release_two.send(()).unwrap();
+        two.closed().await;
+        unrelated.exchange().await;
+        resume.send(()).unwrap();
+        user.call("GET", "/session", Value::Null, 401).await;
+        newer.get("/session").await;
+        hub.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn pending_timeout_target_replacement_and_idle_expiry() {
+    let store = Installation::new();
+    let (hub, time) = store.timed();
+    let user = Client::new(&hub).login("admin", &store.password).await;
+    let team = user.team("Team").await;
+    let mut target = object(&hub, &team).await;
+    let late = pending(&hub, &user, &target).await.unwrap();
+    let mut signal = late.stopped();
+    time.advance(30, 30);
+    timeout(DEADLINE, signal.changed()).await.unwrap().unwrap();
+    refused(&hub, late, &target, NOT_FOUND).await;
+    let outdated = pending(&hub, &user, &target).await.unwrap();
+    let old = link(&hub, &user, &target).await;
+    let mismatch = pending(&hub, &user, &target).await.unwrap();
+    let other = object(&hub, &team).await;
+    refused(&hub, mismatch, &other, NOT_FOUND).await;
+    let retired = target.clone();
+    hub.access
+        .call(true, move |owner| {
+            owner.db.execute(
+                "UPDATE objects SET version=version+1 WHERE id=?",
+                [&retired.id],
+            )?;
+            owner.channels.retire(&retired);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    old.closed().await;
+    refused(&hub, outdated, &target, NOT_FOUND).await;
+    target.version += 1;
+    let mut current = link(&hub, &user, &target).await;
+    current.exchange().await;
+    time.advance(43170, 43170);
+    current.closed().await;
+    user.call("GET", "/session", Value::Null, 401).await;
+    hub.shutdown().await.unwrap();
+}
+
+async fn log_writable(hub: &Hub, enabled: bool) {
+    hub.access
+        .call(false, move |owner| {
+            let sql = if enabled {
+                "DROP TRIGGER temp.stop_audit"
+            } else {
+                "CREATE TEMP TRIGGER stop_audit BEFORE INSERT ON main.access_events
+             BEGIN SELECT RAISE(FAIL,'test audit denial'); END;"
+            };
+            owner.db.execute_batch(sql)?;
+            Ok(())
+        })
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn failed_audit_blocks_access_and_durable_changes_but_never_traps_a_session() {
+    let store = Installation::new();
+    let (hub, time) = store.timed();
+    let (a, b, team) = enrolled(&hub, &store.password).await;
+    let visitor = Client::new(&hub);
+    let expired = visitor.login("admin", &store.password).await;
+    time.advance(60, 60);
+    let second = visitor.login("admin", &store.password).await;
+    let target = object(&hub, &team).await;
+    let b_space = b.get(&format!("/spaces/{team}")).await;
+    let membership = field(&b_space, "membershipId");
+    let path = format!("/admin/spaces/{team}/members/{membership}");
+    let doomed = link(&hub, &b, &target).await;
+    let active = link(&hub, &a, &target).await;
+    let expiring = link(&hub, &expired, &target).await;
+    let mut control = link(&hub, &second, &target).await;
+    let waiting = pending(&hub, &a, &target).await.unwrap();
+    let denied = pending(&hub, &second, &target).await.unwrap();
+    log_writable(&hub, false).await;
+    second.call("GET", "/spaces", Value::Null, 503).await;
+    refused(&hub, denied, &target, UNAVAILABLE).await;
+    assert!(matches!(pending(&hub, &b, &target).await, Err(UNAVAILABLE)));
+    a.call("DELETE", &path, Value::Null, 503).await;
+    doomed.closed().await;
+    a.delete("/session").await;
+    active.closed().await;
+    assert!(*waiting.stopped().borrow());
+    log_writable(&hub, true).await;
+    a.call("GET", "/session", Value::Null, 401).await;
+    second.get("/session").await;
+    assert_eq!(b.get(&format!("/spaces/{team}")).await, b_space);
+    // The failed transaction left the grant in place. Only a fresh opening works.
+    let mut reopened = link(&hub, &b, &target).await;
+    reopened.exchange().await;
+    log_writable(&hub, false).await;
+    time.advance(43140, 43140);
+    expiring.closed().await;
+    control.exchange().await;
+    log_writable(&hub, true).await;
+    expired.call("GET", "/session", Value::Null, 401).await;
+    second.get("/session").await;
+    second.delete(&path).await;
+    hub.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn worker_loss_stops_the_server_and_both_phases_without_unlocking_early() {
+    use std::{env, path::Path, process::Command};
+
+    if env::var_os("HUB_LOSS_TEST").is_none() {
+        let root = tempfile::tempdir().unwrap();
+        let mut process=crate::support::Process::spawn(
+            Command::new(env::current_exe().unwrap()).args(["--exact","access::tests::streams::worker_loss_stops_the_server_and_both_phases_without_unlocking_early","--nocapture"])
+            .env("HUB_LOSS_TEST","1").current_dir(root.path()).stderr(std::process::Stdio::null()));
+        process.after("Owner failed, server stopped");
+        assert_eq!(process.wait().code(), Some(1));
+        Store::open(&root.path().join("store")).unwrap();
+        return;
+    }
+    let dir = Path::new("store");
+    let password = secret();
+    Store::init(dir, "admin", &password).unwrap();
+    let hub = Hub::start(Store::open(dir).unwrap(), ORIGIN).unwrap();
+    let client = Client::new(&hub).login("admin", &password).await;
+    let team = client.team("Team").await;
+    let target = object(&hub, &team).await;
+    let mut live = link(&hub, &client, &target).await;
+    live.exchange().await;
+    let ticket = pending(&hub, &client, &target).await.unwrap();
+    let mut signal = ticket.stopped();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let access = hub.access.clone();
+    let server = crate::serve(listener, router(&hub), hub, std::future::pending());
+    tokio::pin!(server);
+    tokio::select! {
+        result=&mut server=>panic!("Server stopped before the test: {result:?}"),
+        result=tokio::task::spawn_blocking(move||crate::support::status(addr))=>{
+            assert!(result.unwrap()["runId"].is_string());
+        }
+    }
+    // Hold off polling the server between the worker failure and shutdown.
+    let result = access
+        .call(false, |_| -> contract::Result<()> {
+            panic!("Simulated owner loss")
+        })
+        .await;
+    assert_eq!(result, Err(UNAVAILABLE));
+    timeout(DEADLINE, signal.changed()).await.unwrap().unwrap();
+    live.closed().await;
+    assert!(
+        Store::open(dir)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("already in use")
+    );
+    assert!(timeout(DEADLINE, server).await.unwrap().is_err());
+    assert!(tokio::net::TcpStream::connect(addr).await.is_err());
+    println!("Owner failed, server stopped");
+    std::process::exit(1)
+}

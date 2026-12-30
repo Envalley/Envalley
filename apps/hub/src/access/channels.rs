@@ -30,7 +30,7 @@ const CHUNK: usize = 4096;
 
 pub(super) trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
-type Ends = [Box<dyn Stream>; 2];
+pub(super) type Ends = [Box<dyn Stream>; 2];
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Target {
@@ -395,5 +395,19 @@ impl Pending {
                 opened.map_err(|error| owner.deny(event, error))
             })
             .await
+    }
+}
+
+#[cfg(test)]
+impl Pending {
+    pub fn attempt_id(&self) -> String {
+        self.ticket.attempt.clone()
+    }
+}
+
+#[cfg(test)]
+impl Registry {
+    pub fn len(&self) -> usize {
+        self.entries.len()
     }
 }
