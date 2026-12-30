@@ -484,7 +484,9 @@ export class Client {
       }
       const marker = localStorage.getItem(sessionKey);
       if (this.generation !== null && this.generation !== marker) {
+        const prior = this.staleSession ? null : this.session;
         this.resetContext();
+        this.session = prior;
         this.generation = marker;
         this.noteContext('changed');
         notice = changed;
@@ -622,6 +624,8 @@ export class Client {
       return;
     }
     const beforeStore = connection.status.storeId;
+    const beforeGeneration = this.generation;
+    const verifiedSession = this.contextNotice === null;
     const signal = this.begin();
     this.invitation = null;
     this.pending = null;
@@ -670,12 +674,29 @@ export class Client {
           return;
         }
       }
-      if (!this.rotate()) {
+      let rotated = false;
+      if (action.kind === 'logout') {
+        let marker: string | null;
+        try {
+          marker = localStorage.getItem(sessionKey);
+        } catch {
+          this.storageBlocked();
+          return;
+        }
+        if (verifiedSession && beforeGeneration === marker) {
+          if (!this.rotate()) {
+            return;
+          }
+          rotated = true;
+        } else {
+          this.generation = marker;
+        }
+      } else if (!this.rotate()) {
         return;
       }
       // Never pass the view's cancellation signal to a cookie writer. The
       // lock outlives the component and covers delivery of Set-Cookie.
-      const generation = this.generation;
+      let generation = this.generation;
       const { storeId, runId } = connection.status;
       let issued: hub.Session | null = null;
       let notice: Notice | null = null;
@@ -695,6 +716,12 @@ export class Client {
           if (action.kind === 'logout') {
             fallback = 'Could not confirm sign-out. Check your session or sign out again.';
             await hub.signOut(expected);
+            if (!rotated && this.sameContext(connection, storeId, generation)) {
+              if (!this.rotate()) {
+                return;
+              }
+              generation = this.generation;
+            }
             notice = success('Signed out.');
           } else {
             fallback = lostPassword;
@@ -759,6 +786,16 @@ export class Client {
             storeChecked = true;
           }
         } else {
+          if (
+            action.kind === 'logout' &&
+            !rotated &&
+            this.sameContext(connection, storeId, generation)
+          ) {
+            if (!this.rotate()) {
+              return;
+            }
+            generation = this.generation;
+          }
           if (
             (action.kind === 'logout' || action.kind === 'login') &&
             this.sameContext(connection, storeId, generation)

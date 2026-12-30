@@ -152,6 +152,11 @@ function Keys({ client, keys, login }: { client: Client; keys: SshKey[]; login: 
             onChange={() => setError(null)}
           />
         </FormField>
+        {error && (
+          <span className="unica-visually-hidden" role="alert">
+            {error}
+          </span>
+        )}
         <Button type="submit">Add key</Button>
       </form>
       <ul className="entries">

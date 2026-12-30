@@ -47,11 +47,13 @@ function Access({
   initial,
   initialMarker,
   publish,
+  restoreInitialFocus,
 }: {
   client: Client;
   initial: HubStatus;
   initialMarker: string | null;
   publish: (status: HubStatus) => void;
+  restoreInitialFocus: boolean;
 }) {
   const view = useSyncExternalStore(client.subscribe, client.snapshot);
   const boot = useRef({ initial, initialMarker });
@@ -62,7 +64,9 @@ function Access({
     () => client.connect(boot.current.initial, publish, boot.current.initialMarker),
     [client, publish],
   );
-  const restoreFocus = useRef<'none' | 'control' | 'form'>('none');
+  const restoreFocus = useRef<'none' | 'control' | 'form'>(
+    restoreInitialFocus ? 'control' : 'none',
+  );
   const feedback = useRef<HTMLDivElement>(null);
   const heading = useRef<HTMLHeadingElement>(null);
   useLayoutEffect(() => {
@@ -94,7 +98,7 @@ function Access({
       Boolean(target?.closest('button[data-dismiss]')) ||
       (event.detail === 0 &&
         target?.closest(
-          'button[data-remove], nav button, button[data-refresh], button[data-signout], button[data-retry]',
+          'button[data-remove], nav button, button[data-refresh], button[data-signout], button[data-retry], button[data-back]',
         ) === document.activeElement)
         ? 'control'
         : 'none';
@@ -164,6 +168,7 @@ export function ClientApp({ client }: { client: Client }) {
     { status: HubStatus; marker: string | null } | 'loading' | 'error'
   >('loading');
   const [attempt, retry] = useReducer((current: number) => current + 1, 0);
+  const [restoreInitialFocus, setRestoreInitialFocus] = useState(false);
   const publish = useCallback(
     (next: HubStatus) =>
       setLoaded((current) =>
@@ -210,6 +215,7 @@ export function ClientApp({ client }: { client: Client }) {
             initial={loaded.status}
             initialMarker={loaded.marker}
             publish={publish}
+            restoreInitialFocus={restoreInitialFocus}
           />
         ) : (
           <div className="entry-area">
@@ -220,7 +226,8 @@ export function ClientApp({ client }: { client: Client }) {
                 <AlertActions>
                   <Button
                     size="s"
-                    onClick={() => {
+                    onClick={(event) => {
+                      setRestoreInitialFocus(event.detail === 0);
                       setLoaded('loading');
                       retry();
                     }}

@@ -222,7 +222,7 @@ export function SignIn({
         {invited ? (
           <>
             <PasswordForm client={client} />
-            <Button variant="ghost" onClick={() => client.openInvitation(null)}>
+            <Button variant="ghost" data-back="" onClick={() => client.openInvitation(null)}>
               Back to sign in
             </Button>
           </>

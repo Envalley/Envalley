@@ -3906,7 +3906,7 @@ it('guards stale sessions, in-flight mutations, private SSH key paste, parallel 
   await screen.findAllByText(/The change could not be confirmed\. Check the original list/);
   slowAdd.resolve(issued({ membershipId: '9'.repeat(32), actorId: '6'.repeat(32), login: 'west' }));
 
-  // 5. SSH public key form rejects single-line non-Ed25519 and multi-line ssh-ed25519 inputs, then clears on edit and submits once when valid.
+  // 5. Name and SSH key forms announce local validation errors via live alert, clear on edit, and submit once when valid.
   cleanup();
   const keyCalls = serve((route) => {
     if (route === 'POST /me/ssh-keys') {
@@ -3919,11 +3919,20 @@ it('guards stale sessions, in-flight mutations, private SSH key paste, parallel 
   });
   page();
   await screen.findByText(admin.actorId);
+  const tokenName = screen.getByLabelText('Token name');
+  input('Token name', '   ');
+  tokenName.focus();
+  await user.keyboard('{Enter}');
+  expect(screen.getByRole('alert').textContent).toMatch(/Use 1–80 characters/);
+  expect(document.activeElement).toBe(tokenName);
+  input('Token name', 'cli');
+  expect(screen.queryByRole('alert')).toBeNull();
   click('Account');
   const keyField = await screen.findByLabelText('SSH public key');
   input('SSH public key', 'ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQ synthetic');
   click('Add key');
-  await screen.findByText(/single-line ssh-ed25519 public key/);
+  await screen.findAllByText(/single-line ssh-ed25519 public key/);
+  expect(screen.getByRole('alert').textContent).toMatch(/single-line ssh-ed25519 public key/);
   expect(keyField.getAttribute('aria-invalid')).toBe('true');
   expect(document.activeElement).toBe(keyField);
   input(
@@ -3931,19 +3940,22 @@ it('guards stale sessions, in-flight mutations, private SSH key paste, parallel 
     'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKey\n-----BEGIN OPENSSH PRIVATE KEY-----',
   );
   expect(keyField.getAttribute('aria-invalid')).not.toBe('true');
+  expect(screen.queryByRole('alert')).toBeNull();
   click('Add key');
-  await screen.findByText(/single-line ssh-ed25519 public key/);
+  await screen.findAllByText(/single-line ssh-ed25519 public key/);
+  expect(screen.getByRole('alert').textContent).toMatch(/single-line ssh-ed25519 public key/);
   expect(document.activeElement).toBe(keyField);
   expect(keyCalls.filter(({ route }) => route === 'POST /me/ssh-keys')).toHaveLength(0);
   const validPublicKey =
     'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJC synthetic';
   input('SSH public key', validPublicKey);
   expect(screen.queryByText(/single-line ssh-ed25519 public key/)).toBeNull();
+  expect(screen.queryByRole('alert')).toBeNull();
   click('Add key');
   await screen.findAllByText('SSH key registered.');
   const keyPosts = keyCalls.filter(({ route }) => route === 'POST /me/ssh-keys');
   expect(keyPosts).toHaveLength(1);
-  expect(keyPosts[0]?.init.body).toBe(JSON.stringify({ publicKey: validPublicKey }));
+  expect(keyPosts[0]?.init.body === JSON.stringify({ publicKey: validPublicKey })).toBe(true);
 
   // 6. Parallel Account read reacts immediately to 401 from either endpoint while sibling hangs, aborts sibling before /status resolves, and rechecks after visibilitychange.
   for (const failing of ['ssh-keys', 'tokens'] as const) {
@@ -3953,9 +3965,10 @@ it('guards stale sessions, in-flight mutations, private SSH key paste, parallel 
     const holdStatus = Promise.withResolvers<Response>();
     let removedKey = false;
     let statusCalls = 0;
+    let hangingSignal: AbortSignal | undefined;
     const keyId = '5'.repeat(32);
     const fingerprint = 'SHA256:' + 's'.repeat(43);
-    const parallelCalls = serve((route) => {
+    serve((route, init) => {
       if (route === 'DELETE /me/ssh-keys/' + keyId) {
         removedKey = true;
         return new Response(null, { status: 204 });
@@ -3966,13 +3979,21 @@ it('guards stale sessions, in-flight mutations, private SSH key paste, parallel 
             items: [{ id: keyId, fingerprint, createdAt: token.createdAt }],
           });
         }
-        return failing === 'ssh-keys' ? unverified() : hanging.promise;
+        if (failing === 'ssh-keys') {
+          return unverified();
+        }
+        hangingSignal = init.signal ?? undefined;
+        return hanging.promise;
       }
       if (route === 'GET /me/tokens') {
         if (!removedKey) {
           return Response.json({ items: [] });
         }
-        return failing === 'tokens' ? unverified() : hanging.promise;
+        if (failing === 'tokens') {
+          return unverified();
+        }
+        hangingSignal = init.signal ?? undefined;
+        return hanging.promise;
       }
       if (removedKey && route === 'GET /status') {
         statusCalls += 1;
@@ -3985,12 +4006,10 @@ it('guards stale sessions, in-flight mutations, private SSH key paste, parallel 
     const removeKeyLabel = 'Remove key ' + fingerprint + ' from account north';
     await screen.findByRole('button', { name: removeKeyLabel });
     click(removeKeyLabel);
-    const siblingRoute = failing === 'ssh-keys' ? 'GET /me/tokens' : 'GET /me/ssh-keys';
-    await vi.waitFor(() =>
-      expect(
-        parallelCalls.filter(({ route }) => route === siblingRoute).at(-1)?.init.signal?.aborted,
-      ).toBe(true),
-    );
+    await vi.waitFor(() => {
+      expect(statusCalls).toBe(1);
+      expect(hangingSignal?.aborted).toBe(true);
+    });
     holdStatus.resolve(unavailable());
     await screen.findByRole('button', { name: 'Retry' });
     expect(screen.queryByRole('button', { name: 'Sign out' })).toBeNull();
@@ -4001,7 +4020,7 @@ it('guards stale sessions, in-flight mutations, private SSH key paste, parallel 
     expect(screen.queryByRole('button', { name: 'Sign out' })).toBeNull();
   }
 
-  // 7. Keyboard Refresh, Account -> 401, Sign out, Sign in, and Retry restore focus cleanly.
+  // 7. Keyboard Refresh, Account -> 401, Sign out, Sign in, Retry, Back to sign in, and initial /status Retry restore focus cleanly.
   for (const trigger of ['Refresh', 'Account', 'Sign out'] as const) {
     cleanup();
     let ended = false;
@@ -4058,10 +4077,38 @@ it('guards stale sessions, in-flight mutations, private SSH key paste, parallel 
   await user.keyboard('{Enter}');
   const accountHeading = await screen.findByRole('heading', { level: 1, name: 'Account' });
   expect(document.activeElement).toBe(accountHeading);
+  // Keyboard Back to sign in from invitation form and keyboard Retry after initial /status failure both focus Sign in heading.
+  cleanup();
+  serve((route) => (route === 'GET /session' ? unverified() : undefined));
+  history.replaceState(null, '', '/#invite=' + secret);
+  page();
+  const backButton = await screen.findByRole('button', { name: 'Back to sign in' });
+  backButton.focus();
+  await user.keyboard('{Enter}');
+  const backHeading = await screen.findByRole('heading', { level: 1, name: 'Sign in' });
+  expect(document.activeElement).toBe(backHeading);
+
+  cleanup();
+  let statusAttempts = 0;
+  serve((route) => {
+    if (route === 'GET /status') {
+      statusAttempts += 1;
+      return statusAttempts === 1 ? unavailable() : Response.json(status);
+    }
+    if (route === 'GET /session') {
+      return unverified();
+    }
+  });
+  page();
+  const initialRetry = await screen.findByRole('button', { name: 'Retry' });
+  initialRetry.focus();
+  await user.keyboard('{Enter}');
+  const recoveredHeading = await screen.findByRole('heading', { level: 1, name: 'Sign in' });
+  expect(document.activeElement).toBe(recoveredHeading);
 });
 
 it('verifies token removal symmetrically across Space and Account, shows non-secret IDs, handles Hub restart stale Sign out, and redacts secret DOM dumps', async () => {
-  // 1. Navigating Space -> Account and Account -> original Space during a lost token DELETE both verify the exact token ID (A vs B), and rows show non-secret IDs.
+  // 1. Navigating Space -> Account, Account -> original Space, and Account -> other Space during a lost token DELETE verifies the exact token ID and space boundary, and rows show non-secret IDs.
   const replacementToken = { ...token, id: '6'.repeat(32) };
   const sshKeyId = '5'.repeat(32);
   const fingerprint = 'SHA256:' + 's'.repeat(43);
@@ -4069,12 +4116,16 @@ it('verifies token removal symmetrically across Space and Account, shows non-sec
     'space-to-account',
     'account-to-space-deleted',
     'account-to-space-active',
+    'account-to-other-space',
   ] as const) {
     cleanup();
     let deleted = false;
     serve((route) => {
       if (route === 'GET /me/tokens') {
-        const items = deleted && dir !== 'account-to-space-active' ? [replacementToken] : [token];
+        const items =
+          deleted && (dir === 'space-to-account' || dir === 'account-to-space-deleted')
+            ? [replacementToken]
+            : [token];
         return Response.json({ items });
       }
       if (route === 'GET /me/ssh-keys') {
@@ -4095,11 +4146,22 @@ it('verifies token removal symmetrically across Space and Account, shows non-sec
       click('Account');
       await screen.findAllByText(/That access is no longer active/);
       expect(screen.getByText(sshKeyId)).toBeDefined();
+    } else if (dir === 'account-to-other-space') {
+      click('Account');
+      await screen.findByText(sshKeyId);
+      click('Revoke token ' + token.name + ' in Personal (private)');
+      click('Research (shared)');
+      await screen.findByRole('heading', { level: 1, name: 'Research' });
+      expect(button('Research (shared)').getAttribute('aria-current')).toBe('true');
+      await screen.findAllByText(/The removal could not be confirmed\. Check the original list/);
+      expect(screen.queryByText(/no longer active/)).toBeNull();
     } else {
       click('Account');
       await screen.findByText(sshKeyId);
       click('Revoke token ' + token.name + ' in Personal (private)');
       click('Personal (private)');
+      await screen.findByRole('heading', { level: 1, name: 'Personal' });
+      expect(button('Personal (private)').getAttribute('aria-current')).toBe('true');
       await screen.findAllByText(
         dir === 'account-to-space-active'
           ? /That access is still active/
@@ -4169,107 +4231,167 @@ it('verifies token removal symmetrically across Space and Account, shows non-sec
   expect(rootMessage.includes('[redacted secret]')).toBe(true);
 });
 
-it.each(['audit-down', 'pre-click-rotation', 'colleague-swap', 'storage-delete-503'] as const)(
-  'handles concurrent two-tab Sign out reliably (%s)',
-  async (mode) => {
-    const holdPrecheck = Promise.withResolvers<Response>();
-    let signedOut = false;
-    let precheckHeld = false;
-    let auditDown = false;
-    let deleteFails = false;
-    const calls = serve((route, init) => {
-      if (route === 'GET /session') {
-        if (auditDown) {
-          return unavailable();
-        }
-        if (signedOut) {
-          return unverified();
-        }
-        if (mode === 'colleague-swap' && precheckHeld) {
-          return snapshot(colleague);
-        }
-        if (precheckHeld) {
-          precheckHeld = false;
-          return holdPrecheck.promise;
-        }
-        return snapshot(admin);
+it.each([
+  'audit-down',
+  'rejected-password',
+  'pre-click-rotation',
+  'pre-click-storage-audit-down',
+  'colleague-swap',
+  'storage-delete-503',
+] as const)('handles concurrent two-tab Sign out reliably (%s)', async (mode) => {
+  const holdPut = Promise.withResolvers<Response>();
+  const putStarted = Promise.withResolvers<void>();
+  let activeSession: typeof admin | typeof colleague | null = admin;
+  let auditDown = false;
+  let deleteFails = false;
+  const calls = serve((route, init) => {
+    if (route === 'GET /session') {
+      if (auditDown) {
+        return unavailable();
       }
-      if (route === 'PUT /me/password') {
-        if (mode === 'audit-down') {
-          auditDown = true;
-          return unavailable();
-        }
-        return Response.json({ error: 'invalid_password' }, { status: 403 });
+      return activeSession ? snapshot(activeSession) : unverified();
+    }
+    if (route === 'POST /session') {
+      activeSession = colleague;
+      if (mode === 'colleague-swap') {
+        auditDown = true;
       }
-      if (route === 'DELETE /session') {
-        if (mode === 'colleague-swap') {
-          return Response.json({ error: 'stale_session' }, { status: 403 });
-        }
-        if (deleteFails) {
-          deleteFails = false;
-          return unavailable();
-        }
-        expect(header(init, 'X-CSRF-Token') === admin.csrfToken).toBe(true);
-        signedOut = true;
-        return ok();
+      return snapshot(colleague);
+    }
+    if (route === 'PUT /me/password') {
+      putStarted.resolve();
+      return holdPut.promise;
+    }
+    if (route === 'DELETE /session') {
+      const csrf = header(init, 'X-CSRF-Token');
+      if (!activeSession) {
+        return unverified();
       }
-    });
-    const tabA = open();
-    await vi.waitFor(() => expect(tabA.snapshot().kind).toBe('dashboard'));
-    const tabB = open();
-    await vi.waitFor(() => expect(tabB.snapshot().kind).toBe('dashboard'));
-
-    if (mode === 'pre-click-rotation') {
-      localStorage.setItem(marker, 'rotated-before-click');
-      act(() => tabB.changeCookie({ kind: 'logout' }));
-      await vi.waitFor(() => expect(tabB.snapshot().kind).toBe('guest'));
-      expect(calls.filter(({ route }) => route === 'DELETE /session')).toHaveLength(1);
-      return;
+      if (csrf !== activeSession.csrfToken) {
+        return Response.json({ error: 'stale_session' }, { status: 403 });
+      }
+      if (deleteFails) {
+        deleteFails = false;
+        return unavailable();
+      }
+      activeSession = null;
+      return ok();
     }
+  });
+  const tabA = open();
+  await vi.waitFor(() => expect(tabA.snapshot().kind).toBe('dashboard'));
+  const tabB = open();
+  await vi.waitFor(() => expect(tabB.snapshot().kind).toBe('dashboard'));
 
-    if (mode === 'colleague-swap') {
-      precheckHeld = true;
-      localStorage.setItem(marker, 'colleague-login');
-      act(() => tabB.changeCookie({ kind: 'logout' }));
-      await vi.waitFor(() => {
-        const snap = tabB.snapshot();
-        expect(snap.kind === 'dashboard' && snap.session.actorId === colleague.actorId).toBe(true);
-      });
-      expect(signedOut).toBe(false);
-      return;
-    }
-
-    precheckHeld = true;
-    act(() =>
-      tabA.changeCookie({
-        kind: 'password',
-        currentPassword: password,
-        newPassword: password + '2',
-      }),
-    );
-    if (mode === 'storage-delete-503') {
-      deleteFails = true;
-    }
+  if (mode === 'pre-click-rotation') {
+    localStorage.setItem(marker, 'rotated-before-click');
+    const start = calls.length;
     act(() => tabB.changeCookie({ kind: 'logout' }));
-    if (mode === 'storage-delete-503') {
-      localStorage.setItem(marker, 'tab-a-rotated');
+    await vi.waitFor(() => expect(tabB.snapshot().kind).toBe('guest'));
+    const after = calls.slice(start);
+    expect(after.map(({ route }) => route)).toEqual(['DELETE /session']);
+    expect(after[0]?.locked).toBe(true);
+    expect(header(after[0]!.init, 'X-CSRF-Token') === admin.csrfToken).toBe(true);
+    expect(localStorage.getItem(marker)).not.toBe('rotated-before-click');
+    return;
+  }
+
+  if (mode === 'pre-click-storage-audit-down') {
+    auditDown = true;
+    localStorage.setItem(marker, 'tab-a-put-failed');
+    act(() => {
       window.dispatchEvent(new StorageEvent('storage', { key: marker }));
-    }
-    holdPrecheck.resolve(snapshot(admin));
-    if (mode === 'storage-delete-503') {
-      await vi.waitFor(() => {
-        const snap = tabB.snapshot();
-        expect(
-          snap.kind === 'dashboard' &&
-            Boolean(snap.notice?.text.includes('Could not confirm sign-out')),
-        ).toBe(true);
-      });
-    } else {
-      await vi.waitFor(() => expect(tabB.snapshot().kind).toBe('guest'));
-    }
-    expect(calls.filter(({ route }) => route === 'DELETE /session')).toHaveLength(1);
-  },
-);
+    });
+    await vi.waitFor(() => {
+      const snap = tabB.snapshot();
+      expect(snap.kind === 'problem' && snap.canSignOut).toBe(true);
+    });
+    const start = calls.length;
+    act(() => tabB.changeCookie({ kind: 'logout' }));
+    await vi.waitFor(() => expect(tabB.snapshot().kind).toBe('guest'));
+    const after = calls.slice(start);
+    expect(after.map(({ route }) => route)).toEqual(['DELETE /session']);
+    expect(after[0]?.locked).toBe(true);
+    expect(header(after[0]!.init, 'X-CSRF-Token') === admin.csrfToken).toBe(true);
+    expect(localStorage.getItem(marker)).not.toBe('tab-a-put-failed');
+    return;
+  }
+
+  if (mode === 'colleague-swap') {
+    // Tab A switches to colleague, then audit fails while A is still signed in as colleague.
+    activeSession = null;
+    act(() => tabA.refresh());
+    await vi.waitFor(() => expect(tabA.snapshot().kind).toBe('guest'));
+    act(() => tabA.changeCookie({ kind: 'login', login: colleague.login, password }));
+    await vi.waitFor(() => {
+      const snap = tabA.snapshot();
+      expect(snap.kind === 'problem' && snap.canSignOut).toBe(true);
+    });
+    const colleagueMarker = localStorage.getItem(marker);
+    expect(colleagueMarker).not.toBeNull();
+    // Stale Tab B sends DELETE with admin's CSRF directly -> 403 stale_session without rotating marker or disturbing Tab A.
+    const start = calls.length;
+    act(() => tabB.changeCookie({ kind: 'logout' }));
+    await vi.waitFor(() => {
+      const snap = tabB.snapshot();
+      expect(snap.kind === 'problem' && !snap.canSignOut).toBe(true);
+    });
+    const staleCalls = calls.slice(start);
+    expect(staleCalls[0]?.route).toBe('DELETE /session');
+    expect(staleCalls[0]?.locked).toBe(true);
+    expect(header(staleCalls[0]!.init, 'X-CSRF-Token') === admin.csrfToken).toBe(true);
+    expect(staleCalls.filter(({ route }) => route === 'DELETE /session')).toHaveLength(1);
+    expect(localStorage.getItem(marker)).toBe(colleagueMarker);
+    // Colleague in Tab A still has live Sign out and can end the colleague session while audit stays down.
+    const snapA = tabA.snapshot();
+    expect(snapA.kind === 'problem' && snapA.canSignOut).toBe(true);
+    act(() => tabA.changeCookie({ kind: 'logout' }));
+    await vi.waitFor(() => expect(tabA.snapshot().kind).toBe('guest'));
+    expect(activeSession).toBeNull();
+    return;
+  }
+
+  act(() =>
+    tabA.changeCookie({
+      kind: 'password',
+      currentPassword: password,
+      newPassword: password + '2',
+    }),
+  );
+  await putStarted.promise;
+  if (mode === 'storage-delete-503') {
+    deleteFails = true;
+  }
+  const beforeLogout = calls.length;
+  act(() => tabB.changeCookie({ kind: 'logout' }));
+  if (mode === 'storage-delete-503') {
+    act(() => {
+      window.dispatchEvent(new StorageEvent('storage', { key: marker }));
+    });
+  }
+  if (mode === 'audit-down') {
+    auditDown = true;
+    holdPut.resolve(unavailable());
+  } else {
+    holdPut.resolve(Response.json({ error: 'invalid_password' }, { status: 403 }));
+  }
+  if (mode === 'storage-delete-503') {
+    await vi.waitFor(() => {
+      const snap = tabB.snapshot();
+      expect(
+        snap.kind === 'dashboard' &&
+          Boolean(snap.notice?.text.includes('Could not confirm sign-out')),
+      ).toBe(true);
+    });
+  } else {
+    await vi.waitFor(() => expect(tabB.snapshot().kind).toBe('guest'));
+  }
+  expect(calls.filter(({ route }) => route === 'PUT /me/password')).toHaveLength(1);
+  const deleteCalls = calls.slice(beforeLogout).filter(({ route }) => route === 'DELETE /session');
+  expect(deleteCalls).toHaveLength(1);
+  expect(deleteCalls[0]?.locked).toBe(true);
+  expect(header(deleteCalls[0]!.init, 'X-CSRF-Token') === admin.csrfToken).toBe(true);
+});
 
 it('detects Hub switch during delayed initial GET /status on a cold start with empty localStorage', async () => {
   expect(localStorage.getItem(marker)).toBeNull();

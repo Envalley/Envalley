@@ -985,15 +985,17 @@ fn terminal_input_hides_whole_paste_restores_echo_and_flushes_on_signals() {
         String::from_utf8_lossy(&buf).into_owned()
     }
 
-    // 1. Whole-paste init preserves mixed-case UTF-8 even under ISTRIP|IUCLC|INLCR|-ICRNL without echoing and restores terminal modes.
+    // 1. Whole-paste init preserves mixed-case UTF-8 (including multibyte backspace under -IUTF8 and mixed CR/LF under ISTRIP|IUCLC|INLCR|IGNCR|-ICRNL) without echoing and restores terminal modes.
     let root = tempdir().unwrap();
     let dir = root.path().join("store");
     let (mut master, peer) = open_pty();
     let mut initial_attrs = tcgetattr(&peer).unwrap();
     initial_attrs
         .input_modes
-        .insert(InputModes::ISTRIP | InputModes::IUCLC | InputModes::INLCR);
-    initial_attrs.input_modes.remove(InputModes::ICRNL);
+        .insert(InputModes::ISTRIP | InputModes::IUCLC | InputModes::INLCR | InputModes::IGNCR);
+    initial_attrs
+        .input_modes
+        .remove(InputModes::ICRNL | InputModes::IUTF8);
     tcsetattr(&peer, OptionalActions::Now, &initial_attrs).unwrap();
     let stdin_fd = peer.try_clone().unwrap();
     let mut child = Process::spawn_with_io(
@@ -1002,21 +1004,25 @@ fn terminal_input_hides_whole_paste_restores_echo_and_flushes_on_signals() {
         Stdio::piped(),
     );
     wait_hidden(&peer);
+    let active = tcgetattr(&peer).unwrap();
+    assert!(!active.input_modes.intersects(
+        InputModes::ISTRIP | InputModes::IUCLC | InputModes::INLCR | InputModes::IGNCR
+    ));
+    assert!(
+        active
+            .input_modes
+            .contains(InputModes::ICRNL | InputModes::IUTF8)
+    );
     let secret = "Synthetic Éxample Pty Password";
     master
-        .write_all(format!("admin\r{secret}\r{secret}\r").as_bytes())
+        .write_all(format!("admin\r{secret}é\x7f\n{secret}\r").as_bytes())
         .unwrap();
     assert!(child.wait().success());
     let transcript = drain_master(&mut master);
     assert!(!transcript.contains("admin") && !transcript.contains(secret));
     let restored = tcgetattr(&peer).unwrap();
     assert!(restored.local_modes.contains(LocalModes::ECHO));
-    assert!(
-        restored
-            .input_modes
-            .contains(InputModes::ISTRIP | InputModes::IUCLC | InputModes::INLCR)
-    );
-    assert!(!restored.input_modes.contains(InputModes::ICRNL));
+    assert_eq!(restored.input_modes, initial_attrs.input_modes);
     assert!(inspect(&dir, 0).contains("Consistent installation"));
     let db = rusqlite::Connection::open(dir.join("hub.sqlite3")).unwrap();
     let phc: String = db

@@ -49,6 +49,7 @@ export function Create({
   label: string;
 }) {
   const [invalid, setInvalid] = useState(false);
+  const invalidMessage = 'Use 1–80 characters after trimming spaces. Avoid control characters.';
   return (
     <form
       method="post"
@@ -71,10 +72,15 @@ export function Create({
       <FormField
         label={label + ' name'}
         status={invalid ? 'danger' : undefined}
-        message={invalid && 'Use 1–80 characters after trimming spaces. Avoid control characters.'}
+        message={invalid && invalidMessage}
       >
         <Input required name="name" autoComplete="off" onChange={() => setInvalid(false)} />
       </FormField>
+      {invalid && (
+        <span className="unica-visually-hidden" role="alert">
+          {invalidMessage}
+        </span>
+      )}
       <Button type="submit">Create {label.toLowerCase()}</Button>
     </form>
   );

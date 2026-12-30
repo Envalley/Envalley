@@ -96,7 +96,9 @@ async fn hidden(mut tty: &File, initializing: bool) -> Result<(String, String, S
     hidden
         .input_modes
         .remove(InputModes::ISTRIP | InputModes::IUCLC | InputModes::INLCR | InputModes::IGNCR);
-    hidden.input_modes.insert(InputModes::ICRNL);
+    hidden
+        .input_modes
+        .insert(InputModes::ICRNL | InputModes::IUTF8);
     hidden
         .local_modes
         .remove(LocalModes::ECHO | LocalModes::ECHONL);
