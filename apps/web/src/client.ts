@@ -389,7 +389,11 @@ export class Client {
     );
   }
 
-  private current(signal: AbortSignal) {
+  private ownsMarker() {
+    return this.generation !== null && this.sessionGeneration === this.generation;
+  }
+
+  private current(signal: AbortSignal, warnOthers = false) {
     if (signal.aborted || !this.connection) {
       return false;
     }
@@ -398,7 +402,7 @@ export class Client {
         return true;
       }
     } catch {
-      this.storageBlocked();
+      this.storageBlocked(undefined, warnOthers);
       return false;
     }
     this.recheck({ notice: this.generation === null ? null : changed });
@@ -496,34 +500,33 @@ export class Client {
 
   // Verify the identity shown to the user before sending guest credentials.
   // The receiving Hub also checks the Store ID on the write itself.
-  private async checkStore(signal: AbortSignal, invalidateSibling = false) {
+  private async checkStore(signal: AbortSignal) {
     const status = await hub.getStatus(AbortSignal.any([signal, AbortSignal.timeout(5000)]));
     if (signal.aborted || !this.connection) {
       return false;
     }
     const previous = this.connection.status;
     const hadSession = this.session !== null;
-    if (previous.runId !== status.runId || previous.storeId !== status.storeId) {
+    const owns = this.ownsMarker();
+    const changedHub = previous.storeId !== status.storeId;
+    const restarted = !changedHub && previous.runId !== status.runId;
+    if (changedHub || restarted) {
       this.connection.status = status;
       this.connection.publish(status);
     }
-    if (previous.storeId !== status.storeId) {
+    if (changedHub) {
       this.resetContext();
       this.noteContext('switched');
-    } else if (previous.runId !== status.runId && hadSession) {
+    } else if (restarted && hadSession) {
       this.staleSession = true;
     }
-    if (!this.current(signal)) {
+    if (!this.current(signal, owns && (changedHub || restarted))) {
       return false;
     }
-    if (
-      invalidateSibling &&
-      (previous.storeId !== status.storeId || previous.runId !== status.runId) &&
-      !this.invalidateMarker()
-    ) {
+    if (owns && (changedHub || restarted) && !this.invalidateMarker()) {
       return false;
     }
-    if (previous.storeId === status.storeId) {
+    if (!changedHub) {
       return true;
     }
     const read = await this.readSession(signal, false);
@@ -538,11 +541,11 @@ export class Client {
     allowSwitch = true,
   ): Promise<{ ok: true; session: hub.LiveSession | null } | { ok: false }> {
     const session = await hub.getSession(signal);
-    if (!this.current(signal) || !this.connection) {
+    if (!this.current(signal, !session && this.ownsMarker()) || !this.connection) {
       return { ok: false };
     }
     if (session && session.storeId !== this.connection.status.storeId) {
-      this.resetContext();
+      this.resetContext(this.ownsMarker());
       if (this.view.kind !== 'waiting') {
         this.show({ kind: 'waiting' });
       }
@@ -557,11 +560,13 @@ export class Client {
     return { ok: true, session };
   }
 
-  private resetContext() {
+  private resetContext(keepOwner = false) {
     window.clearTimeout(this.expiry);
     this.checkingExpiry = false;
     this.session = null;
-    this.sessionGeneration = null;
+    if (!keepOwner) {
+      this.sessionGeneration = null;
+    }
     this.loginRunId = null;
     this.staleSession = false;
     this.invitation = null;
@@ -577,12 +582,10 @@ export class Client {
     notice = null,
     invitation,
     initial = false,
-    invalidateOwn = false,
   }: {
     notice?: Notice | null;
     invitation?: string | null;
     initial?: boolean;
-    invalidateOwn?: boolean;
   } = {}) {
     if (!this.connection) {
       return;
@@ -590,21 +593,13 @@ export class Client {
     const signal = this.begin();
     this.clearObserved();
     const invited = (invitation !== undefined ? invitation : this.invitation) !== null;
-    let ownsMarker = false;
     try {
       if (!navigator.locks || !crypto.randomUUID) {
         this.locksBlocked(invited);
         return;
       }
       const marker = localStorage.getItem(sessionKey);
-      const markerChanged = this.generation !== null && this.generation !== marker;
-      ownsMarker =
-        !markerChanged &&
-        (invalidateOwn ||
-          (this.session !== null &&
-            this.generation !== null &&
-            this.sessionGeneration === this.generation));
-      if (markerChanged) {
+      if (this.generation !== null && this.generation !== marker) {
         const prior = this.staleSession ? null : this.session;
         this.resetContext();
         this.session = prior;
@@ -622,7 +617,7 @@ export class Client {
       }
       this.generation = marker;
     } catch {
-      this.storageBlocked(invited);
+      this.storageBlocked(invited, this.staleSession && this.ownsMarker());
       return;
     }
     this.locked(signal, async () => {
@@ -634,22 +629,20 @@ export class Client {
         try {
           localStorage.setItem(sessionKey, this.generation);
         } catch {
+          if (this.staleSession && this.ownsMarker()) {
+            this.invalidateMarker();
+            return;
+          }
           this.storageBlocked();
           return;
         }
       }
-      const markerBeforeCheck = this.generation;
-      if (!initial && (!(await this.checkStore(signal, ownsMarker)) || !this.current(signal))) {
+      if (!initial && (!(await this.checkStore(signal)) || !this.current(signal))) {
         return;
       }
       const read = await this.readSession(signal);
       if (read.ok && this.current(signal)) {
-        if (
-          !read.session &&
-          ownsMarker &&
-          this.generation === markerBeforeCheck &&
-          !this.invalidateMarker()
-        ) {
+        if (!read.session && this.ownsMarker() && !this.invalidateMarker()) {
           return;
         }
         this.install(read.session, notice);
@@ -756,6 +749,9 @@ export class Client {
       const marker = crypto.randomUUID();
       localStorage.setItem(sessionKey, marker);
       this.generation = marker;
+      if (this.session !== null) {
+        this.sessionGeneration = marker;
+      }
       return true;
     } catch {
       this.storageBlocked();
@@ -764,6 +760,7 @@ export class Client {
   }
 
   private invalidateMarker() {
+    this.sessionGeneration = null;
     try {
       const next = crypto.randomUUID();
       localStorage.setItem(sessionKey, next);
@@ -831,7 +828,7 @@ export class Client {
             this.resetContext();
           } else {
             this.session = null;
-            this.sessionGeneration = null;
+            this.staleSession = true;
           }
           this.noteContext('changed');
         }
@@ -843,6 +840,9 @@ export class Client {
           return;
         }
         if (replaced) {
+          if (!before && this.ownsMarker() && !this.invalidateMarker()) {
+            return;
+          }
           this.install(before, changed);
           return;
         }
@@ -863,6 +863,7 @@ export class Client {
             const next = crypto.randomUUID();
             localStorage.setItem(sessionKey, next);
             this.generation = next;
+            this.sessionGeneration = syncOnMismatch && this.session !== null ? next : null;
             rotated = true;
             invalidated = true;
             return true;
@@ -872,6 +873,7 @@ export class Client {
               try {
                 localStorage.removeItem(sessionKey);
                 this.generation = null;
+                this.sessionGeneration = null;
                 invalidated = true;
               } catch {
                 // Other windows could not be notified; warn in the terminal message.
@@ -1066,11 +1068,15 @@ export class Client {
               this.noteContext('changed');
             }
             if (action.kind === 'password') {
-              this.pending = sessionStale
-                ? null
-                : { kind: 'settled', notice: explained, scope: 'session' };
+              this.pending =
+                sessionStale || this.invitation !== null
+                  ? null
+                  : { kind: 'settled', notice: explained, scope: 'session' };
             } else if (action.kind === 'login' && error.code !== 'session_active') {
-              this.pending = { kind: 'settled', notice: explained, scope: 'session' };
+              this.pending =
+                this.invitation !== null
+                  ? null
+                  : { kind: 'settled', notice: explained, scope: 'session' };
             }
           }
           if (!this.current(signal)) {
@@ -1192,6 +1198,14 @@ export class Client {
     hub
       .accept(token, password, storeId, signal)
       .then(({ login }) => {
+        if (signal.aborted || !this.connection) {
+          return;
+        }
+        this.pending = {
+          kind: 'settled',
+          notice: success('Account created. Sign in to continue.'),
+          scope: 'session',
+        };
         if (!this.current(signal)) {
           return;
         }
@@ -1319,11 +1333,7 @@ export class Client {
     if (hub.stale(error)) {
       // Recheck before delivering recovery advice to this same session or a
       // signed-out view. Never carry a resource ID across an auth failure.
-      const ownsMarker =
-        this.session !== null &&
-        this.generation !== null &&
-        this.sessionGeneration === this.generation;
-      this.staleSession = true;
+      const owns = this.ownsMarker();
       if (
         error instanceof hub.HubError &&
         error.status === 401 &&
@@ -1339,10 +1349,11 @@ export class Client {
       if (this.pendingRemoval()) {
         this.pending = { kind: 'uncertain', what: 'removal' };
       } else if (!this.pending) {
-        this.resetContext();
+        this.resetContext(owns);
       }
+      this.staleSession = true;
       if (recheck) {
-        this.recheck({ notice: changed, invalidateOwn: ownsMarker });
+        this.recheck({ notice: changed });
       } else {
         this.problem(unavailable);
       }
@@ -1458,9 +1469,6 @@ export class Client {
             : explain(error, unavailable);
         this.pending = { kind: 'settled', notice: rejected, scope: 'list' };
       }
-      if (!this.current(signal)) {
-        return;
-      }
     }
     if (signal.aborted || !this.connection) {
       return;
@@ -1492,11 +1500,14 @@ export class Client {
               this.resetContext();
             } else {
               this.session = null;
-              this.sessionGeneration = null;
+              this.staleSession = true;
             }
             this.noteContext('changed');
             this.show({ kind: 'waiting' });
             if (!(await this.checkStore(signal)) || !this.current(signal)) {
+              return;
+            }
+            if (!user && this.ownsMarker() && !this.invalidateMarker()) {
               return;
             }
             this.install(user, changed);

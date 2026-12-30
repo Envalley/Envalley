@@ -5386,7 +5386,14 @@ it('does not install a session or schedule expiry timers after disconnecting dur
 
 it.each([
   'refresh-restart',
+  'refresh-remote-revoke',
   'navigate-401-restart',
+  'navigate-401-status-503-retry',
+  'password-preflight-401-restart',
+  'issued-verify-401-restart',
+  'readsession-store-switch',
+  'stale-quota-remove-fallback',
+  'restart-getItem-warn-others',
   'sibling-relogin-503-retry',
   'logout-403-then-401',
   'logout-401-external-marker-swap',
@@ -5400,33 +5407,74 @@ it.each([
       configurable: true,
     });
     const restartedStatus = { ...status, runId: '9'.repeat(32) };
+    const hubB = { storeId: 'b'.repeat(32), runId: 'e'.repeat(32) };
+    const colleagueB: Session = { ...colleague, storeId: hubB.storeId };
+    const secondToken = { ...token, id: 'e'.repeat(32), name: 'Second' };
     let currentStatus = status;
     let active: Session | null = admin;
     let issuedToken = false;
+    let issuedSecondToken = false;
     let failAccountRead = false;
     let statusUnavailable = false;
     let sessionUnavailable = false;
     let deleteStarted = false;
+    let holdNextSession = false;
+    let sessionHeld = false;
+    let holdNextStatus = false;
+    let statusHeld = false;
+    let switchSessionOnNextRead = false;
+    let restartOnNextSession = false;
     const pendingDelete = Promise.withResolvers<Response>();
+    const pendingSession = Promise.withResolvers<Response>();
+    const pendingStatus = Promise.withResolvers<Response>();
     serve((route, init) => {
       if (route === 'GET /status') {
+        if (holdNextStatus && !statusHeld) {
+          statusHeld = true;
+          return pendingStatus.promise;
+        }
         return statusUnavailable ? unavailable() : Response.json(currentStatus);
       }
       if (route === 'GET /session') {
+        if (holdNextSession && !sessionHeld) {
+          sessionHeld = true;
+          return pendingSession.promise;
+        }
+        if (switchSessionOnNextRead) {
+          switchSessionOnNextRead = false;
+          currentStatus = hubB;
+          active = colleagueB;
+          return snapshot(colleagueB);
+        }
+        if (restartOnNextSession) {
+          restartOnNextSession = false;
+          currentStatus = restartedStatus;
+          active = null;
+          return unverified();
+        }
         if (sessionUnavailable) {
           return unavailable();
         }
         return active ? snapshot(active) : unverified();
       }
       if (route === 'POST /me/tokens') {
-        issuedToken = true;
-        return issued({ ...token, token: secret });
+        if (!issuedToken) {
+          issuedToken = true;
+          return issued({ ...token, token: secret });
+        }
+        issuedSecondToken = true;
+        if (mode === 'issued-verify-401-restart') {
+          restartOnNextSession = true;
+        }
+        return issued({ ...secondToken, token: 'z'.repeat(43) });
       }
       if (route === 'GET /me/tokens') {
         if (failAccountRead) {
           return unverified();
         }
-        return Response.json({ items: issuedToken ? [token] : [] });
+        return Response.json({
+          items: [...(issuedToken ? [token] : []), ...(issuedSecondToken ? [secondToken] : [])],
+        });
       }
       if (route === 'GET /spaces') {
         if (sessionUnavailable) {
@@ -5451,7 +5499,7 @@ it.each([
       }
     });
 
-    if (mode === 'refresh-restart' || mode === 'navigate-401-restart') {
+    const openRevealedPair = async () => {
       const first = page();
       await screen.findByText(admin.actorId);
       input('Token name', token.name);
@@ -5465,25 +5513,138 @@ it.each([
       await vi.waitFor(() => expect(second.snapshot().kind).toBe('dashboard'));
       const markerBefore = localStorage.getItem(marker);
       expect(markerBefore).not.toBeNull();
-      currentStatus = restartedStatus;
-      active = null;
-      if (mode === 'navigate-401-restart') {
+      return { first, second, revealed: revealed.secret, markerBefore };
+    };
+
+    if (
+      mode === 'refresh-restart' ||
+      mode === 'refresh-remote-revoke' ||
+      mode === 'navigate-401-restart' ||
+      mode === 'navigate-401-status-503-retry' ||
+      mode === 'password-preflight-401-restart' ||
+      mode === 'issued-verify-401-restart' ||
+      mode === 'readsession-store-switch'
+    ) {
+      const { first, second, revealed, markerBefore } = await openRevealedPair();
+      if (mode === 'refresh-restart') {
+        currentStatus = restartedStatus;
+        active = null;
+        holdNextSession = true;
+        act(() => second.refresh());
+        await vi.waitFor(() => expect(sessionHeld).toBe(true));
+        // Prove checkStore() invalidates sibling windows before GET /session resolves.
+        const markerDuringSession = localStorage.getItem(marker);
+        expect(markerDuringSession).not.toBe(markerBefore);
+        await expect(first.copy(revealed)).rejects.toThrow('Access changed');
+        expect(copy.mock.calls.length).toBe(0);
+        expectSecretHidden(secret);
+        pendingSession.resolve(unverified());
+        await vi.waitFor(() => expect(second.snapshot().kind).toBe('guest'));
+        act(() => {
+          window.dispatchEvent(new StorageEvent('storage', { key: marker }));
+        });
+        await vi.waitFor(() => expect(first.snapshot().kind).toBe('guest'));
+        expect(localStorage.getItem(marker)).toBe(markerDuringSession);
+        return;
+      }
+
+      if (mode === 'refresh-remote-revoke') {
+        // Keep runId unchanged so only !read.session can rotate the marker.
+        active = null;
+        act(() => second.refresh());
+      } else if (mode === 'navigate-401-restart') {
+        currentStatus = restartedStatus;
+        active = null;
         failAccountRead = true;
         act(() => second.navigate({ kind: 'account' }));
+      } else if (mode === 'navigate-401-status-503-retry') {
+        currentStatus = restartedStatus;
+        active = null;
+        failAccountRead = true;
+        statusUnavailable = true;
+        act(() => second.navigate({ kind: 'account' }));
+        await vi.waitFor(() =>
+          expect(safeView(second.snapshot())).toMatchObject({ kind: 'problem', retry: true }),
+        );
+        expect(localStorage.getItem(marker)).toBe(markerBefore);
+        statusUnavailable = false;
+        act(() => second.refresh());
+      } else if (mode === 'password-preflight-401-restart') {
+        currentStatus = restartedStatus;
+        active = null;
+        act(() =>
+          second.changeCookie({
+            kind: 'password',
+            currentPassword: password,
+            newPassword: password + '2',
+          }),
+        );
+      } else if (mode === 'issued-verify-401-restart') {
+        act(() => second.change({ kind: 'token', name: secondToken.name }));
       } else {
+        switchSessionOnNextRead = true;
         act(() => second.refresh());
       }
-      await vi.waitFor(() => expect(second.snapshot().kind).toBe('guest'));
+
+      const expectedSecondKind = mode === 'readsession-store-switch' ? 'dashboard' : 'guest';
+      await vi.waitFor(() => expect(second.snapshot().kind).toBe(expectedSecondKind));
       const markerAfter = localStorage.getItem(marker);
       expect(markerAfter).not.toBe(markerBefore);
-      await expect(first.copy(revealed.secret)).rejects.toThrow('Access changed');
+      await expect(first.copy(revealed)).rejects.toThrow('Access changed');
       expect(copy.mock.calls.length).toBe(0);
       expectSecretHidden(secret);
       act(() => {
         window.dispatchEvent(new StorageEvent('storage', { key: marker }));
       });
-      await vi.waitFor(() => expect(first.snapshot().kind).toBe('guest'));
+      await vi.waitFor(() => expect(first.snapshot().kind).toBe(expectedSecondKind));
       expect(localStorage.getItem(marker)).toBe(markerAfter);
+      return;
+    }
+
+    if (mode === 'stale-quota-remove-fallback') {
+      const { first, second, revealed } = await openRevealedPair();
+      failAccountRead = true;
+      vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+        throw new DOMException('Quota exceeded', 'QuotaExceededError');
+      });
+      act(() => second.navigate({ kind: 'account' }));
+      await vi.waitFor(() =>
+        expect(safeView(second.snapshot())).toEqual({
+          kind: 'problem',
+          message: 'Allow site storage in your browser and reload this page.',
+          retry: false,
+          canSignOut: false,
+        }),
+      );
+      expect(localStorage.getItem(marker)).toBeNull();
+      await expect(first.copy(revealed)).rejects.toThrow('Access changed');
+      expect(copy.mock.calls.length).toBe(0);
+      expectSecretHidden(secret);
+      vi.restoreAllMocks();
+      return;
+    }
+
+    if (mode === 'restart-getItem-warn-others') {
+      const { second } = await openRevealedPair();
+      currentStatus = restartedStatus;
+      active = null;
+      holdNextStatus = true;
+      act(() => second.refresh());
+      await vi.waitFor(() => expect(statusHeld).toBe(true));
+      vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
+        throw new DOMException('Denied', 'SecurityError');
+      });
+      pendingStatus.resolve(Response.json(restartedStatus));
+      await vi.waitFor(() =>
+        expect(safeView(second.snapshot())).toEqual({
+          kind: 'problem',
+          message:
+            'Close any other open windows for this address. Allow site storage in your browser and reload this page.',
+          retry: false,
+          canSignOut: false,
+        }),
+      );
+      vi.restoreAllMocks();
       return;
     }
 
@@ -5569,26 +5730,35 @@ it.each([
   'password-503-hashchange-200-same',
   'password-503-hashchange-200-replaced',
   'password-403-503-hashchange-200',
+  'inflight-password-403-hashchange',
   'login-401-503-hashchange-401',
   'login-429-503-hashchange-401',
+  'inflight-login-429-hashchange',
 ] as const)(
   'handles invitation links cleanly across prior password and login outcomes (%s)',
   async (mode) => {
     localStorage.clear();
     const pendingSession = Promise.withResolvers<Response>();
+    const pendingWrite = Promise.withResolvers<Response>();
     let submitted = false;
     let heldFirst = false;
     let sessionUnavailable = false;
-    const guestStart = mode.startsWith('login-');
+    const guestStart = mode.startsWith('login-') || mode === 'inflight-login-429-hashchange';
     serve((route) => {
       if (route === 'PUT /me/password') {
         submitted = true;
+        if (mode === 'inflight-password-403-hashchange') {
+          return pendingWrite.promise;
+        }
         return mode === 'password-403-503-hashchange-200'
           ? Response.json({ error: 'invalid_password' }, { status: 403 })
           : unavailable();
       }
       if (route === 'POST /session') {
         submitted = true;
+        if (mode === 'inflight-login-429-hashchange') {
+          return pendingWrite.promise;
+        }
         return mode === 'login-429-503-hashchange-401'
           ? Response.json({ error: 'rate_limited' }, { status: 429 })
           : Response.json({ error: 'invalid_credentials' }, { status: 401 });
@@ -5614,6 +5784,24 @@ it.each([
     });
 
     const client = page();
+    if (mode === 'inflight-login-429-hashchange') {
+      await screen.findByLabelText('Login');
+      input('Login', admin.login);
+      input('Password', password);
+      click('Sign in');
+      await vi.waitFor(() => expect(submitted).toBe(true));
+      const unwatch = watchInvitations(client);
+      history.replaceState(null, '', '/#invite=' + secret);
+      act(() => {
+        window.dispatchEvent(new HashChangeEvent('hashchange'));
+      });
+      unwatch();
+      pendingWrite.resolve(Response.json({ error: 'rate_limited' }, { status: 429 }));
+      await screen.findByRole('button', { name: 'Accept invitation' });
+      expect(screen.queryByText(/Too many requests/)).toBeNull();
+      return;
+    }
+
     if (guestStart) {
       await screen.findByLabelText('Login');
       sessionUnavailable = true;
@@ -5635,6 +5823,30 @@ it.each([
     }
 
     await screen.findByText(admin.actorId);
+    if (mode === 'inflight-password-403-hashchange') {
+      act(() =>
+        client.changeCookie({
+          kind: 'password',
+          currentPassword: password,
+          newPassword: password + '2',
+        }),
+      );
+      await vi.waitFor(() => expect(submitted).toBe(true));
+      const unwatch = watchInvitations(client);
+      history.replaceState(null, '', '/#invite=' + secret);
+      act(() => {
+        window.dispatchEvent(new HashChangeEvent('hashchange'));
+      });
+      unwatch();
+      pendingWrite.resolve(Response.json({ error: 'invalid_password' }, { status: 403 }));
+      await screen.findByText(admin.actorId);
+      await screen.findAllByText(
+        /Sign out and open the invitation link again to create a different account\./,
+      );
+      expect(screen.queryByText(/The current password is incorrect\./)).toBeNull();
+      return;
+    }
+
     if (mode === 'password-403-503-hashchange-200') {
       sessionUnavailable = true;
       act(() =>
@@ -5692,11 +5904,13 @@ it.each([
 );
 
 it.each([
+  'accept-201-storage',
   'accept-429-storage',
   'accept-invalid-storage',
   'accept-503-storage',
   'issue-409-storage',
   'issue-201-locks',
+  'delete-204-storage',
   'cancel-invitation-404-storage',
 ] as const)(
   'preserves confirmed 4xx and recovery guidance across late storage and Web Locks failures (%s)',
@@ -5729,6 +5943,15 @@ it.each([
           return Response.json({ items: issuedToken ? [token] : [] });
         }
       }
+      if (mode === 'delete-204-storage') {
+        if (route === 'GET /me/tokens') {
+          return Response.json({ items: [token] });
+        }
+        if (route === 'DELETE /me/tokens/' + token.id) {
+          started = true;
+          return pending.promise;
+        }
+      }
       if (mode === 'cancel-invitation-404-storage') {
         if (route === 'DELETE ' + managed + '/invitations/' + access.invitations[0]!.id) {
           cancelHit = true;
@@ -5753,18 +5976,22 @@ it.each([
         throw new DOMException('Denied', 'SecurityError');
       });
       pending.resolve(
-        mode === 'accept-429-storage'
-          ? Response.json({ error: 'rate_limited' }, { status: 429 })
-          : mode === 'accept-invalid-storage'
-            ? Response.json({ error: 'invalid_invitation' }, { status: 400 })
-            : unavailable(),
+        mode === 'accept-201-storage'
+          ? issued({ actorId: colleague.actorId, login: colleague.login, spaceId: team.id })
+          : mode === 'accept-429-storage'
+            ? Response.json({ error: 'rate_limited' }, { status: 429 })
+            : mode === 'accept-invalid-storage'
+              ? Response.json({ error: 'invalid_invitation' }, { status: 400 })
+              : unavailable(),
       );
       const expected =
-        mode === 'accept-429-storage'
-          ? 'Too many requests. Try again later. Allow site storage in your browser, then open the invitation link again.'
-          : mode === 'accept-invalid-storage'
-            ? 'This invitation is no longer valid. Ask for a new link. Allow site storage in your browser and reload this page.'
-            : 'Could not confirm your account. Try signing in with your agreed login or ask your administrator to check the member list. Allow site storage in your browser and reload this page.';
+        mode === 'accept-201-storage'
+          ? 'Account created. Sign in to continue. Allow site storage in your browser and reload this page.'
+          : mode === 'accept-429-storage'
+            ? 'Too many requests. Try again later. Allow site storage in your browser, then open the invitation link again.'
+            : mode === 'accept-invalid-storage'
+              ? 'This invitation is no longer valid. Ask for a new link. Allow site storage in your browser and reload this page.'
+              : 'Could not confirm your account. Try signing in with your agreed login or ask your administrator to check the member list. Allow site storage in your browser and reload this page.';
       await screen.findByText(expected);
       vi.restoreAllMocks();
       return;
@@ -5804,6 +6031,23 @@ it.each([
       );
       expectSecretHidden(secret);
       expect(calls.filter(({ route }) => route === 'POST /me/tokens')).toHaveLength(1);
+      return;
+    }
+
+    if (mode === 'delete-204-storage') {
+      const revokeLabel = 'Revoke token ' + token.name + ' in Personal (private)';
+      await screen.findByRole('button', { name: revokeLabel });
+      click(revokeLabel);
+      await vi.waitFor(() => expect(started).toBe(true));
+      vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
+        throw new DOMException('Denied', 'SecurityError');
+      });
+      pending.resolve(ok());
+      await screen.findByText(
+        'Access removed. Allow site storage in your browser and reload this page.',
+      );
+      expect(screen.queryByText(/could not be confirmed/)).toBeNull();
+      vi.restoreAllMocks();
       return;
     }
 
