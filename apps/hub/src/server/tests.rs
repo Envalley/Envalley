@@ -42,7 +42,7 @@ async fn stalled_response_releases_the_connection_while_serving() {
     };
 
     let root = tempfile::tempdir().unwrap();
-    // 1. Default serve() configures the listener with TCP_USER_TIMEOUT = 30_000 ms.
+    // 1. Default serve() configures the listener with TCP_USER_TIMEOUT = 30_000 ms BEFORE on_ready.
     let default_dir = root.path().join("default");
     Store::init(&default_dir, "admin", &crate::security::secret()).unwrap();
     let default_hub =
@@ -60,15 +60,106 @@ async fn stalled_response_releases_the_connection_while_serving() {
             default_closed.await.unwrap();
         },
         move || {
-            default_started.send(()).unwrap();
+            let observed = tcp_user_timeout(&default_control).unwrap();
+            drop(default_control);
+            default_started.send(observed).unwrap();
             Ok(())
         },
     ));
-    default_ready.await.unwrap();
-    assert_eq!(tcp_user_timeout(&default_control).unwrap(), 30_000);
-    drop(default_control);
+    assert_eq!(default_ready.await.unwrap(), 30_000);
     default_stop.send(()).unwrap();
     timeout(Duration::from_secs(2), default_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+
+    // 1b. limit = 1 genuinely blocks a second request from entering until the first completes.
+    let lim_dir = root.path().join("limit");
+    Store::init(&lim_dir, "admin", &crate::security::secret()).unwrap();
+    let lim_hub = Hub::start(Store::open(&lim_dir).unwrap(), "http://localhost:9000").unwrap();
+    let lim_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let lim_addr = lim_listener.local_addr().unwrap();
+    let first_entered = Arc::new(Notify::new());
+    let release_first = Arc::new(Notify::new());
+    let second_entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (lim_started, lim_ready) = tokio::sync::oneshot::channel();
+    let (lim_stop, lim_closed) = tokio::sync::oneshot::channel();
+    let lim_routes = router(&lim_hub)
+        .route(
+            "/hold",
+            get({
+                let entered = first_entered.clone();
+                let release = release_first.clone();
+                move || async move {
+                    entered.notify_one();
+                    release.notified().await;
+                    "first"
+                }
+            }),
+        )
+        .route(
+            "/probe",
+            get({
+                let flag = second_entered.clone();
+                move || async move {
+                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                    "second"
+                }
+            }),
+        );
+    let lim_task = tokio::spawn(super::serve_with_limit(
+        lim_listener,
+        lim_routes,
+        lim_hub,
+        async move {
+            lim_closed.await.unwrap();
+        },
+        move || {
+            lim_started.send(()).unwrap();
+            Ok(())
+        },
+        1,
+        Duration::from_secs(5),
+        super::TCP_USER_TIMEOUT_MS,
+    ));
+    lim_ready.await.unwrap();
+    let mut first_conn = TcpStream::connect(lim_addr).await.unwrap();
+    first_conn
+        .write_all(b"GET /hold HTTP/1.1\r\nHost: localhost:9000\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(2), first_entered.notified())
+        .await
+        .unwrap();
+    let mut second_conn = TcpStream::connect(lim_addr).await.unwrap();
+    second_conn
+        .write_all(b"GET /probe HTTP/1.1\r\nHost: localhost:9000\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!second_entered.load(std::sync::atomic::Ordering::SeqCst));
+    release_first.notify_one();
+    let mut first_reply = Vec::new();
+    let mut second_reply = Vec::new();
+    timeout(
+        Duration::from_secs(2),
+        first_conn.read_to_end(&mut first_reply),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    timeout(
+        Duration::from_secs(2),
+        second_conn.read_to_end(&mut second_reply),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(second_entered.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(first_reply.starts_with(b"HTTP/1.1 200") && second_reply.starts_with(b"HTTP/1.1 200"));
+    lim_stop.send(()).unwrap();
+    timeout(Duration::from_secs(2), lim_task)
         .await
         .unwrap()
         .unwrap()

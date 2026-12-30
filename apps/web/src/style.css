@@ -99,14 +99,16 @@ header {
   text-align: start;
 }
 
-nav button[aria-current='true'] {
-  background: var(--accent-soft-bg);
-  color: var(--accent-soft-fg);
-}
+@media (forced-colors: none) {
+  nav button[aria-current='true'] {
+    background: var(--accent-soft-bg);
+    color: var(--accent-soft-fg);
+  }
 
-nav button[aria-current='true'] > .unica-button-face {
-  background-color: var(--accent-soft-bg);
-  border-color: var(--accent-soft-fg);
+  nav button[aria-current='true'] > .unica-button-face {
+    background-color: var(--accent-soft-bg);
+    border-color: var(--accent-soft-fg);
+  }
 }
 
 nav button[aria-current='true'] .unica-button-label {

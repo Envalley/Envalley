@@ -2713,10 +2713,11 @@ it('announces reveal via persistent status without secret, respects moved focus,
     expect(liveStatus !== null).toBe(true);
     expect(screen.queryAllByRole('status').includes(liveStatus!)).toBe(true);
     expect(liveStatus?.textContent === '').toBe(true);
+    const accountButton = button('Account');
     input('Token name', token.name);
     if (dismissBy === 'keyboard') {
       click('Create token');
-      button('Account').focus();
+      accountButton.focus();
     } else {
       const submit = button('Create token');
       submit.focus();
@@ -2734,13 +2735,13 @@ it('announces reveal via persistent status without secret, respects moved focus,
     const statuses = screen.queryAllByRole('status');
     expect(statuses.every((node) => !(node.textContent ?? '').includes(secret))).toBe(true);
     if (dismissBy === 'keyboard') {
-      expect(document.activeElement).toBe(button('Account'));
+      expect(document.activeElement === accountButton).toBe(true);
       const dismiss = document.querySelector<HTMLButtonElement>('button[data-dismiss]');
       expect(dismiss !== null).toBe(true);
       dismiss!.focus();
       await user.keyboard('{Enter}');
     } else {
-      expect(document.activeElement).toBe(heading);
+      expect(document.activeElement === heading).toBe(true);
       const dismiss = document.querySelector<HTMLButtonElement>('button[data-dismiss]');
       expect(dismiss !== null).toBe(true);
       await user.click(dismiss!);
@@ -3479,4 +3480,215 @@ it('disambiguates bidi-control, colliding and invisible names across spaces, aut
   await screen.findAllByText('The current password is incorrect.');
   expect(document.activeElement?.textContent).toContain('The current password is incorrect.');
   expect(document.activeElement?.getAttribute('tabindex')).toBe('-1');
+});
+
+it('handles list 401 before status 503, post-check session changes across 503, bidi-stripped rows, colliding automation reveals, and keyboard Refresh focus', async () => {
+  const user = userEvent.setup();
+
+  // 1. POST /me/tokens 201 -> GET /me/tokens 401 -> GET /status 503 hides Sign out and keeps lostSecret across Retry.
+  let posted = false;
+  let statusDown = false;
+  let tokens401 = false;
+  serve((route) => {
+    if (route === 'POST /me/tokens') {
+      posted = true;
+      tokens401 = true;
+      statusDown = true;
+      return issued({ ...token, token: secret });
+    }
+    if (route === 'GET /me/tokens') {
+      return tokens401 ? unverified() : Response.json({ items: posted ? [token] : [] });
+    }
+    if (statusDown && route === 'GET /status') {
+      return unavailable();
+    }
+  });
+  page();
+  await screen.findByText(admin.actorId);
+  input('Token name', token.name);
+  click('Create token');
+  await screen.findByRole('button', { name: 'Retry' });
+  expect(screen.queryByRole('button', { name: 'Sign out' })).toBeNull();
+  await screen.findAllByText(/result could not be verified/);
+  statusDown = false;
+  tokens401 = false;
+  click('Retry');
+  await screen.findByText(admin.actorId);
+  await screen.findAllByText(/result could not be verified/);
+
+  // 2. Active-session invitation -> GET /spaces 401 -> GET /status 503 hides Sign out and uses guest invite wording.
+  cleanup();
+  let spaces401 = false;
+  let inviteStatusDown = false;
+  let sessionGone = false;
+  serve((route) => {
+    if (spaces401 && route === 'GET /spaces') {
+      inviteStatusDown = true;
+      return unverified();
+    }
+    if (inviteStatusDown && route === 'GET /status') {
+      return unavailable();
+    }
+    if (sessionGone && route === 'GET /session') {
+      return unverified();
+    }
+  });
+  const inviteClient = page();
+  await screen.findByText(admin.actorId);
+  spaces401 = true;
+  act(() => inviteClient.openInvitation(secret));
+  await screen.findByRole('button', { name: 'Retry' });
+  expect(screen.queryByRole('button', { name: 'Sign out' })).toBeNull();
+  await screen.findAllByText(
+    /^Open the invitation link again to create a different account\..*Could not verify access/,
+  );
+  expect(screen.queryByText(/Sign out and open/)).toBeNull();
+  inviteStatusDown = false;
+  spaces401 = false;
+  sessionGone = true;
+  click('Retry');
+  await screen.findByLabelText('Login');
+  await screen.findAllByText(/^Open the invitation link again to create a different account\.$/);
+
+  // 3. update() post-issuance GET /session -> colleague + GET /status 503 -> Retry keeps "Your session changed".
+  cleanup();
+  let issuedForSwap = false;
+  let swapStatusDown = false;
+  serve((route) => {
+    if (route === 'POST /me/tokens') {
+      issuedForSwap = true;
+      swapStatusDown = true;
+      return issued({ ...token, token: secret });
+    }
+    if (route === 'GET /me/tokens') {
+      return Response.json({ items: issuedForSwap ? [token] : [] });
+    }
+    if (issuedForSwap && route === 'GET /session') {
+      return snapshot(colleague);
+    }
+    if (swapStatusDown && route === 'GET /status') {
+      return unavailable();
+    }
+  });
+  page();
+  await screen.findByText(admin.actorId);
+  input('Token name', token.name);
+  click('Create token');
+  await screen.findByRole('button', { name: 'Retry' });
+  swapStatusDown = false;
+  click('Retry');
+  await screen.findByText(colleague.actorId);
+  await screen.findAllByText(/Your session changed/);
+
+  // 4. changeCookie() PUT /me/password 503 -> GET /session -> colleague + GET /status 503 -> Retry keeps "Your session changed".
+  cleanup();
+  let pwSent = false;
+  let pwStatusDown = false;
+  serve((route) => {
+    if (route === 'PUT /me/password') {
+      pwSent = true;
+      pwStatusDown = true;
+      return unavailable();
+    }
+    if (pwSent && route === 'GET /session') {
+      return snapshot(colleague);
+    }
+    if (pwStatusDown && route === 'GET /status') {
+      return unavailable();
+    }
+  });
+  const pwClient = page();
+  await screen.findByText(admin.actorId);
+  act(() =>
+    pwClient.changeCookie({
+      kind: 'password',
+      currentPassword: password,
+      newPassword: password + '2',
+    }),
+  );
+  await screen.findByRole('button', { name: 'Retry' });
+  pwStatusDown = false;
+  click('Retry');
+  await screen.findByText(colleague.actorId);
+  await screen.findAllByText(/Your session changed/);
+
+  // 5. Visible rows strip Bidi_Control, colliding automation reveal includes actorId, and keyboard Refresh restores focus.
+  cleanup();
+  const bidiTok = {
+    ...token,
+    id: '11111111222222223333333344444444',
+    spaceId: personal.id,
+    name: 'L\u202EBA',
+  };
+  const autoExisting = {
+    id: '22222222333333334444444455555555',
+    actorId: '33333333444444445555555566666666',
+    spaceId: team.id,
+    name: 'Build tool',
+    createdAt: '2026-01-01T10:00:00Z',
+  };
+  const autoBidi = {
+    id: '44444444555555556666666677777777',
+    actorId: '55555555666666667777777788888888',
+    spaceId: team.id,
+    name: 'L\u202EBA',
+    createdAt: '2026-01-01T10:00:00Z',
+  };
+  const autoColliding = {
+    id: '66666666777777778888888899999999',
+    actorId: '777777778888888899999999aaaaaaaa',
+    spaceId: team.id,
+    name: 'Build  tool',
+    createdAt: '2026-01-01T10:00:00Z',
+  };
+  let createdColliding = false;
+  serve((route) => {
+    if (route === 'GET /me/tokens') {
+      return Response.json({ items: [bidiTok] });
+    }
+    if (route === 'GET ' + managed + '/access') {
+      return Response.json({
+        ...access,
+        revision: createdColliding ? access.revision + 1 : access.revision,
+        automations: createdColliding
+          ? [autoExisting, autoBidi, autoColliding]
+          : [autoExisting, autoBidi],
+      });
+    }
+    if (route === 'POST ' + managed + '/automations') {
+      createdColliding = true;
+      return issued({ ...autoColliding, token: secret });
+    }
+  });
+  page();
+  await screen.findByText(admin.actorId);
+  const tokenItem = screen.getByText(bidiTok.id).closest('li');
+  expect(tokenItem !== null).toBe(true);
+  expect(/\p{Bidi_Control}/u.test(tokenItem?.textContent ?? '')).toBe(false);
+  expect((tokenItem?.textContent ?? '').includes('LBA')).toBe(true);
+
+  click('Manage spaces');
+  await screen.findByLabelText('Automation name');
+  const autoItem = screen.getByText(autoBidi.actorId).closest('li');
+  expect(autoItem !== null).toBe(true);
+  expect(/\p{Bidi_Control}/u.test(autoItem?.textContent ?? '')).toBe(false);
+  expect((autoItem?.textContent ?? '').includes('LBA')).toBe(true);
+
+  input('Automation name', 'Build  tool');
+  click('Create automation');
+  await vi.waitFor(() =>
+    expect(
+      document.querySelector('h2')?.textContent ===
+        'Automation token for Build  tool · ' + autoColliding.actorId,
+    ).toBe(true),
+  );
+  fireEvent.click(document.querySelector('button[data-dismiss]')!);
+
+  click('Account');
+  await screen.findByRole('heading', { level: 1, name: 'Account' });
+  const refresh = button('Refresh');
+  refresh.focus();
+  await user.keyboard('{Enter}');
+  await screen.findByRole('heading', { level: 1, name: 'Account' });
+  expect(document.activeElement).toBe(screen.getByRole('heading', { level: 1, name: 'Account' }));
 });

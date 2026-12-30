@@ -162,6 +162,7 @@ export class Client {
   // A login reply suffices to sign out. Only a verified GET may open a dashboard.
   private session: hub.LiveSession | hub.Session | null = null;
   private loginRunId: string | null = null;
+  private unauthenticated = false;
   private selection: Selection = { kind: 'space' };
   // Only the evidence needed to reconcile a lost reply or carry a confirmed
   // result across a refresh. Never retain a form, secret or replay instruction.
@@ -287,7 +288,12 @@ export class Client {
         message = warningNotice.text + ' ' + unavailable;
       }
     }
-    this.begin({ kind: 'problem', message, retry, canSignOut: !!this.session });
+    this.begin({
+      kind: 'problem',
+      message,
+      retry,
+      canSignOut: !!this.session && !this.unauthenticated,
+    });
   }
 
   private storageBlocked() {
@@ -411,6 +417,7 @@ export class Client {
     this.checkingExpiry = false;
     this.session = null;
     this.loginRunId = null;
+    this.unauthenticated = false;
     this.invitation = null;
     this.pending = null;
     this.selection = { kind: 'space' };
@@ -499,6 +506,7 @@ export class Client {
       this.selection = { kind: 'space' };
     }
     this.session = session;
+    this.unauthenticated = false;
     if (!session) {
       if (this.pending?.kind === 'uncertain' && this.pending.what === 'logout') {
         this.pending = null;
@@ -513,6 +521,9 @@ export class Client {
         notice: this.finishNotice(notice),
       });
       return;
+    }
+    if (this.pending?.kind === 'settled' && this.pending.notice === inviteSignedOut) {
+      this.pending = { kind: 'settled', notice: inviteSignedIn, scope: 'session' };
     }
     if (notice === changed) {
       this.noteContext('changed');
@@ -629,6 +640,7 @@ export class Client {
           if (this.sameContext(connection, storeId, generation)) {
             this.session = issued;
             this.loginRunId = runId;
+            this.unauthenticated = false;
           }
         } else if (expected) {
           if (action.kind === 'logout') {
@@ -718,14 +730,14 @@ export class Client {
         this.session = null;
       }
       const expectedAfter = issued ?? expected;
+      if (after && !sameSession(after, expectedAfter)) {
+        this.noteContext('changed');
+        notice = changed;
+      }
       if (!storeChecked && !sameSession(after, expectedAfter)) {
         if (!(await this.checkStore(signal)) || !this.current(signal)) {
           return;
         }
-      }
-      if (after && !sameSession(after, expectedAfter)) {
-        this.noteContext('changed');
-        notice = changed;
       }
       if (action.kind === 'logout' && !after) {
         this.pending = null;
@@ -859,6 +871,16 @@ export class Client {
     if (hub.stale(error)) {
       // Recheck before delivering recovery advice to this same session or a
       // signed-out view. Never carry a resource ID across an auth failure.
+      if (
+        error instanceof hub.HubError &&
+        error.status === 401 &&
+        error.code === 'unauthenticated'
+      ) {
+        this.unauthenticated = true;
+        if (this.pending?.kind === 'settled' && this.pending.notice === inviteSignedIn) {
+          this.pending = { kind: 'settled', notice: inviteSignedOut, scope: 'session' };
+        }
+      }
       if (this.pendingRemoval()) {
         this.pending = { kind: 'uncertain', what: 'removal' };
       } else if (!this.pending) {
@@ -893,6 +915,7 @@ export class Client {
       return;
     }
     this.session = session;
+    this.unauthenticated = false;
     if (secret) {
       this.pending = null;
     }
@@ -984,6 +1007,7 @@ export class Client {
             return;
           }
           if (!user || !sameSession(user, session)) {
+            this.noteContext('changed');
             if (!user) {
               this.session = null;
             }

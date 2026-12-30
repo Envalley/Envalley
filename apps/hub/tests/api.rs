@@ -176,7 +176,13 @@ async fn embedded_page_and_assets_match_the_web_build_byte_for_byte() {
             (&url[1..], "public, max-age=31536000, immutable")
         };
         assert_eq!(headers[header::CACHE_CONTROL], cache);
-        assert_eq!(bytes, fs::read(root.join(path)).unwrap());
+        let expected = fs::read(root.join(path)).unwrap();
+        assert!(
+            bytes == expected,
+            "embedded asset {path} mismatch (got {} bytes, expected {} bytes)",
+            bytes.len(),
+            expected.len()
+        );
         let (head, bytes) = request(&hub, "HEAD", &url, StatusCode::OK).await;
         assert_eq!(head, headers);
         assert!(bytes.is_empty());

@@ -7,7 +7,7 @@ const accessibleName = (text: string) =>
     .trim();
 
 const hasBidi = (text: string) => /\p{Bidi_Control}/u.test(text);
-const stripBidi = (text: string) => text.replace(/\p{Bidi_Control}+/gu, '');
+export const stripBidi = (text: string) => text.replace(/\p{Bidi_Control}+/gu, '');
 
 export function visibleName(raw: string, id: string) {
   if (accessibleName(raw) === '') {

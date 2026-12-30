@@ -503,7 +503,8 @@ fn private_stdin_preserves_spaces_and_normalizes_login_and_password() {
             "New synthetic input é\nNew synthetic input e\u{301}\n"
         )
         .wait()
-        .success()
+        .success(),
+        "password reset with NFC-equivalent confirmation failed",
     );
     check("New synthetic input é", 2);
     let changed = inspect(&dir, 0);

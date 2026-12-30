@@ -97,9 +97,9 @@ impl Link {
             self.source.write_all(b"ping").await.unwrap();
             let mut chunk = [0; 4];
             self.source.read_exact(&mut chunk).await.unwrap();
-            assert_eq!(&chunk, b"back");
+            assert!(&chunk == b"back", "unexpected peer-to-source bytes");
             self.peer.read_exact(&mut chunk).await.unwrap();
-            assert_eq!(&chunk, b"ping");
+            assert!(&chunk == b"ping", "unexpected source-to-peer bytes");
         })
         .await
         .unwrap()
@@ -355,7 +355,7 @@ async fn exclusion_under_backpressure_stops_exact_grants_before_acknowledgement(
         held.closed().await;
         let mut accepted = [0; 3];
         partial.peer.read_exact(&mut accepted).await.unwrap();
-        assert_eq!(&accepted, b"mar");
+        assert!(&accepted == b"mar", "unexpected partial prefix bytes");
         partial.closed().await;
         assert!(resume.is_closed() && release.is_closed());
         let observed = live.closed().await;
@@ -1587,7 +1587,7 @@ async fn continuous_forward_stream_does_not_starve_reverse_direction() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(&got, b"reverse-ok");
+    assert!(&got == b"reverse-ok", "unexpected reverse relay bytes");
     // Forward direction remained continuously ready alongside reverse progress.
     assert!(reads.load(Ordering::Relaxed) > 0);
     hub.stop();
@@ -1790,7 +1790,7 @@ async fn buffered_stream_flushes_short_messages_and_stops_during_pending_flush()
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(&got, b"ping");
+    assert!(&got == b"ping", "unexpected flushed relay bytes");
     drop((peer0, peer1));
     let _ = timeout(DEADLINE, run).await.unwrap().unwrap();
 
@@ -2017,4 +2017,30 @@ async fn same_iteration_revoke_and_activate_preserves_grant_id_on_open_denial() 
         .unwrap();
     assert_eq!(grant.as_deref(), Some(membership_id.as_str()));
     hub.shutdown().await.unwrap();
+
+    // A Pending ticket from installation A must not write foreign identifiers into installation B's audit log.
+    let store_a = Installation::new();
+    let store_b = Installation::new();
+    let hub_a = store_a.start();
+    let hub_b = store_b.start();
+    let admin_a = Client::new(&hub_a).login("admin", &store_a.password).await;
+    let team_a = admin_a.team("TeamA").await;
+    let target_a = object(&hub_a, &team_a).await;
+    let foreign_ticket = pending(&hub_a, &admin_a, &target_a).await.unwrap();
+    let foreign_attempt = foreign_ticket.attempt_id().to_owned();
+    hub_a.shutdown().await.unwrap();
+    refused(&hub_b, foreign_ticket, &target_a, NOT_FOUND).await;
+    let leaked: i64 = hub_b
+        .access
+        .call(false, move |owner| {
+            Ok(owner.db.query_one(
+                "SELECT count(*) FROM access_events WHERE attempt_id=?1",
+                [&foreign_attempt],
+                |row| row.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(leaked, 0);
+    hub_b.shutdown().await.unwrap();
 }

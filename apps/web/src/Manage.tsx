@@ -1,5 +1,5 @@
 import { field } from './fields.js';
-import { distinctLabels } from './labels.js';
+import { distinctLabels, stripBidi } from './labels.js';
 import { Button, Text } from '@docouno/unica';
 import type { Access } from './api.js';
 import type { Client } from './client.js';
@@ -119,7 +119,7 @@ function TeamAccess({
                 client.change({ kind: 'remove', resource: 'automations', id: actorId })
               }
             >
-              <bdi>{name}</bdi>
+              <bdi>{stripBidi(name)}</bdi>
               <Text color="muted" size="body-s">
                 Created <When at={createdAt} />
               </Text>
@@ -170,7 +170,7 @@ export function Manage({
           <TeamAccess
             key={pane.selected.team.id}
             client={client}
-            teamLabel={selected?.label ?? pane.selected.team.name}
+            teamLabel={selected?.label ?? stripBidi(pane.selected.team.name)}
             access={pane.selected.access}
           />
         </fieldset>

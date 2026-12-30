@@ -473,6 +473,10 @@ impl Pending {
             access
                 .call(false, move |owner| {
                     let before = &gate.binding;
+                    if before.history != owner.history {
+                        gate.stop("cancelled");
+                        return Err(NOT_FOUND);
+                    }
                     let mut event = before.event("open", &attempt);
                     let decision = (|| {
                         if !owner.channels.contains(&attempt, &gate) || observed != before.target {

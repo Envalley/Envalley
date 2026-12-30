@@ -98,7 +98,8 @@ function Access({
           restoreFocus.current =
             Boolean(target?.closest('button[data-dismiss]')) ||
             (event.detail === 0 &&
-              target?.closest('button[data-remove], button[data-space]') === document.activeElement)
+              target?.closest('button[data-remove], button[data-space], button[data-refresh]') ===
+                document.activeElement)
               ? 'control'
               : 'none';
         }}

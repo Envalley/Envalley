@@ -244,7 +244,9 @@ fn seed_reset(dir: &Path) -> Vec<String> {
          INSERT INTO automations SELECT lower(hex(randomblob(16))), a.id, s.id, 'robot', randomblob(32), unixepoch(), NULL
            FROM actors a, spaces s WHERE a.kind = 'automation' AND s.kind = 'shared';",
     ).unwrap();
-    active_ids(&store.db)
+    let ids = active_ids(&store.db);
+    close(store.db, store.owner).unwrap();
+    ids
 }
 
 fn active_ids(db: &Connection) -> Vec<String> {
@@ -505,6 +507,7 @@ fn corrupted_ssh_key_fingerprint_or_control_char_name_fails_consistency() {
                 params![public],
             )
             .unwrap();
+        close(store.db, store.owner).unwrap();
     }
     let (consistent, text) = Store::inspect(&bad_key_dir).unwrap();
     assert!(!consistent && text.contains("Invalid stored SSH key"));
@@ -521,6 +524,7 @@ fn corrupted_ssh_key_fingerprint_or_control_char_name_fails_consistency() {
                 [],
             )
             .unwrap();
+        close(store.db, store.owner).unwrap();
     }
     let (consistent, text) = Store::inspect(&bad_name_dir).unwrap();
     assert!(!consistent && text.contains("Invalid stored resource name"));
@@ -704,7 +708,7 @@ fn inspect_shows_only_fixed_labels_ids_and_the_latest_hundred_events() {
          UPDATE accounts SET phc = 'not-a-public-hash'",
         )
         .unwrap();
-    drop(store);
+    close(store.db, store.owner).unwrap();
     let (consistent, text) = Store::inspect(&dir).unwrap();
     assert!(!consistent);
     assert!(!text.contains("not-a-public") && !text.contains(ORIGINAL));

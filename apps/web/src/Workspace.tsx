@@ -1,5 +1,5 @@
 import { field } from './fields.js';
-import { distinctLabels, visibleName } from './labels.js';
+import { distinctLabels, stripBidi, visibleName } from './labels.js';
 import { useLayoutEffect, useRef, type Ref } from 'react';
 import {
   Badge,
@@ -98,7 +98,7 @@ function Tokens({
             label={label}
             onClick={() => client.change({ kind: 'remove', resource: 'tokens', id })}
           >
-            <bdi>{name}</bdi>
+            <bdi>{stripBidi(name)}</bdi>
             <Text size="body-s" color="muted">
               <bdi>{space}</bdi> · Created <When at={createdAt} />
             </Text>
@@ -243,7 +243,13 @@ export function Workspace({
               <Badge>{pane.space.kind === 'personal' ? 'Private' : 'Shared'}</Badge>
             )}
           </div>
-          <Button variant="secondary" size="s" disabled={busy} onClick={() => client.refresh()}>
+          <Button
+            variant="secondary"
+            size="s"
+            data-refresh=""
+            disabled={busy}
+            onClick={() => client.refresh()}
+          >
             Refresh
           </Button>
         </div>
