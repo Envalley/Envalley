@@ -1124,9 +1124,10 @@ it.each([
     } else {
       await screen.findAllByText(/open the invitation link again/);
     }
+    const beforeHide = safeView(client.snapshot());
     hidden(true);
     hidden(false);
-    await screen.findAllByText(new RegExp(label));
+    expect(safeView(client.snapshot())).toEqual(beforeHide);
     expect(calls.map(({ route }) => route)).toEqual(['GET /status']);
     expect(screen.queryByText(admin.actorId)).toBeNull();
     vi.restoreAllMocks();
@@ -3060,7 +3061,9 @@ it('keeps an invitation intact when a hidden cold-start tab sees another tab sig
   hidden(true);
   history.replaceState(null, '', '/#invite=' + secret);
   page();
-  await vi.waitFor(() => expect(getItem).toHaveBeenCalledWith(marker));
+  await vi.waitFor(() =>
+    expect(getItem.mock.calls.filter(([key]) => key === marker).length).toBeGreaterThanOrEqual(3),
+  );
   expect(calls.some(({ route }) => route === 'GET /session')).toBe(false);
   localStorage.setItem(marker, 'tab1-signed-out');
   act(() => {
@@ -4597,6 +4600,9 @@ it('detects Hub switch during cold start with or without localStorage change, an
   serve((route) => {
     if (route === 'GET /status') {
       flapStatus += 1;
+      if (flapStatus > 2) {
+        return unavailable();
+      }
       return Response.json(flapStatus % 2 === 1 ? status : hubB);
     }
     if (route === 'GET /session') {
@@ -4688,109 +4694,146 @@ it('detects Hub switch during cold start with or without localStorage change, an
 it('still sends DELETE /session, invalidates sibling windows, checks Hub switch on 401, and preserves outcomes when localStorage fails mid-session', async () => {
   const hubB = { storeId: 'e'.repeat(32), runId: 'f'.repeat(32) };
 
-  // 1. Two visible windows: setItem throws QuotaExceededError while removeItem works -> sibling secret is hidden and copy() fails.
-  const copy = vi.fn<() => Promise<void>>().mockResolvedValue(undefined);
-  Object.defineProperty(navigator, 'clipboard', {
-    value: { writeText: copy },
-    configurable: true,
-  });
-  let issuedToken = false;
-  let signedOut = false;
-  const twoWindowCalls = serve((route) => {
-    if (route === 'POST /me/tokens') {
-      issuedToken = true;
-      return issued({ ...token, token: secret });
-    }
-    if (route === 'GET /me/tokens') {
-      return Response.json({ items: issuedToken ? [token] : [] });
-    }
-    if (route === 'DELETE /session') {
-      signedOut = true;
-      return ok();
-    }
-  });
-  const first = page();
-  await screen.findByText(admin.actorId);
-  input('Token name', token.name);
-  click('Create token');
-  await expectSecretVisible(secret);
-  const revealed = first.snapshot();
-  if (revealed.kind !== 'dashboard' || !revealed.secret) {
-    throw new Error('Expected revealed secret in first window');
-  }
-  const passive = open();
-  const second = open();
-  await vi.waitFor(() =>
-    expect([passive.snapshot().kind, second.snapshot().kind]).toEqual(['dashboard', 'dashboard']),
-  );
-  vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
-    throw new DOMException('QuotaExceededError');
-  });
-  act(() => second.changeCookie({ kind: 'logout' }));
-  await vi.waitFor(() =>
-    expect(second.snapshot()).toEqual({
-      kind: 'problem',
-      message: 'Signed out. Allow site storage in your browser and reload this page.',
-      retry: false,
-      canSignOut: false,
-    }),
-  );
-  expect(signedOut).toBe(true);
-  expect(localStorage.getItem(marker)).toBeNull();
-  const deleteCall = twoWindowCalls.find(({ route }) => route === 'DELETE /session');
-  expect(header(deleteCall?.init, 'X-CSRF-Token') === admin.csrfToken).toBe(true);
-  // Active copy guard rejects immediately even before the cross-tab storage event fires.
-  await expect(first.copy(revealed.secret)).rejects.toThrow('Access changed');
-  expect(copy).not.toHaveBeenCalled();
-  expectSecretHidden(secret);
-  // Passive sibling window clears its dashboard on the storage event from removeItem.
-  expect(passive.snapshot().kind).toBe('dashboard');
-  act(() => {
-    window.dispatchEvent(new StorageEvent('storage', { key: marker }));
-  });
-  await vi.waitFor(() =>
-    expect(passive.snapshot()).toEqual({
-      kind: 'problem',
-      message: 'Allow site storage in your browser and reload this page.',
-      retry: false,
-      canSignOut: false,
-    }),
-  );
-  vi.restoreAllMocks();
-  for (const close of stop.splice(0)) {
-    close();
-  }
-
-  // 2. Complete storage failure (setItem + removeItem both throw) warns to close other open windows on 204 and 503.
-  for (const outcome of ['204', '503'] as const) {
+  // 1. Two visible windows: setItem throws QuotaExceededError while removeItem works -> sibling secret is hidden before DELETE resolves (both active copy() and passive StorageEvent).
+  for (const checkMode of ['copy', 'storage'] as const) {
     cleanup();
     localStorage.clear();
+    const copy = vi.fn<() => Promise<void>>().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText: copy },
+      configurable: true,
+    });
+    const pendingDelete = Promise.withResolvers<Response>();
+    let issuedToken = false;
+    let deleteStarted = false;
+    const twoWindowCalls = serve((route) => {
+      if (route === 'POST /me/tokens') {
+        issuedToken = true;
+        return issued({ ...token, token: secret });
+      }
+      if (route === 'GET /me/tokens') {
+        return Response.json({ items: issuedToken ? [token] : [] });
+      }
+      if (route === 'DELETE /session') {
+        deleteStarted = true;
+        return pendingDelete.promise;
+      }
+    });
+    const first = page();
+    await screen.findByText(admin.actorId);
+    input('Token name', token.name);
+    click('Create token');
+    await expectSecretVisible(secret);
+    const revealed = first.snapshot();
+    if (revealed.kind !== 'dashboard' || !revealed.secret) {
+      throw new Error('Expected revealed secret in first window');
+    }
+    const second = open();
+    await vi.waitFor(() => expect(second.snapshot().kind).toBe('dashboard'));
+    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new DOMException('Quota exceeded', 'QuotaExceededError');
+    });
+    act(() => second.changeCookie({ kind: 'logout' }));
+    await vi.waitFor(() => expect(deleteStarted).toBe(true));
+    expect(localStorage.getItem(marker)).toBeNull();
+    if (checkMode === 'copy') {
+      await expect(first.copy(revealed.secret)).rejects.toThrow('Access changed');
+      expect(copy.mock.calls.length).toBe(0);
+      expectSecretHidden(secret);
+    } else {
+      act(() => {
+        window.dispatchEvent(new StorageEvent('storage', { key: marker }));
+      });
+      expect(safeView(first.snapshot())).toEqual({ kind: 'waiting' });
+      expectSecretHidden(secret);
+    }
+    pendingDelete.resolve(ok());
+    await vi.waitFor(() =>
+      expect(safeView(second.snapshot())).toEqual({
+        kind: 'problem',
+        message: 'Signed out. Allow site storage in your browser and reload this page.',
+        retry: false,
+        canSignOut: false,
+      }),
+    );
+    if (checkMode === 'storage') {
+      await vi.waitFor(() =>
+        expect(safeView(first.snapshot())).toEqual({
+          kind: 'problem',
+          message: 'Allow site storage in your browser and reload this page.',
+          retry: false,
+          canSignOut: false,
+        }),
+      );
+    }
+    const deletes = twoWindowCalls.filter(({ route }) => route === 'DELETE /session');
+    expect(deletes).toHaveLength(1);
+    expect(header(deletes[0]?.init, 'X-CSRF-Token') === admin.csrfToken).toBe(true);
+    vi.restoreAllMocks();
+    for (const close of stop.splice(0)) {
+      close();
+    }
+  }
+
+  // 2. Complete storage failure (setItem + removeItem both throw) warns to close other open windows on 204, 503, and 401 (same Hub, replaced Hub, status 503).
+  for (const outcome of [
+    '204',
+    '503',
+    '401-same-hub',
+    '401-replaced-hub',
+    '401-status-503',
+  ] as const) {
+    cleanup();
+    localStorage.clear();
+    let deleteSent = false;
     const calls = serve((route) => {
       if (route === 'DELETE /session') {
-        return outcome === '503' ? unavailable() : ok();
+        deleteSent = true;
+        if (outcome === '503') {
+          return unavailable();
+        }
+        return outcome.startsWith('401') ? unverified() : ok();
+      }
+      if (deleteSent && route === 'GET /status') {
+        if (outcome === '401-replaced-hub') {
+          return Response.json(hubB);
+        }
+        if (outcome === '401-status-503') {
+          return unavailable();
+        }
+        return Response.json({ ...status, runId: '9'.repeat(32) });
       }
     });
     page();
     await screen.findByText(admin.actorId);
     vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
-      throw new DOMException('Denied');
+      throw new DOMException('Denied', 'SecurityError');
     });
     vi.spyOn(Storage.prototype, 'removeItem').mockImplementation(() => {
-      throw new DOMException('Denied');
+      throw new DOMException('Denied', 'SecurityError');
     });
     click('Sign out');
     const expectedMessage =
       outcome === '204'
         ? 'Signed out. Close any other open windows for this address. Allow site storage in your browser and reload this page.'
-        : 'Could not confirm sign-out. Check your session or sign out again. Close any other open windows for this address. Allow site storage in your browser and reload this page.';
+        : outcome === '401-same-hub'
+          ? 'There is no active session. Close any other open windows for this address. Allow site storage in your browser and reload this page.'
+          : outcome === '401-replaced-hub'
+            ? 'This address now serves a different Hub. Check the Store ID before continuing. Close any other open windows for this address. Allow site storage in your browser and reload this page.'
+            : 'Could not confirm sign-out. Check your session or sign out again. Close any other open windows for this address. Allow site storage in your browser and reload this page.';
     await screen.findByText(expectedMessage);
-    const del = calls.find(({ route }) => route === 'DELETE /session');
-    expect(header(del?.init, 'X-CSRF-Token') === admin.csrfToken).toBe(true);
+    if (outcome === '401-replaced-hub') {
+      expect(screen.getByText(hubB.storeId)).toBeDefined();
+      expect(screen.queryByText(/There is no active session/)).toBeNull();
+    }
+    const deletes = calls.filter(({ route }) => route === 'DELETE /session');
+    expect(deletes).toHaveLength(1);
+    expect(header(deletes[0]?.init, 'X-CSRF-Token') === admin.csrfToken).toBe(true);
     expect(screen.queryByText(admin.actorId)).toBeNull();
     vi.restoreAllMocks();
   }
 
-  // 3. DELETE /session 401 under storage failure checks GET /status (same Hub, replaced Hub B, or 503).
+  // 3. DELETE /session 401 under QuotaExceededError (removeItem works) checks GET /status without warning to close other windows.
   for (const mode of ['same-hub', 'replaced-hub', 'status-503'] as const) {
     cleanup();
     localStorage.clear();
@@ -4813,7 +4856,7 @@ it('still sends DELETE /session, invalidates sibling windows, checks Hub switch 
     page();
     await screen.findByText(admin.actorId);
     vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
-      throw new DOMException('QuotaExceededError');
+      throw new DOMException('Quota exceeded', 'QuotaExceededError');
     });
     click('Sign out');
     const expectedMessage =
@@ -4827,31 +4870,136 @@ it('still sends DELETE /session, invalidates sibling windows, checks Hub switch 
       expect(screen.getByText(hubB.storeId)).toBeDefined();
       expect(screen.queryByText(/There is no active session/)).toBeNull();
     }
-    const del = calls.find(({ route }) => route === 'DELETE /session');
-    expect(header(del?.init, 'X-CSRF-Token') === admin.csrfToken).toBe(true);
+    const deletes = calls.filter(({ route }) => route === 'DELETE /session');
+    expect(deletes).toHaveLength(1);
+    expect(header(deletes[0]?.init, 'X-CSRF-Token') === admin.csrfToken).toBe(true);
     vi.restoreAllMocks();
   }
 
-  // 4. Late getItem failure after DELETE /session or PUT /me/password is already in flight preserves exact outcome and concurrent hashchange invitation guidance.
+  // 4. Sign out from problem view after Hub restart (401 on same storeId) rotates marker and invalidates sibling revealed token.
+  {
+    cleanup();
+    localStorage.clear();
+    const copy = vi.fn<() => Promise<void>>().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText: copy },
+      configurable: true,
+    });
+    let issuedToken = false;
+    let hubDown = false;
+    let hubRestarted = false;
+    const restartCalls = serve((route) => {
+      if (route === 'POST /me/tokens') {
+        issuedToken = true;
+        return issued({ ...token, token: secret });
+      }
+      if (route === 'GET /me/tokens') {
+        return Response.json({ items: issuedToken ? [token] : [] });
+      }
+      if (hubDown && route === 'GET /spaces') {
+        return unavailable();
+      }
+      if (hubRestarted && route === 'GET /status') {
+        return Response.json({ ...status, runId: '9'.repeat(32) });
+      }
+      if (hubRestarted && (route === 'DELETE /session' || route === 'GET /session')) {
+        return unverified();
+      }
+    });
+    const first = page();
+    await screen.findByText(admin.actorId);
+    input('Token name', token.name);
+    click('Create token');
+    await expectSecretVisible(secret);
+    const revealed = first.snapshot();
+    if (revealed.kind !== 'dashboard' || !revealed.secret) {
+      throw new Error('Expected revealed secret');
+    }
+    const second = open();
+    await vi.waitFor(() => expect(second.snapshot().kind).toBe('dashboard'));
+    hubDown = true;
+    act(() => second.navigate({ kind: 'account' }));
+    await vi.waitFor(() =>
+      expect(safeView(second.snapshot())).toMatchObject({ kind: 'problem', canSignOut: true }),
+    );
+    const markerBefore = localStorage.getItem(marker);
+    hubDown = false;
+    hubRestarted = true;
+    act(() => second.changeCookie({ kind: 'logout' }));
+    await vi.waitFor(() =>
+      expect(safeView(second.snapshot())).toMatchObject({
+        kind: 'guest',
+        notice: { text: 'There is no active session.' },
+      }),
+    );
+    expect(localStorage.getItem(marker)).not.toBe(markerBefore);
+    await expect(first.copy(revealed.secret)).rejects.toThrow('Access changed');
+    expect(copy.mock.calls.length).toBe(0);
+    expectSecretHidden(secret);
+    expect(restartCalls.filter(({ route }) => route === 'DELETE /session')).toHaveLength(1);
+    for (const close of stop.splice(0)) {
+      close();
+    }
+  }
+
+  // 5. Late getItem failures: during DELETE/PUT, once during hashchange, during follow-up GET /session, on hidden-tab return after 204, and during GET /status Hub switch; plus Web Locks SecurityError on logout.
   for (const kind of [
     'logout-204',
     'logout-503',
     'logout-204-invited',
+    'logout-204-invited-once',
     'password-204',
     'password-503',
+    'password-403-during-get-session',
+    'password-503-during-get-session',
+    'password-204-background-return',
+    'logout-401-switch-during-status',
+    'logout-locks-security-error',
   ] as const) {
     cleanup();
     localStorage.clear();
+    const hidden = visibilityChange();
     const reply = Promise.withResolvers<Response>();
+    const followUp = Promise.withResolvers<Response>();
     let sent = false;
-    serve((route) => {
+    let followUpStarted = false;
+    const calls = serve((route) => {
       if (route === 'DELETE /session' || route === 'PUT /me/password') {
         sent = true;
         return reply.promise;
       }
+      if (
+        sent &&
+        (kind === 'password-403-during-get-session' ||
+          kind === 'password-503-during-get-session') &&
+        route === 'GET /session'
+      ) {
+        followUpStarted = true;
+        return followUp.promise;
+      }
+      if (sent && kind === 'logout-401-switch-during-status' && route === 'GET /status') {
+        followUpStarted = true;
+        return followUp.promise;
+      }
     });
     const client = page();
     await screen.findByText(admin.actorId);
+    if (kind === 'logout-locks-security-error') {
+      const prevLocks = navigator.locks;
+      Object.defineProperty(navigator, 'locks', {
+        configurable: true,
+        value: {
+          request: () => Promise.reject(new DOMException('Denied', 'SecurityError')),
+        },
+      });
+      click('Sign out');
+      await screen.findByText('Use a browser with Web Locks on HTTPS or localhost.');
+      expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
+      expect(calls.filter(({ route }) => route === 'DELETE /session')).toHaveLength(0);
+      Object.defineProperty(navigator, 'locks', { value: prevLocks, configurable: true });
+      vi.restoreAllMocks();
+      continue;
+    }
     act(() => {
       if (kind.startsWith('password')) {
         client.changeCookie({
@@ -4864,10 +5012,62 @@ it('still sends DELETE /session, invalidates sibling windows, checks Hub switch 
       }
     });
     await vi.waitFor(() => expect(sent).toBe(true));
-    vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
-      throw new DOMException('SecurityError');
-    });
-    if (kind === 'logout-204-invited') {
+    if (kind === 'password-204-background-return') {
+      hidden(true);
+      reply.resolve(ok());
+      await navigator.locks.request(marker, {}, () => Promise.resolve());
+      vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
+        throw new DOMException('Denied', 'SecurityError');
+      });
+      hidden(false);
+      await screen.findByText(
+        'Password changed. Sign in again. Allow site storage in your browser and reload this page.',
+      );
+      vi.restoreAllMocks();
+      continue;
+    }
+    if (
+      kind === 'password-403-during-get-session' ||
+      kind === 'password-503-during-get-session' ||
+      kind === 'logout-401-switch-during-status'
+    ) {
+      reply.resolve(
+        kind === 'password-403-during-get-session'
+          ? Response.json({ error: 'invalid_password' }, { status: 403 })
+          : kind === 'password-503-during-get-session'
+            ? unavailable()
+            : unverified(),
+      );
+      await vi.waitFor(() => expect(followUpStarted).toBe(true));
+      vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
+        throw new DOMException('Denied', 'SecurityError');
+      });
+      followUp.resolve(
+        kind === 'logout-401-switch-during-status' ? Response.json(hubB) : snapshot(admin),
+      );
+      const expectedMessage =
+        kind === 'password-403-during-get-session'
+          ? 'The current password is incorrect. Allow site storage in your browser and reload this page.'
+          : kind === 'password-503-during-get-session'
+            ? 'The password change could not be confirmed. Sign out if needed and try signing in with the new password. If you cannot sign in, contact the local operator. Allow site storage in your browser and reload this page.'
+            : 'This address now serves a different Hub. Check the Store ID before continuing. Allow site storage in your browser and reload this page.';
+      await screen.findByText(expectedMessage);
+      if (kind === 'logout-401-switch-during-status') {
+        expect(screen.getByText(hubB.storeId)).toBeDefined();
+      }
+      vi.restoreAllMocks();
+      continue;
+    }
+    if (kind === 'logout-204-invited-once') {
+      vi.spyOn(Storage.prototype, 'getItem').mockImplementationOnce(() => {
+        throw new DOMException('Denied', 'SecurityError');
+      });
+    } else {
+      vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
+        throw new DOMException('Denied', 'SecurityError');
+      });
+    }
+    if (kind === 'logout-204-invited' || kind === 'logout-204-invited-once') {
       const unwatch = watchInvitations(client);
       history.replaceState(null, '', '/#invite=' + secret);
       act(() => {
@@ -4884,7 +5084,7 @@ it('still sends DELETE /session, invalidates sibling windows, checks Hub switch 
         ? 'Signed out. Allow site storage in your browser and reload this page.'
         : kind === 'logout-503'
           ? 'Could not confirm sign-out. Check your session or sign out again. Allow site storage in your browser and reload this page.'
-          : kind === 'logout-204-invited'
+          : kind === 'logout-204-invited' || kind === 'logout-204-invited-once'
             ? 'Signed out. Allow site storage in your browser, then open the invitation link again.'
             : kind === 'password-204'
               ? 'Password changed. Sign in again. Allow site storage in your browser and reload this page.'

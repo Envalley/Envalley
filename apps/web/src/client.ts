@@ -202,6 +202,7 @@ export class Client {
   private expiry?: number;
   private checkingExpiry = false;
   private hideSecret?: number;
+  private blockedBy: null | { kind: 'storage' | 'locks'; invited: boolean } = null;
 
   constructor(private invitation: string | null) {}
 
@@ -214,6 +215,9 @@ export class Client {
   };
 
   private show(view: View) {
+    if (view.kind !== 'problem' || view.retry) {
+      this.blockedBy = null;
+    }
     this.view = view;
     this.notify();
   }
@@ -333,15 +337,32 @@ export class Client {
   }
 
   private storageBlocked(invited = this.invitation !== null) {
+    const prefix =
+      this.contextNotice === 'switched'
+        ? switched.text + ' '
+        : this.pending?.kind === 'settled' &&
+            this.pending.scope === 'session' &&
+            this.pending.notice !== inviteSignedIn &&
+            this.pending.notice !== inviteSignedOut
+          ? this.pending.notice.text + ' '
+          : this.pending?.kind === 'uncertain' &&
+              (this.pending.what === 'password' ||
+                this.pending.what === 'logout' ||
+                this.pending.what === 'login')
+            ? this.recoveryMessage() + ' '
+            : '';
+    this.blockedBy = { kind: 'storage', invited };
     this.problem(
-      invited
-        ? 'Allow site storage in your browser, then open the invitation link again.'
-        : 'Allow site storage in your browser and reload this page.',
+      prefix +
+        (invited
+          ? 'Allow site storage in your browser, then open the invitation link again.'
+          : 'Allow site storage in your browser and reload this page.'),
       false,
     );
   }
 
   private locksBlocked(invited = this.invitation !== null) {
+    this.blockedBy = { kind: 'locks', invited };
     this.problem(
       invited
         ? 'Use a browser with Web Locks on HTTPS or localhost, then open the invitation link again.'
@@ -409,6 +430,7 @@ export class Client {
       this.active.abort();
       this.resetContext();
       this.contextNotice = null;
+      this.blockedBy = null;
       this.connection = null;
       this.view = { kind: 'waiting' };
     };
@@ -448,7 +470,7 @@ export class Client {
   // The receiving Hub also checks the Store ID on the write itself.
   private async checkStore(signal: AbortSignal) {
     const status = await hub.getStatus(AbortSignal.any([signal, AbortSignal.timeout(5000)]));
-    if (!this.current(signal) || !this.connection) {
+    if (signal.aborted || !this.connection) {
       return false;
     }
     const previous = this.connection.status;
@@ -456,14 +478,19 @@ export class Client {
       this.connection.status = status;
       this.connection.publish(status);
     }
+    if (previous.storeId !== status.storeId) {
+      this.resetContext();
+      this.noteContext('switched');
+    }
+    if (!this.current(signal)) {
+      return false;
+    }
     if (previous.storeId === status.storeId) {
       if (previous.runId !== status.runId && this.session) {
         this.staleSession = true;
       }
       return true;
     }
-    this.resetContext();
-    this.noteContext('switched');
     const read = await this.readSession(signal, false);
     if (read.ok && this.current(signal)) {
       this.install(read.session, switched);
@@ -812,28 +839,29 @@ export class Client {
         ) {
           return 'other';
         }
+        if (this.blockedBy?.kind === 'storage') {
+          return 'storage';
+        }
         try {
           return localStorage.getItem(sessionKey) === generation ? 'same' : 'other';
         } catch {
           return 'storage';
         }
       };
-      const storageOutcome = (prefix: string, warnOtherWindows = false, allowReplaced = false) => {
+      const storageOutcome = (prefix: string, allowReplaced = false) => {
         if (
           this.connection === connection &&
           (allowReplaced || connection.status.storeId === storeId)
         ) {
-          const invited =
-            this.invitation !== null ||
-            (this.view.kind === 'problem' &&
-              !this.view.retry &&
-              this.view.message.includes('open the invitation link again'));
-          const closeOthers = warnOtherWindows
-            ? ' Close any other open windows for this address.'
-            : '';
+          const invited = this.invitation !== null || Boolean(this.blockedBy?.invited);
+          const closeOthers =
+            action.kind === 'logout' && !invalidated
+              ? ' Close any other open windows for this address.'
+              : '';
           const reload = invited
             ? ' Allow site storage in your browser, then open the invitation link again.'
             : ' Allow site storage in your browser and reload this page.';
+          this.blockedBy = { kind: 'storage', invited };
           this.problem(prefix + closeOthers + reload, false);
         }
       };
@@ -867,7 +895,7 @@ export class Client {
           }
           const state = storageFailed ? 'storage' : contextState();
           if (state === 'storage') {
-            storageOutcome(notice.text, action.kind === 'logout' && !invalidated);
+            storageOutcome(notice.text);
             return;
           }
           if (state === 'same') {
@@ -903,7 +931,7 @@ export class Client {
                   connection.publish(next);
                 }
                 if (next.storeId !== storeId) {
-                  storageOutcome(switched.text, false, true);
+                  storageOutcome(switched.text, true);
                   return;
                 }
                 storageOutcome(
@@ -967,10 +995,10 @@ export class Client {
           }
           const state = storageFailed ? 'storage' : contextState();
           if (state === 'storage') {
-            storageOutcome(fallback, action.kind === 'logout' && !invalidated);
+            storageOutcome(fallback);
             return;
           }
-          if ((action.kind === 'logout' || action.kind === 'login') && state === 'same') {
+          if (state === 'same') {
             this.pending = { kind: 'uncertain', what: action.kind };
           }
           if (!this.current(signal)) {
@@ -1004,6 +1032,11 @@ export class Client {
         }
       }
       if (action.kind === 'logout' && !after) {
+        rotateLogout();
+        if (storageFailed) {
+          storageOutcome('There is no active session.');
+          return;
+        }
         this.pending = null;
         notice = success('There is no active session.');
       }
