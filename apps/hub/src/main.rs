@@ -90,7 +90,8 @@ async fn serve(addr: SocketAddr, routes: Router, store: Store) -> Result<()> {
                 _ = interrupt.recv() => {},
                 _ = terminate.recv() => {},
             }
-            let _ = writeln!(io::stdout(), "Shutting down");
+            #[cfg(test)]
+            println!("Shutting down");
         })
         .await?;
     store.close()

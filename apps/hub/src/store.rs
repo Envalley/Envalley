@@ -166,22 +166,39 @@ fn check_wal_full(db: &Connection) -> Result<()> {
     Ok(())
 }
 
+fn check_metadata_schema(db: &Connection) -> Result<()> {
+    // Direct PRAGMAs cannot be shadowed by tables named pragma_table_list or pragma_table_xinfo.
+    let table = db.query_one("PRAGMA main.table_list('hub_metadata')", [], |row| {
+        Ok(row.get::<_, String>("type")? == "table" && row.get::<_, u32>("ncol")? == 2)
+    })?;
+    ensure!(table, "Expected a two-column table");
+
+    let mut statement = db.prepare("PRAGMA main.table_xinfo('hub_metadata')")?;
+    let mut columns = statement.query([])?;
+    let (mut key, mut label) = (false, false);
+    while let Some(column) = columns.next()? {
+        let name: String = column.get("name")?;
+        let kind: String = column.get("type")?;
+        let pk: u32 = column.get("pk")?;
+        ensure!(
+            !column.get::<_, bool>("hidden")?,
+            "Unexpected hidden column"
+        );
+        match name.as_str() {
+            "id" => key = kind == "INTEGER" && pk == 1,
+            "store_id" => label = kind == "TEXT" && pk == 0 && column.get("notnull")?,
+            _ => {}
+        }
+    }
+    ensure!(
+        key && label,
+        "Expected an integer key and a required text store ID"
+    );
+    Ok(())
+}
+
 fn read_store_id(db: &Connection) -> Result<String> {
-    let valid: bool = db.query_one(
-        "SELECT EXISTS (
-            SELECT 1 FROM pragma_table_list
-            WHERE schema = 'main' AND name = 'hub_metadata' AND type = 'table' AND ncol = 2
-        ) AND (
-            SELECT count(*) FROM pragma_table_xinfo('hub_metadata', 'main')
-            WHERE hidden = 0 AND (
-                (name = 'id' AND type = 'INTEGER' AND pk = 1) OR
-                (name = 'store_id' AND type = 'TEXT' AND pk = 0 AND \"notnull\" = 1)
-            )
-        ) = 2",
-        [],
-        |row| row.get(0),
-    )?;
-    ensure!(valid, "Unexpected hub_metadata schema");
+    check_metadata_schema(db).context("Unexpected hub_metadata schema")?;
     let (key, value): (i64, String) = db
         .query_one("SELECT id, store_id FROM hub_metadata", [], |row| {
             Ok((row.get(0)?, row.get(1)?))

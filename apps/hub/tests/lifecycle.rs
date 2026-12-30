@@ -292,6 +292,11 @@ fn unsuitable_sqlite_data_never_triggers_repairs() {
             "Unexpected hub_metadata schema",
         ),
         (
+            "CREATE TABLE pragma_table_list AS SELECT * FROM pragma_table_list;
+             ALTER TABLE hub_metadata ADD COLUMN unexpected TEXT",
+            "Unexpected hub_metadata schema",
+        ),
+        (
             "PRAGMA ignore_check_constraints=ON;
           INSERT INTO hub_metadata SELECT 2,store_id FROM hub_metadata",
             "Expected one hub_metadata row",
