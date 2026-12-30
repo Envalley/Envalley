@@ -52,7 +52,20 @@ struct Binding {
     target: Target,
 }
 
+impl Binding {
+    fn event(&self, action: &'static str, attempt: &str) -> Event {
+        let mut event = Event::new(action);
+        self.user.identify(&mut event);
+        event.attempt = Some(attempt.to_owned());
+        event.space = Some(self.target.space.clone());
+        event.target = Some(self.target.id.clone());
+        event.grant = Some(self.grant.clone());
+        event
+    }
+}
+
 struct Gate {
+    binding: Binding,
     state: Mutex<State>,
     expiry: Option<Expiry>,
     clock: Clock,
@@ -111,6 +124,7 @@ impl Gate {
     async fn relay(&self, source: usize) -> io::Result<()> {
         let mut buffer = [0; CHUNK];
         loop {
+            tokio::task::consume_budget().await;
             let mut chunk = ReadBuf::new(&mut buffer);
             poll_fn(|cx| self.poll(source, |stream| stream.poll_read(cx, &mut chunk))).await?;
             let mut remaining = chunk.filled();
@@ -149,34 +163,54 @@ pub(super) struct Pending {
 
 pub(super) struct Active(Ticket);
 
-impl Active {
-    pub async fn run(self) -> io::Result<()> {
-        let gate = &self.0.gate;
-        let mut stopped = gate.stopped.subscribe();
-        tokio::select! {
-            biased;
-            _=stopped.wait_for(|&v|v)=>Ok(()),
-            result=gate.relay(0)=>result,
-            result=gate.relay(1)=>result,
-        }
+// Returning from the relay proves only local termination. An adapter may
+// consume this receipt once, after it actually observes the peer close.
+pub(super) struct Closed {
+    event: Event,
+    history: String,
+}
+
+impl Closed {
+    pub async fn confirm(self, access: &Access) -> Result<()> {
+        access
+            .call(false, move |owner| {
+                if self.history != owner.history {
+                    return Err(NOT_FOUND);
+                }
+                owner.record(&self.event)
+            })
+            .await
     }
 }
 
-struct Entry {
-    binding: Binding,
-    gate: Arc<Gate>,
+impl Active {
+    pub async fn run(self) -> (io::Result<()>, Closed) {
+        let gate = &self.0.gate;
+        let mut stopped = gate.stopped.subscribe();
+        let result = tokio::select! {
+            biased;
+            _ = stopped.wait_for(|&v| v) => Ok(()),
+            result = gate.relay(0) => result,
+            result = gate.relay(1) => result,
+        };
+        let receipt = Closed {
+            event: gate.binding.event("confirmed", &self.0.attempt),
+            history: gate.binding.history.clone(),
+        };
+        (result, receipt)
+    }
 }
 
 #[derive(Default)]
 pub(super) struct Registry {
-    entries: HashMap<String, Entry>,
+    entries: HashMap<String, Arc<Gate>>,
 }
 
 impl Registry {
     pub fn revoke(&self, revocation: &Revoke, reason: &'static str) {
         for entry in self.entries.values() {
             if revocation.matches(&entry.binding.user, &entry.binding.grant) {
-                entry.gate.stop(reason);
+                entry.stop(reason);
             }
         }
     }
@@ -187,39 +221,52 @@ impl Registry {
             .values()
             .filter(|e| e.binding.target == *target)
         {
-            entry.gate.stop("target_changed");
+            entry.stop("target_changed");
         }
     }
 
     pub fn stop(&self) {
         for entry in self.entries.values() {
-            entry.gate.stop("shutdown");
+            entry.stop("shutdown");
         }
     }
 
     pub fn cleanup(&mut self, now: Time, db: &Connection, history: &str) {
-        self.entries.retain(|attempt, entry| {
+        let mut terminated = Vec::new();
+        self.entries.retain(|attempt, gate| {
             let reason = {
-                let mut state = entry.gate.state.lock().unwrap();
-                entry.gate.check(&mut state, now);
+                let mut state = gate.state.lock().unwrap();
+                gate.check(&mut state, now);
                 state.reason
             };
             let Some(reason) = reason else { return true };
-            let mut event = Event::new("stop");
-            entry.binding.user.identify(&mut event);
-            event.attempt = Some(attempt.clone());
-            event.space = Some(entry.binding.target.space.clone());
-            event.target = Some(entry.binding.target.id.clone());
+            let mut event = gate.binding.event("stop", attempt);
             event.reason = reason;
-            for action in ["stop", "close"] {
-                event.action = action;
-                if event.write(db, history, now.utc).is_err() {
-                    audit_failure();
-                }
-            }
+            terminated.push(event);
             false
         });
+        // Drop all local endpoints first. One transaction covers the whole
+        // sweep, even if the same membership owned all 128 channels.
+        if !terminated.is_empty() && record_terminations(db, history, now.utc, terminated).is_err()
+        {
+            audit_failure();
+        }
     }
+}
+
+fn record_terminations(
+    db: &Connection,
+    history: &str,
+    now: i64,
+    events: Vec<Event>,
+) -> rusqlite::Result<()> {
+    let tx = db.unchecked_transaction()?;
+    for mut event in events {
+        event.write(&tx, history, now)?;
+        event.action = "close";
+        event.write(&tx, history, now)?;
+    }
+    tx.commit()
 }
 
 impl Drop for Registry {
@@ -258,8 +305,16 @@ impl Owner {
                 (user, expiry)
             }
             Evidence::Ssh { registration, key } => {
-                let actor=self.db.query_row("SELECT actor_id FROM ssh_keys WHERE id=? AND public_key=? AND revoked_at IS NULL",
-                    params![registration,key],|r|r.get(0)).optional()?.ok_or(UNAUTHENTICATED)?;
+                let actor = self
+                    .db
+                    .query_row(
+                        "SELECT actor_id FROM ssh_keys
+                     WHERE id=? AND public_key=? AND revoked_at IS NULL",
+                        params![registration, key],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                    .ok_or(UNAUTHENTICATED)?;
                 let user = Identity {
                     actor,
                     method: Method::Ssh,
@@ -276,6 +331,7 @@ impl Owner {
         let grant = user.grant(&self.db, &target.space)?;
         event.space = Some(target.space.clone());
         event.target = Some(target.id.clone());
+        event.grant = Some(grant.clone());
         Ok((
             Binding {
                 user,
@@ -313,6 +369,7 @@ impl Access {
                 }
                 owner.record(&event)?;
                 let gate = Arc::new(Gate {
+                    binding,
                     state: Mutex::new(State {
                         until: now.boot + OPEN_TIMEOUT,
                         ends: None,
@@ -324,13 +381,7 @@ impl Access {
                     worker: thread::current(),
                     stopped: watch::channel(false).0,
                 });
-                owner.channels.entries.insert(
-                    attempt.clone(),
-                    Entry {
-                        binding,
-                        gate: gate.clone(),
-                    },
-                );
+                owner.channels.entries.insert(attempt.clone(), gate.clone());
                 Ok(Pending {
                     ticket: Ticket { attempt, gate },
                     proof,
@@ -344,8 +395,13 @@ impl Access {
 }
 
 impl Pending {
-    pub fn stopped(&self) -> watch::Receiver<bool> {
-        self.ticket.gate.stopped.subscribe()
+    pub fn is_stopped(&self) -> bool {
+        *self.ticket.gate.stopped.borrow()
+    }
+
+    pub async fn stopped(&self) {
+        let mut signal = self.ticket.gate.stopped.subscribe();
+        let _ = signal.wait_for(|&stopped| stopped).await;
     }
 
     pub async fn activate(self, access: &Access, observed: Target, ends: Ends) -> Result<Active> {
@@ -356,19 +412,15 @@ impl Pending {
         } = self;
         access
             .call(false, move |owner| {
-                let mut event = Event::new("open");
-                event.attempt = Some(ticket.attempt.clone());
+                let mut event = ticket.gate.binding.event("open", &ticket.attempt);
                 let opened = (|| {
-                    let entry = owner
+                    let gate = owner
                         .channels
                         .entries
                         .get(&ticket.attempt)
                         .ok_or(NOT_FOUND)?;
-                    let before = &entry.binding;
-                    before.user.identify(&mut event);
-                    event.target = Some(before.target.id.clone());
-                    event.space = Some(before.target.space.clone());
-                    if !Arc::ptr_eq(&ticket.gate, &entry.gate) || observed != before.target {
+                    let before = &gate.binding;
+                    if !Arc::ptr_eq(&ticket.gate, gate) || observed != before.target {
                         return Err(NOT_FOUND);
                     }
                     let (after, _) =
@@ -380,7 +432,6 @@ impl Pending {
                     {
                         return Err(NOT_FOUND);
                     }
-                    let gate = &entry.gate;
                     let mut state = gate.state.lock().unwrap();
                     if state.ends.is_some() || !gate.check(&mut state, gate.clock.read()) {
                         return Err(NOT_FOUND);

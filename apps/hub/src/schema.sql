@@ -100,6 +100,7 @@ CREATE TABLE access_events (
     target_id TEXT,
     subject_id TEXT,
     attempt_id TEXT,
+    grant_id TEXT,
     result TEXT NOT NULL,
     reason TEXT NOT NULL,
     suppressed INTEGER NOT NULL DEFAULT 0 CHECK(suppressed >= 0)

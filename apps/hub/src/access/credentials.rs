@@ -53,6 +53,7 @@ pub(super) fn manage(
             if membership != input.membership_id {
                 return Err(NOT_FOUND);
             }
+            event.grant = Some(membership.clone());
             let token = id();
             let (secret, digest) = Purpose::Personal.issue();
             if db.execute(

@@ -14,6 +14,7 @@ pub struct Event {
     pub target: Option<String>,
     pub subject: Option<String>,
     pub attempt: Option<String>,
+    pub grant: Option<String>,
     pub result: &'static str,
     pub reason: &'static str,
 }
@@ -29,6 +30,7 @@ impl Event {
             target: None,
             subject: None,
             attempt: None,
+            grant: None,
             result: "allowed",
             reason: "ok",
         }
@@ -42,8 +44,8 @@ impl Event {
         db.prepare_cached(
             "INSERT INTO access_events
                 (id, created_at, history_id, initiator, credential_kind, credential_id,
-                 action, space_id, target_id, subject_id, attempt_id, result, reason, suppressed)
-             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                 action, space_id, target_id, subject_id, attempt_id, grant_id, result, reason, suppressed)
+             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         )?
         .execute(params![
             id(),
@@ -57,6 +59,7 @@ impl Event {
             self.target,
             self.subject,
             self.attempt,
+            self.grant,
             self.result,
             self.reason,
             suppressed
@@ -139,7 +142,7 @@ impl Denials {
 pub fn inspect(db: &Connection) -> anyhow::Result<String> {
     let mut query = db.prepare(
         "SELECT created_at, id, history_id, initiator, credential_kind, credential_id,
-                action, space_id, target_id, subject_id, attempt_id, result, reason, suppressed
+                action, space_id, target_id, subject_id, attempt_id, grant_id, result, reason, suppressed
          FROM (SELECT * FROM access_events ORDER BY sequence DESC LIMIT 100)
          ORDER BY sequence",
     )?;
@@ -148,13 +151,20 @@ pub fn inspect(db: &Connection) -> anyhow::Result<String> {
     while let Some(row) = rows.next()? {
         let at = timestamp(row.get(0)?)?;
         write!(output, "Event {at}")?;
-        for (index, label) in row.as_ref().column_names().enumerate().take(13).skip(1) {
+        for (index, label) in row.as_ref().column_names().enumerate().skip(1) {
+            if label == "suppressed" {
+                continue;
+            }
             let Some(value) = row.get::<_, Option<String>>(index)? else {
                 continue;
             };
-            let known = match index {
-                3 => valid_id(&value) || matches!(value.as_str(), "anonymous" | "local_operator"),
-                4 | 6 | 11 | 12 => VOCABULARY.contains(&value.as_str()),
+            let known = match label {
+                "initiator" => {
+                    valid_id(&value) || matches!(value.as_str(), "anonymous" | "local_operator")
+                }
+                "credential_kind" | "action" | "result" | "reason" => {
+                    VOCABULARY.contains(&value.as_str())
+                }
                 _ => valid_id(&value),
             };
             write!(
@@ -163,7 +173,7 @@ pub fn inspect(db: &Connection) -> anyhow::Result<String> {
                 if known { &value } else { "unknown" }
             )?;
         }
-        writeln!(output, " suppressed={}", row.get::<_, i64>(13)?)?;
+        writeln!(output, " suppressed={}", row.get::<_, i64>("suppressed")?)?;
     }
     Ok(output)
 }

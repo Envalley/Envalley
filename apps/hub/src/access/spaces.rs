@@ -84,7 +84,8 @@ pub(super) fn read(
 ) -> Result<Response> {
     let grant = user.grant(db, space_id)?;
     event.space = Some(space_id.to_owned());
-    event.target = Some(grant.clone());
+    event.grant = Some(grant.clone());
+    event.target = Some(space_id.to_owned());
     let mut value = db.query_one(
         "SELECT id,kind,name FROM spaces WHERE id=?",
         [space_id],
@@ -263,6 +264,7 @@ fn change(
             }
             let membership = join(db, team, &actor, now)?;
             event.target = Some(membership.clone());
+            event.grant = Some(membership.clone());
             Ok(Response::Created(
                 json!({"actorId":actor,"login":login,"membershipId":membership}),
             ))
@@ -274,6 +276,7 @@ fn change(
             ).optional()?.ok_or(NOT_FOUND)?;
             event.subject = Some(actor);
             event.target = Some(membership.clone());
+            event.grant = Some(membership.clone());
             *revoke = Some(Revoke::Member(membership.clone()));
             changed(db.execute(
                 "UPDATE memberships SET revoked_at=? WHERE id=? AND revoked_at IS NULL",

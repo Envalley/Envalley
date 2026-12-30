@@ -50,7 +50,10 @@ impl Identity {
         event.initiator.clone_from(&self.actor);
         event.method = Some(self.method.label());
         event.credential = Some(self.credential.clone());
-        event.space = self.scope.as_ref().map(|s| s.space.clone());
+        if let Some(scope) = &self.scope {
+            event.space = Some(scope.space.clone());
+            event.grant = Some(scope.grant.clone());
+        }
     }
 
     pub fn kind(&self) -> &'static str {

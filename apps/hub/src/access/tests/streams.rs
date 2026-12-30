@@ -9,7 +9,7 @@ use std::{
 
 use super::*;
 use crate::access::{
-    channels::{Evidence, Pending, Target},
+    channels::{Closed, Evidence, Pending, Target},
     contract::{self, NOT_FOUND, UNAVAILABLE},
 };
 use crate::security;
@@ -66,7 +66,7 @@ async fn pending(hub: &Hub, client: &Client, target: &Target) -> contract::Resul
 struct Link {
     source: DuplexStream,
     peer: DuplexStream,
-    task: tokio::task::JoinHandle<io::Result<()>>,
+    task: tokio::task::JoinHandle<(io::Result<()>, Closed)>,
     attempt: String,
 }
 
@@ -104,13 +104,14 @@ impl Link {
         .await
         .unwrap()
     }
-    async fn closed(mut self) {
+    async fn closed(mut self) -> Closed {
         timeout(DEADLINE, async {
-            let _ = self.task.await.unwrap();
+            let (_, receipt) = self.task.await.unwrap();
             for side in [&mut self.source, &mut self.peer] {
                 assert!(side.write_all(b"after").await.is_err());
                 assert_eq!(side.read(&mut [0]).await.unwrap(), 0);
             }
+            receipt
         })
         .await
         .unwrap()
@@ -307,7 +308,6 @@ async fn exclusion_under_backpressure_stops_exact_grants_before_acknowledgement(
     let route = format!("/admin/spaces/{team}/members");
     let mut live = link(&hub, &b, &primary).await;
     let opening = pending(&hub, &b, &primary).await.unwrap();
-    let stopped = opening.stopped();
     let pending_id = opening.attempt_id();
     a.call(
         "DELETE",
@@ -325,7 +325,7 @@ async fn exclusion_under_backpressure_stops_exact_grants_before_acknowledgement(
     let start = Instant::now();
     a.delete(&format!("{route}/{membership}")).await;
     let ack = start.elapsed();
-    assert!(*stopped.borrow());
+    assert!(opening.is_stopped());
     assert!(live.source.write_all(b"after").await.is_err());
     let _ = resume.send(());
     let _ = release.send(());
@@ -340,7 +340,7 @@ async fn exclusion_under_backpressure_stops_exact_grants_before_acknowledgement(
     ];
     held.closed().await;
     partial.closed().await;
-    live.closed().await;
+    let observed = live.closed().await;
     let closed = start.elapsed();
     println!(
         "20 baseline p95 {baseline:?}, 100 stalled p95 {p95:?}, revoked by {ack:?}, EOF observed at {closed:?}"
@@ -352,6 +352,9 @@ async fn exclusion_under_backpressure_stops_exact_grants_before_acknowledgement(
         .create(&route, json!({"login":"member","revision":5}))
         .await;
     assert_ne!(field(&new, "membershipId"), membership);
+    // A real observation can arrive after readmission. No other local
+    // shutdown is promoted to a peer acknowledgement.
+    observed.confirm(&hub.access).await.unwrap();
     refused(&hub, opening, &primary, NOT_FOUND).await;
     for client in [&t1, &t2] {
         client.call("GET", &team_path, Value::Null, 401).await;
@@ -403,15 +406,28 @@ async fn exclusion_under_backpressure_stops_exact_grants_before_acknowledgement(
         let actions = db
             .prepare(
                 "SELECT action FROM access_events WHERE attempt_id=? AND initiator=? AND space_id=?
-            AND result='allowed' ORDER BY sequence",
+            AND grant_id=? AND result='allowed' ORDER BY sequence",
             )
             .unwrap()
-            .query_map(params![attempt, actor, team], |r| r.get::<_, String>(0))
+            .query_map(params![attempt, actor, team, membership], |r| {
+                r.get::<_, String>(0)
+            })
             .unwrap()
             .collect::<rusqlite::Result<Vec<_>>>()
             .unwrap();
-        if index == 3 {
+        if index == 0 {
+            assert_eq!(actions, ["pending", "open", "stop", "close", "confirmed"]);
+        } else if index == 3 {
             assert_eq!(actions, ["pending", "stop", "close"]);
+            assert!(
+                db.prepare(
+                    "SELECT 1 FROM access_events WHERE attempt_id=? AND action='open'
+                 AND result='denied' AND initiator=? AND grant_id=?"
+                )
+                .unwrap()
+                .exists(params![attempt, actor, membership])
+                .unwrap()
+            );
         } else {
             assert_eq!(actions, ["pending", "open", "stop", "close"]);
         }
@@ -534,7 +550,7 @@ async fn key_proofs_and_token_revocations_are_registration_specific() {
         .await;
     group_key.closed().await;
     personal_key.closed().await;
-    assert!(*key_open.stopped().borrow());
+    assert!(key_open.is_stopped());
     let next = register(&first).await;
     assert_ne!(id(&next), id(&registration));
     assert!(matches!(
@@ -709,9 +725,8 @@ async fn pending_timeout_target_replacement_and_idle_expiry() {
     let team = user.team("Team").await;
     let mut target = object(&hub, &team).await;
     let late = pending(&hub, &user, &target).await.unwrap();
-    let mut signal = late.stopped();
     time.advance(30, 30);
-    timeout(DEADLINE, signal.changed()).await.unwrap().unwrap();
+    timeout(DEADLINE, late.stopped()).await.unwrap();
     refused(&hub, late, &target, NOT_FOUND).await;
     let outdated = pending(&hub, &user, &target).await.unwrap();
     let old = link(&hub, &user, &target).await;
@@ -784,7 +799,7 @@ async fn failed_audit_blocks_access_and_durable_changes_but_never_traps_a_sessio
     doomed.closed().await;
     a.delete("/session").await;
     active.closed().await;
-    assert!(*waiting.stopped().borrow());
+    assert!(waiting.is_stopped());
     log_writable(&hub, true).await;
     a.call("GET", "/session", Value::Null, 401).await;
     second.get("/session").await;
@@ -827,7 +842,6 @@ async fn worker_loss_stops_the_server_and_both_phases_without_unlocking_early() 
     let mut live = link(&hub, &client, &target).await;
     live.exchange().await;
     let ticket = pending(&hub, &client, &target).await.unwrap();
-    let mut signal = ticket.stopped();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let access = hub.access.clone();
@@ -846,7 +860,7 @@ async fn worker_loss_stops_the_server_and_both_phases_without_unlocking_early() 
         })
         .await;
     assert_eq!(result, Err(UNAVAILABLE));
-    timeout(DEADLINE, signal.changed()).await.unwrap().unwrap();
+    timeout(DEADLINE, ticket.stopped()).await.unwrap();
     live.closed().await;
     assert!(
         Store::open(dir)
