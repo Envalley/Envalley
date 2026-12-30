@@ -222,6 +222,10 @@ fn read_current(local: &Installation) -> Result<(Connection, bool, bool)> {
         !files.wal_nonempty || files.wal_header,
         "Cannot verify hub.sqlite3 with an unexpected WAL"
     );
+    ensure!(
+        !files.journal_nonempty || !files.wal_header,
+        "Cannot verify hub.sqlite3 with an unexpected journal"
+    );
     ensure!(files.sqlite_header, "Cannot read hub.sqlite3 and its WAL");
     let (db, remove_shm) = if !files.wal_nonempty && !files.journal_nonempty {
         // Under our exclusive directory lock, immutable=1 prevents SQLite from

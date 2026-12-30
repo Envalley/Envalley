@@ -1,21 +1,26 @@
 // Compare complete labels as read aloud, including the scope of each action.
 const accessibleName = (text: string) =>
   text
+    .replace(/[\p{Cf}\p{Default_Ignorable_Code_Point}]+/gu, '')
     .normalize('NFC')
-    .replace(/\p{Cf}+/gu, '')
     .replace(/\p{White_Space}+/gu, ' ')
     .trim();
+
+export function visibleName(raw: string, id: string) {
+  return accessibleName(raw) === '' ? id : raw;
+}
 
 export function distinctLabels<T extends { id: string }>(
   items: T[],
   describe: (item: T) => string,
   identify: (item: T) => string = (item) => item.id,
+  rawName?: (item: T) => string,
 ) {
   const rows = items.map((item) => ({ item, label: describe(item), duplicate: false }));
   const names = new Map<string, (typeof rows)[number]>();
   for (const row of rows) {
     const key = accessibleName(row.label);
-    if (key === '') {
+    if (key === '' || (rawName && accessibleName(rawName(row.item)) === '')) {
       row.duplicate = true;
     }
     const previous = names.get(key);

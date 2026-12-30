@@ -400,15 +400,126 @@ fn read_only_checks_never_create_sidecars_or_accept_unexpected_wal() {
     let (consistent, text) = Store::inspect(&dir).unwrap();
     assert!(!consistent && text.contains("unexpected WAL"));
     assert!(Store::open(&dir).is_err());
-    assert_eq!(fs::read(&main).unwrap(), before_db);
-    assert_eq!(fs::read(&wal).unwrap(), before_wal);
+    assert!(fs::read(&main).unwrap() == before_db);
+    assert!(fs::read(&wal).unwrap() == before_wal);
 
     // 0-byte DB with a nonempty WAL must not unlink the WAL.
     fs::write(&main, b"").unwrap();
     let (consistent, text) = Store::inspect(&dir).unwrap();
     assert!(!consistent && text.contains("unexpected WAL"));
     assert!(Store::open(&dir).is_err());
-    assert_eq!(fs::read(&wal).unwrap(), before_wal);
+    assert!(fs::read(&wal).unwrap() == before_wal);
+}
+
+#[test]
+fn read_only_wal_inspection_cleans_transient_shm_and_rejects_unexpected_journal() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempdir().unwrap();
+    // 1. URI special characters in the store directory path work with immutable=1.
+    let special = root.path().join("store ?#% name");
+    Store::init(&special, "admin", ORIGINAL).unwrap();
+    assert!(Store::inspect(&special).unwrap().0);
+    drop(Store::open(&special).unwrap());
+
+    // 2. 0400 WAL DB with nonempty -wal and no -shm must not leak -shm on inspect or open.
+    let dir = root.path().join("wal-no-shm");
+    Store::init(&dir, "admin", ORIGINAL).unwrap();
+    let main = dir.join(DATABASE);
+    let wal = dir.join("hub.sqlite3-wal");
+    let shm = dir.join("hub.sqlite3-shm");
+    let journal = dir.join("hub.sqlite3-journal");
+    {
+        let db = Connection::open(&main).unwrap();
+        db.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+        db.execute(
+            "INSERT INTO spaces(id,kind,name) VALUES (lower(hex(randomblob(16))), 'shared', 'PendingWal')",
+            [],
+        )
+        .unwrap();
+        let bytes = fs::read(&wal).unwrap();
+        assert!(!bytes.is_empty());
+        drop(db);
+        // Simulate a restored WAL snapshot with nonempty -wal and no -shm.
+        fs::write(&wal, &bytes).unwrap();
+        fs::set_permissions(&wal, fs::Permissions::from_mode(0o600)).unwrap();
+        let _ = fs::remove_file(&shm);
+    }
+    assert!(wal.exists() && !shm.exists());
+    fs::set_permissions(&main, fs::Permissions::from_mode(0o400)).unwrap();
+    assert!(Store::inspect(&dir).unwrap().0);
+    assert!(!shm.exists());
+    assert!(Store::open(&dir).is_err());
+    assert!(!shm.exists());
+    fs::set_permissions(&main, fs::Permissions::from_mode(0o600)).unwrap();
+    drop(Store::open(&dir).unwrap());
+    assert!(!wal.exists() && !shm.exists());
+
+    // 3. WAL DB with nonempty -journal must fail before SQLite without creating -wal/-shm.
+    fs::set_permissions(&main, fs::Permissions::from_mode(0o400)).unwrap();
+    fs::write(&journal, b"unexpected-journal-bytes").unwrap();
+    fs::set_permissions(&journal, fs::Permissions::from_mode(0o600)).unwrap();
+    let before_journal = fs::read(&journal).unwrap();
+    let (consistent, text) = Store::inspect(&dir).unwrap();
+    assert!(!consistent && text.contains("unexpected journal"));
+    assert!(Store::open(&dir).is_err());
+    assert!(!wal.exists() && !shm.exists());
+    assert!(fs::read(&journal).unwrap() == before_journal);
+    fs::set_permissions(&main, fs::Permissions::from_mode(0o600)).unwrap();
+
+    // 4. DELETE DB with nonempty -journal must be rejected without modifying the files.
+    fs::remove_file(&journal).unwrap();
+    Connection::open(&main)
+        .unwrap()
+        .execute_batch("PRAGMA journal_mode = DELETE;")
+        .unwrap();
+    fs::write(&journal, &before_journal).unwrap();
+    fs::set_permissions(&journal, fs::Permissions::from_mode(0o600)).unwrap();
+    let before_db = fs::read(&main).unwrap();
+    let (consistent, _) = Store::inspect(&dir).unwrap();
+    assert!(!consistent);
+    assert!(Store::open(&dir).is_err());
+    assert!(fs::read(&main).unwrap() == before_db);
+    assert!(fs::read(&journal).unwrap() == before_journal);
+}
+
+#[test]
+fn corrupted_ssh_key_fingerprint_or_control_char_name_fails_consistency() {
+    let root = tempdir().unwrap();
+    let bad_key_dir = root.path().join("bad-key");
+    Store::init(&bad_key_dir, "admin", ORIGINAL).unwrap();
+    {
+        let store = Store::open(&bad_key_dir).unwrap();
+        let key = ssh_key::PrivateKey::random(&mut rand_core::OsRng, ssh_key::Algorithm::Ed25519)
+            .unwrap();
+        let public = key.public_key().to_openssh().unwrap();
+        store
+            .db
+            .execute(
+                "INSERT INTO ssh_keys SELECT lower(hex(randomblob(16))), actor_id, ?1, 'SHA256:corrupt', unixepoch(), NULL FROM accounts",
+                params![public],
+            )
+            .unwrap();
+    }
+    let (consistent, text) = Store::inspect(&bad_key_dir).unwrap();
+    assert!(!consistent && text.contains("Invalid stored SSH key"));
+    assert!(Store::open(&bad_key_dir).is_err());
+
+    let bad_name_dir = root.path().join("bad-name");
+    Store::init(&bad_name_dir, "admin", ORIGINAL).unwrap();
+    {
+        let store = Store::open(&bad_name_dir).unwrap();
+        store
+            .db
+            .execute(
+                "INSERT INTO spaces(id,kind,name) VALUES (lower(hex(randomblob(16))), 'shared', 'Bad\u{0007}Name')",
+                [],
+            )
+            .unwrap();
+    }
+    let (consistent, text) = Store::inspect(&bad_name_dir).unwrap();
+    assert!(!consistent && text.contains("Invalid stored resource name"));
+    assert!(Store::open(&bad_name_dir).is_err());
 }
 
 #[test]

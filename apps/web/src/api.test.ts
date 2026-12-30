@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import example from '../../../fixtures/status.json';
-import { getStatus } from './api.js';
+import { check, getStatus } from './api.js';
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -31,4 +31,8 @@ it.each([
 ])('rejects invalid status %j', async (value) => {
   vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json(value)));
   await expect(getStatus(new AbortController().signal)).rejects.toThrow();
+});
+
+it('rejects an empty SpaceList payload per OpenAPI minItems 1', () => {
+  expect(check.spaces({ items: [] })).toBe(false);
 });

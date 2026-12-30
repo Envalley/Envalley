@@ -7,7 +7,7 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use rustix::{
-    fs::{AtFlags, Mode, OFlags, ResolveFlags, open, openat2, unlinkat},
+    fs::{AtFlags, Mode, OFlags, ResolveFlags, fchmod, open, openat2, unlinkat},
     io::Errno,
     process::geteuid,
 };
@@ -47,7 +47,7 @@ impl Installation {
         )?;
         #[cfg(test)]
         crate::pause_at("Created directory");
-        let (dir, owner) = directory(dir)?;
+        let (dir, owner) = directory(dir, true)?;
         lock_directory(&owner)?;
         File::open(dir.parent().context("Expected a parent directory")?)?
             .sync_all()
@@ -79,7 +79,7 @@ impl Installation {
     }
 
     pub fn open(dir: &Path) -> Result<Self> {
-        let (dir, owner) = directory(dir)?;
+        let (dir, owner) = directory(dir, false)?;
         // Don't race an initializer for the lock in the gap between mkdir
         // and its own lock. The anchor is only created after that lock.
         check_existing(&owner, ANCHOR)?;
@@ -105,7 +105,7 @@ impl Installation {
     }
 
     pub fn inspect_database_files(&self) -> Result<DatabaseFiles> {
-        self.check_database_files()?;
+        check_existing(&self.owner, DATABASE)?;
         let wal_nonempty = check_existing(&self.owner, "hub.sqlite3-wal")?.is_some_and(|n| n > 0);
         let journal_nonempty =
             check_existing(&self.owner, "hub.sqlite3-journal")?.is_some_and(|n| n > 0);
@@ -143,7 +143,7 @@ impl Installation {
     }
 }
 
-fn directory(dir: &Path) -> Result<(PathBuf, File)> {
+fn directory(dir: &Path, created: bool) -> Result<(PathBuf, File)> {
     let dir = dir
         .canonicalize()
         .context("Cannot resolve data directory")?;
@@ -155,7 +155,11 @@ fn directory(dir: &Path) -> Result<(PathBuf, File)> {
         )
         .context("Expected a data directory readable by the operator")?,
     );
-    let meta = owner.metadata()?;
+    let mut meta = owner.metadata()?;
+    if created && meta.uid() == geteuid().as_raw() && meta.mode() & 0o7777 == 0o2700 {
+        fchmod(&owner, Mode::RWXU).context("Cannot tighten data directory permissions")?;
+        meta = owner.metadata()?;
+    }
     ensure!(
         meta.uid() == geteuid().as_raw() && meta.mode() & 0o7777 == 0o700,
         "Expected a data directory owned by this user with mode 0700"

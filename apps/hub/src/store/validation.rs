@@ -105,6 +105,29 @@ pub(super) fn consistent(db: &Connection, record: &Record, wal_header: bool) -> 
              OR i.issuer_id != (SELECT admin_actor_id FROM hub_metadata)",
     )?;
     ensure!(!invalid.exists([])?, "Inconsistent access records");
+    let mut names = db.prepare(
+        "SELECT name FROM spaces
+         UNION ALL SELECT name FROM tokens
+         UNION ALL SELECT name FROM automations",
+    )?;
+    let mut rows = names.query([])?;
+    while let Some(row) = rows.next()? {
+        let value = row.get_ref(0)?.as_str()?;
+        ensure!(
+            crate::access::valid_resource_name(value),
+            "Invalid stored resource name"
+        );
+    }
+    let mut keys = db.prepare("SELECT public_key, fingerprint FROM ssh_keys")?;
+    let mut rows = keys.query([])?;
+    while let Some(row) = rows.next()? {
+        let raw = row.get_ref(0)?.as_str()?;
+        let fingerprint = row.get_ref(1)?.as_str()?;
+        ensure!(
+            crate::access::valid_ssh_key(raw, fingerprint),
+            "Invalid stored SSH key"
+        );
+    }
     ensure!(
         audit::valid_events(db, &record.history_id)?,
         "incomplete access records"

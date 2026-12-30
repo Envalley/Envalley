@@ -547,21 +547,24 @@ async fn lost_audit_commit_acknowledgement_never_records_a_second_decision() {
 
 #[tokio::test]
 async fn invalid_new_passwords_do_not_consume_rate_limit_quota() {
-    let store = Installation::new();
+    let admin_login = "administrator-long";
+    let member_login = "member-long-login";
+    let store = Installation::with_login(admin_login);
     let (hub, time) = store.timed();
     let visitor = Client::new(&hub);
-    let admin = visitor.login("admin", &store.password).await;
+    let admin = visitor.login(admin_login, &store.password).await;
     let team = admin.team("Team").await;
-    let invite = admin.invite(&team, "member", 1).await;
+    let invite = admin.invite(&team, member_login, 1).await;
     let code = invite_code(&invite);
 
-    // Exhaust 9 of 10 password-change attempts, then send bad new passwords.
+    // Exhaust 9 of 10 password-change attempts, then send bad new passwords
+    // including a >=15-char ASCII case-variant of the actor's login.
     for _ in 0..9 {
         admin
             .call("PUT", "/me/password", change(&secret(), &secret()), 403)
             .await;
     }
-    for bad in ["short", "admin", &"a".repeat(20)] {
+    for bad in ["short", "Administrator-Long", &"a".repeat(20)] {
         assert!(
             admin
                 .call("PUT", "/me/password", change(&store.password, bad), 400)
@@ -582,14 +585,22 @@ async fn invalid_new_passwords_do_not_consume_rate_limit_quota() {
     )
     .await;
 
-    // Exhaust 59 of 60 global login/accept attempts (using distinct logins).
+    // Exhaust 59 of 60 global login/accept attempts via invalid invitations (no Argon2 cost).
     time.advance(61, 61);
-    for i in 0..59 {
-        visitor
-            .call("POST", "/session", login(&format!("u{i}"), &secret()), 401)
-            .await;
+    for _ in 0..59 {
+        assert!(
+            visitor
+                .call(
+                    "POST",
+                    "/invitations/accept",
+                    json!({"token": secret(), "password": secret()}),
+                    400,
+                )
+                .await["error"]
+                == "invalid_invitation"
+        );
     }
-    for bad in ["short", "member", &"b".repeat(20)] {
+    for bad in ["short", "Member-Long-Login", &"b".repeat(20)] {
         assert!(
             visitor
                 .call(

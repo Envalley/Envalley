@@ -125,6 +125,17 @@ export function takeInvitation() {
   return hash.slice('#invite='.length);
 }
 
+export function watchInvitations(client: Client) {
+  const onHash = () => {
+    const token = takeInvitation();
+    if (token !== null) {
+      client.openInvitation(token);
+    }
+  };
+  window.addEventListener('hashchange', onHash);
+  return () => window.removeEventListener('hashchange', onHash);
+}
+
 type Pending =
   | { kind: 'uncertain'; what: 'password' | 'accept' | 'issue' | 'write' | 'removal' }
   | { kind: 'removal'; resource: Removal['resource']; id: string; observed?: Notice }
@@ -139,7 +150,7 @@ export class Client {
   private connection: { status: hub.HubStatus; publish: (status: hub.HubStatus) => void } | null =
     null;
   private generation: string | null = null;
-  private storeSwitched = false;
+  private contextNotice: 'switched' | 'changed' | null = null;
   private active = new AbortController();
   // A login reply suffices to sign out. Only a verified GET may open a dashboard.
   private session: hub.LiveSession | (hub.Session & { runId: string }) | null = null;
@@ -229,16 +240,33 @@ export class Client {
     return warning(message);
   }
 
+  private noteContext(kind: 'switched' | 'changed') {
+    if (kind === 'switched' || this.contextNotice === null) {
+      this.contextNotice = kind;
+    }
+  }
+
+  private contextWarning() {
+    return this.contextNotice === 'switched'
+      ? switched
+      : this.contextNotice === 'changed'
+        ? changed
+        : null;
+  }
+
   private problem(message: string, retry = true) {
     window.clearTimeout(this.expiry);
     this.checkingExpiry = false;
     if (!retry) {
       this.resetContext();
-      this.storeSwitched = false;
+      this.contextNotice = null;
     } else if (this.pending) {
       message = this.recoveryMessage();
-    } else if (this.storeSwitched) {
-      message = switched.text + ' ' + unavailable;
+    } else if (this.contextNotice) {
+      const warningNotice = this.contextWarning();
+      if (warningNotice) {
+        message = warningNotice.text + ' ' + unavailable;
+      }
     }
     this.begin({ kind: 'problem', message, retry, canSignOut: !!this.session });
   }
@@ -311,7 +339,7 @@ export class Client {
       window.clearTimeout(this.hideSecret);
       this.active.abort();
       this.resetContext();
-      this.storeSwitched = false;
+      this.contextNotice = null;
       this.connection = null;
       this.view = { kind: 'waiting' };
     };
@@ -350,7 +378,7 @@ export class Client {
       return true;
     }
     this.resetContext();
-    this.storeSwitched = true;
+    this.noteContext('switched');
     const session = await hub.getSession(signal);
     if (this.current(signal)) {
       this.install(session, switched);
@@ -390,15 +418,13 @@ export class Client {
       const marker = localStorage.getItem(sessionKey);
       if (this.generation !== null && this.generation !== marker) {
         this.resetContext();
+        this.noteContext('changed');
         notice = changed;
       }
       if (invitation !== undefined) {
         this.invitation = invitation;
       }
       if (document.hidden) {
-        if (this.generation === null) {
-          this.generation = marker;
-        }
         return;
       }
       this.generation = marker;
@@ -426,10 +452,6 @@ export class Client {
 
   private install(session: hub.LiveSession | null, notice: Notice | null, login = '') {
     window.clearTimeout(this.expiry);
-    if (this.storeSwitched) {
-      this.storeSwitched = false;
-      notice = switched;
-    }
     if (!notice && !session && this.session && 'runId' in this.session) {
       notice =
         this.connection?.status.runId !== this.session.runId
@@ -452,11 +474,14 @@ export class Client {
     }
     this.session = session;
     if (!session) {
+      const context = this.contextWarning();
+      this.contextNotice = null;
+      const shown = context === switched ? switched : this.reconcile(notice ?? context);
       this.show({
         kind: 'guest',
         invited: this.invitation !== null,
         login,
-        notice: this.reconcile(notice),
+        notice: shown,
       });
       return;
     }
@@ -509,20 +534,42 @@ export class Client {
       return;
     }
     const expected = this.session;
+    const beforeGeneration = this.generation;
+    const beforeStore = connection.status.storeId;
     const signal = this.begin();
     this.invitation = null;
     this.pending = null;
     let fallback = unavailable;
-    this.locked(signal, async () => {
-      // Sign-out must work even when protected reads cannot be audited.
-      if (action.kind !== 'logout') {
+    const run = async () => {
+      // Sign-out must work even when protected reads cannot be audited, and
+      // hiding the tab while waiting for the lock must not silently cancel it.
+      if (action.kind === 'logout') {
+        if (
+          this.connection !== connection ||
+          connection.status.storeId !== beforeStore ||
+          this.generation !== beforeGeneration ||
+          !this.current(this.active.signal)
+        ) {
+          return;
+        }
+      } else {
+        if (
+          action.kind === 'login' &&
+          (!(await this.checkStore(signal)) || !this.current(signal))
+        ) {
+          return;
+        }
         const before = await hub.getSession(signal);
         if (!this.current(signal)) {
           return;
         }
+        if (!before) {
+          this.session = null;
+        }
         const replaced = !sameSession(before, expected);
         if (
-          (action.kind === 'login' || replaced) &&
+          action.kind !== 'login' &&
+          replaced &&
           (!(await this.checkStore(signal)) || !this.current(signal))
         ) {
           return;
@@ -574,15 +621,21 @@ export class Client {
         }
       } catch (error) {
         if (error instanceof hub.HubError && error.status < 500) {
-          if (action.kind === 'password' && this.pending?.kind === 'uncertain') {
-            this.pending = null;
+          const sessionStale = hub.stale(error) && action.kind !== 'login';
+          const explained = sessionStale ? changed : explain(error, fallback);
+          if (action.kind === 'password' && this.sameContext(connection, storeId, generation)) {
+            this.pending = sessionStale
+              ? null
+              : { kind: 'settled', notice: explained, scope: 'session' };
           }
           if (!this.current(signal)) {
             return;
           }
-          const sessionStale = hub.stale(error) && action.kind !== 'login';
-          notice = sessionStale ? changed : explain(error, fallback);
+          notice = explained;
           fallback = notice.text + ' ' + unavailable;
+          if (error.code === 'session_active') {
+            this.noteContext('changed');
+          }
           if (action.kind === 'login' && error.code === 'forbidden') {
             this.recheck({ notice });
             return;
@@ -607,6 +660,9 @@ export class Client {
       if (!this.current(signal)) {
         return;
       }
+      if (!after && !issued) {
+        this.session = null;
+      }
       const expectedAfter = issued ?? expected;
       if (!storeChecked && !sameSession(after, expectedAfter)) {
         if (!(await this.checkStore(signal)) || !this.current(signal)) {
@@ -620,7 +676,12 @@ export class Client {
         notice = success('There is no active session.');
       }
       this.install(after, notice, action.kind === 'login' ? action.login : '');
-    }).catch((error: unknown) => {
+    };
+    const pending =
+      action.kind === 'logout'
+        ? navigator.locks.request(sessionKey, {}, run)
+        : this.locked(signal, run);
+    pending.catch((error: unknown) => {
       if (this.current(signal)) {
         this.problem(explain(error, fallback).text);
       }
@@ -667,6 +728,7 @@ export class Client {
         if (error instanceof hub.HubError && error.status < 500) {
           this.pending = null;
           if (error.code === 'session_active') {
+            this.noteContext('changed');
             this.recheck({ notice: changed });
             return;
           }
@@ -793,11 +855,14 @@ export class Client {
         this.hideSecret = window.setTimeout(() => this.dismiss(), remaining);
       }
     }
+    const context = this.contextWarning();
+    this.contextNotice = null;
+    const shown = context === switched ? switched : this.reconcile(notice ?? context, active);
     this.show({
       kind: 'dashboard',
       ...page,
       session,
-      notice: this.reconcile(notice, active),
+      notice: shown,
       secret,
       busy: false,
     });
@@ -842,8 +907,6 @@ export class Client {
             ? invitationGone
             : explain(error, unavailable);
         this.pending = { kind: 'settled', notice: rejected, scope: 'list' };
-      } else {
-        notice = explain(error, this.recoveryMessage());
       }
     }
     if (!this.current(signal)) {

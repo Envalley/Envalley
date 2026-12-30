@@ -13,7 +13,7 @@ use crate::{
     security::{Purpose, id, timestamp, valid_id},
 };
 
-fn public_key(raw: &str) -> Result<(String, String)> {
+pub(super) fn public_key(raw: &str) -> Result<(String, String)> {
     if raw.contains(['\r', '\n', '\0']) {
         return Err(BAD_REQUEST);
     }

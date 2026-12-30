@@ -1,5 +1,5 @@
 import { field } from './fields.js';
-import { distinctLabels } from './labels.js';
+import { distinctLabels, visibleName } from './labels.js';
 import { useLayoutEffect, useRef, type Ref } from 'react';
 import {
   Badge,
@@ -24,14 +24,15 @@ import type { Disclosure, Pane } from './access.js';
 function Reveal({ client, secret }: { client: Client; secret: Disclosure }) {
   const title = useRef<HTMLHeadingElement>(null);
   useLayoutEffect(() => {
-    if (document.activeElement === document.body) {
+    const active = document.activeElement;
+    if (active === document.body || (active instanceof Element && active.closest('fieldset'))) {
       title.current?.focus();
     }
   }, []);
   return (
     <Card status="warning">
       <CardHeader>
-        <CardTitle ref={title} tabIndex={-1} as="h2" role="status">
+        <CardTitle ref={title} tabIndex={-1} as="h2">
           {secret.title}
         </CardTitle>
         <Text size="body-s">
@@ -83,6 +84,8 @@ function Tokens({
   const rows = distinctLabels(
     tokens,
     ({ name, spaceId }) => 'Revoke token ' + name + ' in ' + (names.get(spaceId) ?? spaceId),
+    (item) => item.id,
+    (item) => item.name,
   );
   return (
     <ul className="entries">
@@ -157,7 +160,7 @@ function Keys({ client, keys, login }: { client: Client; keys: SshKey[]; login: 
 function paneTitle(pane: Pane) {
   switch (pane.kind) {
     case 'space':
-      return pane.space.name;
+      return visibleName(pane.space.name, pane.space.id);
     case 'manage':
       return 'Manage spaces';
     case 'account':
@@ -181,7 +184,12 @@ export function Workspace({
   heading: Ref<HTMLHeadingElement>;
 }) {
   const { session, spaces, pane, secret, busy } = view;
-  const choices = distinctLabels(spaces, spaceLabel);
+  const choices = distinctLabels(
+    spaces,
+    spaceLabel,
+    (space) => space.id,
+    (space) => space.name,
+  );
   const names = new Map(choices.map(({ item, label }) => [item.id, label]));
   return (
     <div className="workspace">
@@ -244,6 +252,9 @@ export function Workspace({
             <Message notice={view.notice} />
           </div>
         )}
+        <span className="unica-visually-hidden" role="status">
+          {secret?.title ?? ''}
+        </span>
         {secret && <Reveal client={client} secret={secret} />}
         {pane.kind === 'manage' ? (
           <Manage client={client} pane={pane} busy={busy} />

@@ -19,6 +19,15 @@ pub(crate) use spaces::create_human;
 pub(crate) use worker::Access;
 pub use worker::Hub;
 
+pub(crate) fn valid_resource_name(value: &str) -> bool {
+    spaces::name(value).ok() == Some(value)
+}
+
+pub(crate) fn valid_ssh_key(raw: &str, fingerprint: &str) -> bool {
+    credentials::public_key(raw)
+        .is_ok_and(|(canonical, expected)| canonical == raw && expected == fingerprint)
+}
+
 use rusqlite::Connection;
 use serde_json::json;
 use std::{collections::HashMap, sync::Arc, time::Duration};

@@ -4,7 +4,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import access from '../../../fixtures/access.json';
 import status from '../../../fixtures/status.json';
 import { check, type Session } from './api.js';
-import { Client, takeInvitation } from './client.js';
+import { Client, takeInvitation, watchInvitations } from './client.js';
 import { ClientApp } from './ClientApp.js';
 
 const marker = 'envalley-session';
@@ -50,6 +50,20 @@ let held = false;
 
 function header(init: RequestInit | undefined, name: string) {
   return (init?.headers as Record<string, string> | undefined)?.[name];
+}
+
+function hasText(value: string) {
+  return document.body.textContent?.includes(value) ?? false;
+}
+
+async function expectSecretVisible(value: string) {
+  await vi.waitFor(() =>
+    expect(document.querySelector('code.secret')?.textContent === value).toBe(true),
+  );
+}
+
+function expectSecretHidden(value: string) {
+  expect(hasText(value)).toBe(false);
 }
 
 function safeView(view: ReturnType<Client['snapshot']>) {
@@ -195,18 +209,22 @@ it('confirms the secure cookie before loading Personal and sends the current CSR
   await screen.findByRole('heading', { name: 'Personal' });
   expect(calls.slice(1, 6).map((call) => [call.route, call.locked])).toEqual([
     ['GET /session', true],
-    ['GET /session', true],
     ['GET /status', true],
+    ['GET /session', true],
     ['POST /session', true],
     ['GET /session', true],
   ]);
   const login = calls.find((call) => call.route === 'POST /session')?.init;
-  expect(login?.headers).toMatchObject({
-    'X-Envalley-Request': '1',
-    'X-Envalley-Store': status.storeId,
-    'Content-Type': 'application/json',
+  expect({
+    request: header(login, 'X-Envalley-Request'),
+    store: header(login, 'X-Envalley-Store'),
+    type: header(login, 'Content-Type'),
+  }).toEqual({
+    request: '1',
+    store: status.storeId,
+    type: 'application/json',
   });
-  expect(login?.headers).not.toHaveProperty('X-CSRF-Token');
+  expect(header(login, 'X-CSRF-Token') === undefined).toBe(true);
   expect(login?.body === JSON.stringify({ login: admin.login, password })).toBe(true);
   const read = calls.find((call) => call.route === 'GET /spaces/' + personal.id)?.init;
   expect(header(read, 'X-CSRF-Token') === admin.csrfToken).toBe(true);
@@ -289,7 +307,7 @@ it.each(['sign-in', 'acceptance'])(
     expect(screen.getByText(replacement.storeId)).toBeDefined();
     expect(screen.getByText(replacement.runId)).toBeDefined();
     expect(screen.getByLabelText<HTMLInputElement>('Login').value).toBe('');
-    expect(screen.getByLabelText<HTMLInputElement>('Password').value).toBe('');
+    expect(screen.getByLabelText<HTMLInputElement>('Password').value === '').toBe(true);
     expect(screen.queryByRole('button', { name: 'Accept invitation' })).toBeNull();
     expect(
       calls.filter(({ route }) => route === 'GET /status').map(({ locked }) => locked),
@@ -499,7 +517,7 @@ it.each(['list', 'session', 'same session', 'different account'])(
       }
       await screen.findAllByText(/result could not be verified.*revoke any unwanted access/);
     }
-    expect(screen.queryByText(secret)).toBeNull();
+    expectSecretHidden(secret);
     expect(screen.queryByRole('button', { name: 'Copy' })).toBeNull();
     expect(calls.filter(({ route }) => route.startsWith('POST'))).toHaveLength(1);
   },
@@ -596,7 +614,7 @@ it('ignores a stale storage event and rechecks the marker before copying a displ
   await screen.findByText('Actor ID');
   input('Token name', token.name);
   click('Create token');
-  await screen.findByText(secret);
+  await expectSecretVisible(secret);
   const grant = calls.find(({ route }) => route === 'POST /me/tokens');
   expect(grant?.init.body).toBe(
     JSON.stringify({ name: token.name, spaceId: personal.id, membershipId: personal.membershipId }),
@@ -607,12 +625,12 @@ it('ignores a stale storage event and rechecks the marker before copying a displ
     ['GET /session', true],
   ]);
   window.dispatchEvent(new StorageEvent('storage', { key: marker, newValue: 'stale' }));
-  expect(screen.getByText(secret)).toBeDefined();
+  expect(document.querySelector('code.secret')?.textContent === secret).toBe(true);
   localStorage.setItem(marker, 'other');
   click('Copy');
   await screen.findByText(colleague.actorId);
-  expect(copy).not.toHaveBeenCalled();
-  expect(screen.queryByText(secret)).toBeNull();
+  expect(copy.mock.calls.length).toBe(0);
+  expectSecretHidden(secret);
   expect(screen.queryByRole('button', { name: 'Manage spaces' })).toBeNull();
 });
 
@@ -649,7 +667,7 @@ it.each(['new generation', 'different selection', 'late failure'])(
     if (other) {
       await screen.findByText(colleague.actorId);
     }
-    expect(screen.queryByText(secret)).toBeNull();
+    expectSecretHidden(secret);
     expect(screen.queryByRole('button', { name: 'Copy' })).toBeNull();
     expect(screen.queryAllByText(/could not be verified/)).toHaveLength(0);
     expect(calls.filter(({ route }) => route === 'POST /me/tokens')).toHaveLength(1);
@@ -687,7 +705,7 @@ it.each(['removed', 'rejoined', 'read failure', 'session failure'])(
     input('Token name', token.name);
     click('Create token');
     await screen.findByRole('alert');
-    expect(screen.queryByText(secret)).toBeNull();
+    expectSecretHidden(secret);
     expect(screen.queryByRole('button', { name: 'Copy' })).toBeNull();
     expect(calls.filter(({ route }) => route === 'POST /me/tokens')).toHaveLength(1);
   },
@@ -902,7 +920,7 @@ it('clears an invitation immediately and never applies a late acceptance to a re
   input('Confirm new password', password);
   click('Accept invitation');
   await vi.waitFor(() => expect(calls.at(-1)?.route).toBe('POST /invitations/accept'));
-  expect(calls.at(-1)?.init.headers).toMatchObject({ 'X-Envalley-Request': '1' });
+  expect(header(calls.at(-1)?.init, 'X-Envalley-Request')).toBe('1');
   history.replaceState(null, '', '/#invite=' + 'y'.repeat(43));
   act(() => client.openInvitation(takeInvitation()));
   expect(location.hash).toBe('');
@@ -913,7 +931,7 @@ it('clears an invitation immediately and never applies a late acceptance to a re
     );
     await pending.promise;
   });
-  expect(screen.getByLabelText<HTMLInputElement>('New password').value).toBe('');
+  expect(screen.getByLabelText<HTMLInputElement>('New password').value === '').toBe(true);
   expect(screen.queryByText(/Account created/)).toBeNull();
   expect(calls.filter(({ route }) => route.startsWith('POST'))).toHaveLength(1);
 });
@@ -950,7 +968,7 @@ it('sends the displayed revision, verifies invitation identity and hides the lin
   await screen.findByLabelText('Member login');
   input('Member login', 'west');
   click('Invite new');
-  await screen.findByText(inviteUrl);
+  await expectSecretVisible(inviteUrl);
   const post = calls.find(({ route }) => route === 'POST ' + managed + '/invitations');
   expect(post?.init.body).toBe(JSON.stringify({ login: 'west', revision: 4 }));
   expect(button('Cancel invitation for west')).toBeDefined();
@@ -959,7 +977,7 @@ it('sends the displayed revision, verifies invitation identity and hides the lin
       name: team.name + ' (shared)',
     }),
   );
-  expect(screen.queryByText(inviteUrl)).toBeNull();
+  expectSecretHidden(inviteUrl);
   await screen.findByText(team.id);
 });
 
@@ -976,7 +994,7 @@ it('discards an automation secret when the actor changes even if the token ID st
   input('Automation name', 'Build');
   click('Create automation');
   await screen.findAllByText(/No secret was shown/);
-  expect(screen.queryByText(secret)).toBeNull();
+  expectSecretHidden(secret);
   expect(calls.filter(({ route }) => route.startsWith('POST'))).toHaveLength(1);
 });
 
@@ -1152,7 +1170,7 @@ it('uses the accepted login without automatically signing in', async () => {
   input('Confirm new password', password);
   click('Accept invitation');
   expect((await screen.findByLabelText<HTMLInputElement>('Login')).value).toBe(colleague.login);
-  expect(screen.getByLabelText<HTMLInputElement>('Password').value).toBe('');
+  expect(screen.getByLabelText<HTMLInputElement>('Password').value === '').toBe(true);
   expect(calls.some(({ route }) => route === 'POST /session')).toBe(false);
 });
 function visibilityChange() {
@@ -1216,7 +1234,7 @@ it('discards an unsent invitation when another window signed in and out while hi
   expect(calls.filter(({ route }) => route.startsWith('POST'))).toHaveLength(0);
   history.replaceState(null, '', '/#invite=' + secret);
   act(() => client.openInvitation(takeInvitation()));
-  expect((await screen.findByLabelText<HTMLInputElement>('New password')).value).toBe('');
+  expect((await screen.findByLabelText<HTMLInputElement>('New password')).value === '').toBe(true);
 });
 
 it('warns about an interrupted password change after the next session check returns 401', async () => {
@@ -1326,12 +1344,12 @@ it('recovers the list after an issuance read failed, without recovering or repla
   input('Token name', token.name);
   click('Create token');
   await screen.findAllByText(/result could not be verified/);
-  expect(screen.queryByText(secret)).toBeNull();
+  expectSecretHidden(secret);
   retry = true;
   click('Retry');
   await screen.findByText(token.name);
   await screen.findAllByText(/revoke any unwanted access/);
-  expect(screen.queryByText(secret)).toBeNull();
+  expectSecretHidden(secret);
   expect(screen.queryByRole('button', { name: 'Copy' })).toBeNull();
   expect(calls.filter(({ route }) => route.startsWith('POST'))).toHaveLength(1);
 });
@@ -1466,7 +1484,7 @@ it('coordinates an old window with a new one after replacing the store at this o
   expect(screen.queryByText(status.runId)).toBeNull();
   input('Token name', token.name);
   click('Create token');
-  await screen.findByText(secret);
+  await expectSecretVisible(secret);
   const oldMarker = localStorage.getItem(marker);
   const second = page();
   await vi.waitFor(() => expect(second.snapshot().kind).toBe('dashboard'));
@@ -1478,7 +1496,7 @@ it('coordinates an old window with a new one after replacing the store at this o
   act(() => {
     window.dispatchEvent(new StorageEvent('storage', { key: marker }));
   });
-  expect(screen.queryByText(secret)).toBeNull();
+  expectSecretHidden(secret);
   await vi.waitFor(() => expect(first.snapshot().kind).toBe('guest'));
   act(() => first.change({ kind: 'token', name: 'Stale action' }));
   expect(calls.filter(({ route }) => route.startsWith('POST'))).toHaveLength(1);
@@ -1560,11 +1578,11 @@ it.each(['session', 'invitation'])(
     expect(view.secret.value === inviteUrl).toBe(true);
     vi.setSystemTime(serverStart - 60_000 + 5000);
     await expect(client.copy(view.secret)).rejects.toThrow(/expired/);
-    expect(copy).not.toHaveBeenCalled();
+    expect(copy.mock.calls.length).toBe(0);
     const after = client.snapshot();
     expect(after.kind).toBe(expires === 'session' ? 'waiting' : 'dashboard');
     if (after.kind === 'dashboard') {
-      expect(after.secret).toBeNull();
+      expect(after.secret === null).toBe(true);
     }
   },
 );
@@ -1586,7 +1604,7 @@ it('limits automatic reads if the Hub keeps reporting a session in its last seco
   await vi.advanceTimersByTimeAsync(0);
   expect(client.snapshot().kind).toBe('waiting');
   await vi.advanceTimersByTimeAsync(60_000);
-  expect(client.snapshot()).toMatchObject({ kind: 'problem', retry: true });
+  expect(safeView(client.snapshot())).toMatchObject({ kind: 'problem', retry: true });
   expect(calls.map(({ route }) => route)).toEqual(['GET /session', 'GET /status', 'GET /session']);
 });
 
@@ -1960,7 +1978,7 @@ it('explains the invitation password rule without exposing the login and allows 
   click('Accept invitation');
   await screen.findAllByText(/Choose a different password.*agreed login/);
   expect(screen.queryByText(login)).toBeNull();
-  expect(screen.getByLabelText<HTMLInputElement>('New password').value).toBe('');
+  expect(screen.getByLabelText<HTMLInputElement>('New password').value === '').toBe(true);
   input('New password', password);
   input('Confirm new password', password);
   click('Accept invitation');
@@ -2374,23 +2392,44 @@ it.each(['1', '60'])('does not assume a fixed delay for Retry-After %s', async (
   await screen.findAllByText('Too many requests. Try again later.');
 });
 
-it('handles 409 session_active on sign-in and invitation accept without name-conflict copy', async () => {
-  let signInCalled = false;
-  serve((route) => {
-    if (route === 'GET /session') {
-      return signInCalled ? unavailable() : unverified();
+it.each(['POST /session', 'POST /invitations/accept'])(
+  'handles 409 session_active on %s without name-conflict copy and preserves notice across 503',
+  async (post) => {
+    let phase: 'guest' | 'unavailable' | 'recovered' = 'guest';
+    const calls = serve((route) => {
+      if (route === 'GET /session') {
+        return phase === 'guest'
+          ? unverified()
+          : phase === 'unavailable'
+            ? unavailable()
+            : snapshot(colleague);
+      }
+      if (route === post) {
+        phase = 'unavailable';
+        return Response.json({ error: 'session_active' }, { status: 409 });
+      }
+    });
+    if (post === 'POST /invitations/accept') {
+      history.replaceState(null, '', '/#invite=' + secret);
     }
-    if (route === 'POST /session') {
-      signInCalled = true;
-      return Response.json({ error: 'session_active' }, { status: 409 });
+    const client = page();
+    if (post === 'POST /session') {
+      await screen.findByLabelText('Login');
+      act(() => client.changeCookie({ kind: 'login', login: admin.login, password }));
+    } else {
+      await screen.findByLabelText('New password');
+      act(() => client.accept(password));
     }
-  });
-  const client = page();
-  await screen.findByLabelText('Login');
-  act(() => client.changeCookie({ kind: 'login', login: admin.login, password }));
-  await screen.findAllByText(/Your session changed.*Could not verify access/);
-  expect(screen.queryByText(/already in use/)).toBeNull();
-});
+    await screen.findAllByText(/Your session changed.*Could not verify access/);
+    expect(screen.queryByText(/already in use/)).toBeNull();
+    phase = 'recovered';
+    click('Retry');
+    await screen.findByText(colleague.actorId);
+    await screen.findAllByText(/Your session changed/);
+    expect(screen.queryByRole('button', { name: 'Accept invitation' })).toBeNull();
+    expect(calls.filter(({ route }) => route === post)).toHaveLength(1);
+  },
+);
 
 it.each(['404', 'lost'])(
   'warns to check Members when invitation cancellation ends with %s and the invite is gone',
@@ -2541,114 +2580,186 @@ it.each(['password', 'logout'])(
     await navigator.locks.request(marker, {}, () => Promise.resolve());
     sessionUnavailable = true;
     hidden(false);
+    const expected = kind === 'password' ? 'Password changed. Sign in again.' : 'Signed out.';
     await screen.findByRole('button', { name: 'Retry' });
+    await screen.findAllByText(new RegExp(expected + ' Could not verify access'));
+    expect(screen.queryByText(/password change could not be confirmed/)).toBeNull();
+    expect(screen.queryByText(/Could not confirm sign-out/)).toBeNull();
     expect(screen.queryByRole('button', { name: 'Sign out' })).toBeNull();
     sessionUnavailable = false;
     click('Retry');
     await screen.findByLabelText('Login');
-    const expected = kind === 'password' ? 'Password changed. Sign in again.' : 'Signed out.';
     await screen.findAllByText(expected);
     expect(screen.queryByText(/could not be confirmed/)).toBeNull();
+    expect(screen.queryByText(/Could not confirm sign-out/)).toBeNull();
   },
 );
 
-it('updates store IDs and preserves switched banner when store changes before logout and GET /session fails', async () => {
-  let swapped = false;
-  let sessionFails = true;
+it('updates store IDs and preserves switched banner when store changes before logout and GET /session or GET /spaces fails', async () => {
+  for (const failAt of ['session', 'spaces'] as const) {
+    cleanup();
+    let swapped = false;
+    let failing = true;
+    serve((route) => {
+      if (route === 'DELETE /session') {
+        swapped = true;
+        return Response.json({ error: 'stale_session' }, { status: 403 });
+      }
+      if (swapped && route === 'GET /status') {
+        return Response.json(replacementHub);
+      }
+      if (swapped && route === 'GET /session') {
+        return failAt === 'session' && failing ? unavailable() : snapshot(colleague);
+      }
+      if (swapped && route === 'GET /spaces' && failAt === 'spaces' && failing) {
+        return unavailable();
+      }
+    });
+    page();
+    await screen.findByText('Actor ID');
+    click('Sign out');
+    await screen.findByRole('button', { name: 'Retry' });
+    expect(screen.getByText(replacementHub.storeId)).toBeDefined();
+    await screen.findAllByText(/different Hub.*Could not verify access/);
+    failing = false;
+    click('Retry');
+    await screen.findAllByText(/different Hub/);
+    expect(screen.getByText(colleague.actorId)).toBeDefined();
+  }
+});
+
+it('shows session-changed warning after a storage event arrives while hidden, even across an initial 503', async () => {
+  const hidden = visibilityChange();
+  let switchedUser = false;
+  let sessionFails = false;
   serve((route) => {
-    if (route === 'DELETE /session') {
-      swapped = true;
-      return Response.json({ error: 'stale_session' }, { status: 403 });
-    }
-    if (swapped && route === 'GET /status') {
-      return Response.json(replacementHub);
-    }
-    if (swapped && route === 'GET /session') {
+    if (switchedUser && route === 'GET /session') {
       return sessionFails ? unavailable() : snapshot(colleague);
     }
   });
   page();
-  await screen.findByText('Actor ID');
-  click('Sign out');
-  await screen.findByRole('button', { name: 'Retry' });
-  expect(screen.getByText(replacementHub.storeId)).toBeDefined();
-  sessionFails = false;
-  click('Retry');
-  await screen.findAllByText(/different Hub/);
-  expect(screen.getByText(colleague.actorId)).toBeDefined();
-});
-
-it('shows session-changed warning after a storage event arrives while the tab is hidden', async () => {
-  const hidden = visibilityChange();
-  let switchedUser = false;
-  serve((route) => (switchedUser && route === 'GET /session' ? snapshot(colleague) : undefined));
-  page();
   await screen.findByText(admin.actorId);
   hidden(true);
   switchedUser = true;
+  sessionFails = true;
   localStorage.setItem(marker, 'other-tab-generation');
   act(() => {
     window.dispatchEvent(new StorageEvent('storage', { key: marker }));
   });
   hidden(false);
+  await screen.findByRole('button', { name: 'Retry' });
+  await screen.findAllByText(/Your session changed.*Could not verify access/);
+  sessionFails = false;
+  click('Retry');
   await screen.findByText(colleague.actorId);
   await screen.findAllByText(/Your session changed/);
 });
 
-it('does not warn on cold start of two tabs on empty storage and keeps context on non-invite hash', async () => {
+it('does not warn on cold start of two tabs on empty storage and keeps context on real non-invite hashchange', async () => {
   localStorage.clear();
-  serve((route) => (route === 'GET /session' ? unverified() : undefined));
+  const calls = serve((route) => (route === 'GET /session' ? unverified() : undefined));
   const first = open();
   const second = open();
   await vi.waitFor(() =>
     expect([first.snapshot().kind, second.snapshot().kind]).toEqual(['guest', 'guest']),
   );
-  expect(second.snapshot()).toMatchObject({ kind: 'guest', notice: null });
-  expect(takeInvitation()).toBeNull();
+  expect(safeView(second.snapshot())).toMatchObject({ kind: 'guest', notice: null });
+  const unwatch = watchInvitations(first);
+  const before = calls.length;
   history.replaceState(null, '', '/#section');
-  expect(takeInvitation()).toBeNull();
+  act(() => {
+    window.dispatchEvent(new HashChangeEvent('hashchange'));
+  });
+  expect(calls.length).toBe(before);
+  expect(safeView(first.snapshot())).toMatchObject({ kind: 'guest', notice: null });
   expect(window.location.hash).toBe('#section');
+  unwatch();
   history.replaceState(null, '', '/');
 });
 
-it('does not steal moved focus on secret reveal and restores focus on keyboard Dismiss', async () => {
+it('announces reveal via persistent status without secret, respects moved focus, and restores focus on keyboard and mouse Dismiss', async () => {
   const user = userEvent.setup();
-  const pending = Promise.withResolvers<Response>();
-  let created = false;
-  serve((route) => {
-    if (route === 'POST /me/tokens') {
-      created = true;
-      return pending.promise;
+  for (const dismissBy of ['keyboard', 'mouse'] as const) {
+    cleanup();
+    const pending = Promise.withResolvers<Response>();
+    let created = false;
+    serve((route) => {
+      if (route === 'POST /me/tokens') {
+        created = true;
+        return pending.promise;
+      }
+      if (route === 'GET /me/tokens') {
+        return Response.json({ items: created ? [token] : [] });
+      }
+    });
+    page();
+    await screen.findByText('Actor ID');
+    input('Token name', token.name);
+    if (dismissBy === 'keyboard') {
+      click('Create token');
+      button('Account').focus();
+    } else {
+      const submit = button('Create token');
+      submit.focus();
+      click('Create token');
     }
-    if (route === 'GET /me/tokens') {
-      return Response.json({ items: created ? [token] : [] });
+    pending.resolve(issued({ ...token, token: secret }));
+    const heading = await screen.findByRole('heading', {
+      level: 2,
+      name: 'API token for ' + token.name,
+    });
+    const statuses = screen.getAllByRole('status');
+    expect(statuses.some((node) => node.textContent === 'API token for ' + token.name)).toBe(true);
+    expect(statuses.every((node) => !(node.textContent ?? '').includes(secret))).toBe(true);
+    if (dismissBy === 'keyboard') {
+      expect(document.activeElement).toBe(button('Account'));
+      const dismiss = button('Dismiss');
+      dismiss.focus();
+      await user.keyboard('{Enter}');
+    } else {
+      expect(document.activeElement).toBe(heading);
+      await user.click(button('Dismiss'));
     }
-  });
-  page();
-  await screen.findByText('Actor ID');
-  input('Token name', token.name);
-  click('Create token');
-  button('Account').focus();
-  pending.resolve(issued({ ...token, token: secret }));
-  await screen.findByRole('status', { name: '' }).catch(() => undefined);
-  await screen.findByText('API token for ' + token.name);
-  expect(document.activeElement).toBe(button('Account'));
-  const dismiss = button('Dismiss');
-  dismiss.focus();
-  await user.keyboard('{Enter}');
-  expect(screen.queryByText('API token for ' + token.name)).toBeNull();
-  expect(document.activeElement).not.toBe(document.body);
+    expect(
+      screen.queryByRole('heading', { level: 2, name: 'API token for ' + token.name }),
+    ).toBeNull();
+    expect(document.activeElement).toBe(screen.getByRole('heading', { level: 1 }));
+  }
 });
 
-it('distinguishes canonically equivalent Unicode, mixed whitespace and invisible-only space names', async () => {
+it('distinguishes canonically equivalent Unicode, mixed whitespace, default-ignorable and invisible names across spaces and tokens', async () => {
   const nfc = { ...team, id: '1'.repeat(32), name: 'Caf\u00e9' };
   const nfd = { ...team, id: '2'.repeat(32), name: 'Cafe\u0301' };
   const nbsp = { ...team, id: '3'.repeat(32), name: 'Data \u00A0Lab' };
   const plain = { ...team, id: '4'.repeat(32), name: 'Data Lab' };
   const bom = { ...team, id: '5'.repeat(32), name: '\uFEFF' };
+  const cgj = { ...team, id: '6'.repeat(32), name: 'QA\u034F' };
+  const qa = { ...team, id: '7'.repeat(32), name: 'QA' };
+  const vs16 = { ...team, id: '8'.repeat(32), name: '\uFE0F' };
+  const invisibleSpace = {
+    id: vs16.id,
+    membershipId: 'd'.repeat(32),
+    name: '\uFE0F',
+    kind: 'shared' as const,
+  };
+  const invisibleToken = {
+    ...token,
+    id: 'e'.repeat(32),
+    spaceId: invisibleSpace.id,
+    name: '\uFEFF',
+  };
   serve((route) => {
+    if (route === 'GET /spaces') {
+      return Response.json({ items: [personal, invisibleSpace] });
+    }
+    if (route === 'GET /spaces/' + invisibleSpace.id) {
+      return Response.json(invisibleSpace);
+    }
+    if (route === 'GET /me/tokens') {
+      return Response.json({ items: [invisibleToken] });
+    }
     if (route === 'GET /admin/spaces') {
-      return Response.json({ items: [nfc, nfd, nbsp, plain, bom] });
+      return Response.json({ items: [nfc, nfd, nbsp, plain, bom, cgj, qa, vs16] });
     }
     if (route.startsWith('GET /admin/spaces/')) {
       return Response.json(access);
@@ -2656,14 +2767,21 @@ it('distinguishes canonically equivalent Unicode, mixed whitespace and invisible
   });
   page();
   await screen.findByText('Actor ID');
+  const sidebar = screen.getByRole('navigation', { name: 'Your spaces' });
+  const spaceButton = within(sidebar).getByRole('button', { name: new RegExp(invisibleSpace.id) });
+  fireEvent.click(spaceButton);
+  await vi.waitFor(() =>
+    expect(screen.getByRole('heading', { level: 1 }).textContent).toBe(invisibleSpace.id),
+  );
+  expect(screen.getByText(invisibleToken.id)).toBeDefined();
   click('Manage spaces');
   const nav = await screen.findByRole('navigation', { name: 'Shared spaces' });
-  for (const item of [nfc, nfd, nbsp, plain, bom]) {
+  for (const item of [nfc, nfd, nbsp, plain, bom, cgj, qa, vs16]) {
     expect(within(nav).getByText(new RegExp(item.id))).toBeDefined();
   }
 });
 
-it('rejects repeated astral Unicode scalar passwords client-side and confirms 204 password change', async () => {
+it('binds PasswordForm validation errors to FormField, clears on edit, and confirms 204 password change', async () => {
   const calls = serve((route) => {
     if (route === 'PUT /me/password') {
       return ok();
@@ -2672,15 +2790,25 @@ it('rejects repeated astral Unicode scalar passwords client-side and confirms 20
   page();
   await screen.findByText('Actor ID');
   click('Account');
-  await screen.findByLabelText('Current password');
+  const newPass = await screen.findByLabelText<HTMLInputElement>('New password');
+  const confirmPass = screen.getByLabelText<HTMLInputElement>('Confirm new password');
   const repeated = '🙂'.repeat(20);
   input('Current password', password);
   input('New password', repeated);
-  input('Confirm new password', repeated);
+  input('Confirm new password', repeated + 'x');
   click('Change password');
-  await screen.findAllByText(/15–256 Unicode scalar values/);
+  expect(confirmPass.getAttribute('aria-invalid')).toBe('true');
+  expect(document.activeElement).toBe(confirmPass);
+  expect(screen.getByRole('alert').textContent).toMatch(/do not match/);
+  input('Confirm new password', repeated);
+  expect(screen.queryByRole('alert')).toBeNull();
+  click('Change password');
+  expect(newPass.getAttribute('aria-invalid')).toBe('true');
+  expect(document.activeElement).toBe(newPass);
+  expect(screen.getByRole('alert').textContent).toMatch(/repeated copies of one character/);
   expect(calls.some(({ route }) => route === 'PUT /me/password')).toBe(false);
   input('New password', password + '2');
+  expect(screen.queryByRole('alert')).toBeNull();
   input('Confirm new password', password + '2');
   click('Change password');
   await screen.findAllByText('Password changed. Sign in again.');
@@ -2688,4 +2816,138 @@ it('rejects repeated astral Unicode scalar passwords client-side and confirms 20
   expect(
     putBody === JSON.stringify({ currentPassword: password, newPassword: password + '2' }),
   ).toBe(true);
+});
+
+it('completes a queued Sign out in the background when the tab hides while waiting for Web Lock', async () => {
+  const hidden = visibilityChange();
+  let signedOut = false;
+  const calls = serve((route) => {
+    if (route === 'DELETE /session') {
+      signedOut = true;
+      return ok();
+    }
+    if (route === 'GET /session' && signedOut) {
+      return unverified();
+    }
+  });
+  page();
+  await screen.findByText('Actor ID');
+  const gate = Promise.withResolvers<void>();
+  const lock = navigator.locks.request(marker, {}, () => gate.promise);
+  click('Sign out');
+  hidden(true);
+  gate.resolve();
+  await lock;
+  await navigator.locks.request(marker, {}, () => Promise.resolve());
+  expect(calls.some(({ route }) => route === 'DELETE /session')).toBe(true);
+  hidden(false);
+  await screen.findByLabelText('Login');
+  await screen.findAllByText('Signed out.');
+});
+
+it('preserves confirmed 403 invalid_password across background tab hide and list 503', async () => {
+  const hidden = visibilityChange();
+  for (const mode of ['background', 'list503'] as const) {
+    cleanup();
+    const reply = Promise.withResolvers<Response>();
+    let sent = false;
+    let spacesFail = mode === 'list503';
+    serve((route) => {
+      if (route === 'PUT /me/password') {
+        sent = true;
+        return reply.promise;
+      }
+      if (sent && route === 'GET /spaces' && spacesFail) {
+        return unavailable();
+      }
+    });
+    const client = page();
+    await screen.findByText('Actor ID');
+    act(() =>
+      client.changeCookie({
+        kind: 'password',
+        currentPassword: password,
+        newPassword: password + '2',
+      }),
+    );
+    await vi.waitFor(() => expect(sent).toBe(true));
+    if (mode === 'background') {
+      hidden(true);
+      reply.resolve(Response.json({ error: 'invalid_password' }, { status: 403 }));
+      await navigator.locks.request(marker, {}, () => Promise.resolve());
+      hidden(false);
+      await screen.findByText('Actor ID');
+      await screen.findAllByText('The current password is incorrect.');
+    } else {
+      reply.resolve(Response.json({ error: 'invalid_password' }, { status: 403 }));
+      await screen.findByRole('button', { name: 'Retry' });
+      await screen.findAllByText(/current password is incorrect.*Could not verify access/);
+      spacesFail = false;
+      click('Retry');
+      await screen.findByText('Actor ID');
+      await screen.findAllByText('The current password is incorrect.');
+    }
+  }
+});
+
+it('keeps an invitation intact when a hidden cold-start tab sees another tab sign out', async () => {
+  const hidden = visibilityChange();
+  localStorage.setItem(marker, 'tab1-signed-in');
+  serve((route) => (route === 'GET /session' ? unverified() : undefined));
+  hidden(true);
+  history.replaceState(null, '', '/#invite=' + secret);
+  page();
+  localStorage.setItem(marker, 'tab1-signed-out');
+  act(() => {
+    window.dispatchEvent(new StorageEvent('storage', { key: marker }));
+  });
+  hidden(false);
+  await screen.findByRole('button', { name: 'Accept invitation' });
+  expect(screen.queryByText(/Your session changed/)).toBeNull();
+});
+
+it('updates store ID on login when store switched and GET /session fails, and clears Sign out on 401 before checkStore fails', async () => {
+  // 1. Login on switched store with GET /session 503 updates Store ID immediately.
+  let swapped = false;
+  serve((route) => {
+    if (route === 'GET /status') {
+      return Response.json(swapped ? replacementHub : status);
+    }
+    if (route === 'GET /session') {
+      return swapped ? unavailable() : unverified();
+    }
+  });
+  page();
+  await screen.findByLabelText('Login');
+  swapped = true;
+  input('Login', admin.login);
+  input('Password', password);
+  click('Sign in');
+  await screen.findByRole('button', { name: 'Retry' });
+  expect(screen.getByText(replacementHub.storeId)).toBeDefined();
+  await screen.findAllByText(/different Hub.*Could not verify access/);
+
+  // 2. Preflight 401 before checkStore failure removes Sign out button.
+  cleanup();
+  let expired = false;
+  serve((route) => {
+    if (expired && route === 'GET /session') {
+      return unverified();
+    }
+    if (expired && route === 'GET /status') {
+      return unavailable();
+    }
+  });
+  const client = page();
+  await screen.findByText('Actor ID');
+  expired = true;
+  act(() =>
+    client.changeCookie({
+      kind: 'password',
+      currentPassword: password,
+      newPassword: password + '2',
+    }),
+  );
+  await screen.findByRole('button', { name: 'Retry' });
+  expect(screen.queryByRole('button', { name: 'Sign out' })).toBeNull();
 });

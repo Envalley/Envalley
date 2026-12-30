@@ -16,6 +16,10 @@ pub fn timestamp(seconds: i64) -> Result<String> {
     Ok(OffsetDateTime::from_unix_timestamp(seconds)?.format(&Rfc3339)?)
 }
 
+pub fn valid_timestamp(seconds: i64) -> bool {
+    OffsetDateTime::from_unix_timestamp(seconds).is_ok_and(|dt| (0..=9999).contains(&dt.year()))
+}
+
 fn random<const N: usize>() -> [u8; N] {
     let mut bytes = [0; N];
     // No installation or decision can proceed without system randomness.

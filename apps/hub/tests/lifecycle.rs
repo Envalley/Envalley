@@ -1035,12 +1035,39 @@ fn terminal_input_hides_whole_paste_restores_echo_and_flushes_on_signals() {
         );
         let transcript = drain_master(&mut master);
         assert!(!transcript.contains(partial));
+        // Prove the incomplete canonical line was flushed from the kernel input queue:
+        // writing a complete sentinel line must arrive without the old partial prefix.
+        let sentinel = "sentinel-after-signal\n";
+        master.write_all(sentinel.as_bytes()).unwrap();
         let flags = fcntl_getfl(&peer).unwrap();
         fcntl_setfl(&peer, flags | OFlags::NONBLOCK).unwrap();
-        let mut tail = [0u8; 64];
-        assert!(matches!(
-            peer.read(&mut tail),
-            Err(err) if err.kind() == io::ErrorKind::WouldBlock
-        ));
+        let mut received = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !received.ends_with(b"\n") && Instant::now() < deadline {
+            let mut chunk = [0u8; 64];
+            match peer.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => received.extend_from_slice(&chunk[..n]),
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(err) => panic!("unexpected PTY read error: {err}"),
+            }
+        }
+        assert!(received == sentinel.as_bytes());
     }
+}
+
+#[test]
+fn init_strips_inherited_setgid_bit_from_parent_directory() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let root = tempdir().unwrap();
+    let parent = root.path().join("setgid-parent");
+    fs::create_dir(&parent).unwrap();
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o2700)).unwrap();
+    let dir = parent.join("store");
+    init(&dir);
+    assert_eq!(fs::metadata(&dir).unwrap().mode() & 0o7777, 0o700);
+    assert!(inspect(&dir, 0).contains("Consistent installation"));
 }

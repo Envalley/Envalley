@@ -1,5 +1,5 @@
 import { field } from './fields.js';
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import {
   Alert,
   AlertTitle,
@@ -59,7 +59,9 @@ export function LoginField({ member = false, initial = '' }) {
 }
 
 export function PasswordForm({ client, login }: { client: Client; login?: string }) {
-  const [error, setError] = useState('');
+  const [error, setError] = useState<{ field: 'password' | 'confirm'; text: string } | null>(null);
+  const passwordInput = useRef<HTMLInputElement>(null);
+  const confirmInput = useRef<HTMLInputElement>(null);
   return (
     <form
       method="post"
@@ -70,23 +72,28 @@ export function PasswordForm({ client, login }: { client: Client; login?: string
         const password = field(data, 'password').normalize('NFC');
         const length = [...password].length;
         if (password !== field(data, 'confirm').normalize('NFC')) {
-          setError('The passwords do not match.');
+          setError({ field: 'confirm', text: 'The passwords do not match.' });
+          confirmInput.current?.focus();
         } else if (
           length < 15 ||
           length > 256 ||
           new Set([...password]).size === 1 ||
           password.toLowerCase() === login
         ) {
-          setError(
-            'Use 15–256 Unicode scalar values after NFC normalization. Avoid your login and repeated copies of one character.',
-          );
+          setError({
+            field: 'password',
+            text: 'Use 15–256 Unicode scalar values after NFC normalization. Avoid your login and repeated copies of one character.',
+          });
+          passwordInput.current?.focus();
         } else if (login) {
+          setError(null);
           client.changeCookie({
             kind: 'password',
             currentPassword: field(data, 'current'),
             newPassword: password,
           });
         } else {
+          setError(null);
           client.accept(password);
         }
       }}
@@ -99,13 +106,41 @@ export function PasswordForm({ client, login }: { client: Client; login?: string
           </FormField>
         </>
       )}
-      <FormField label="New password" description={newPasswordFormat}>
-        <Input required type="password" name="password" autoComplete="new-password" />
+      <FormField
+        label="New password"
+        description={newPasswordFormat}
+        status={error?.field === 'password' ? 'danger' : undefined}
+        message={error?.field === 'password' ? error.text : undefined}
+      >
+        <Input
+          ref={passwordInput}
+          required
+          type="password"
+          name="password"
+          autoComplete="new-password"
+          onChange={() => setError(null)}
+        />
       </FormField>
-      <FormField label="Confirm new password">
-        <Input required type="password" name="confirm" autoComplete="new-password" />
+      <FormField
+        label="Confirm new password"
+        description="Re-enter your new password."
+        status={error?.field === 'confirm' ? 'danger' : undefined}
+        message={error?.field === 'confirm' ? error.text : undefined}
+      >
+        <Input
+          ref={confirmInput}
+          required
+          type="password"
+          name="confirm"
+          autoComplete="new-password"
+          onChange={() => setError(null)}
+        />
       </FormField>
-      {error && <Message notice={{ tone: 'danger', text: error }} />}
+      {error && (
+        <span className="unica-visually-hidden" role="alert">
+          {error.text}
+        </span>
+      )}
       <Button type="submit" width={login ? 'auto' : 'full'}>
         {login ? 'Change password' : 'Accept invitation'}
       </Button>

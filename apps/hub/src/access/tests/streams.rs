@@ -253,7 +253,7 @@ async fn latency(client: &Client, path: &str, count: usize) -> Duration {
     let mut samples = Vec::new();
     for _ in 0..count {
         let start = Instant::now();
-        client.get(path).await;
+        timeout(DEADLINE, client.get(path)).await.unwrap();
         samples.push(start.elapsed());
     }
     samples.sort();
@@ -337,24 +337,29 @@ async fn exclusion_under_backpressure_stops_exact_grants_before_acknowledgement(
     let (mut partial, release) = slow(&hub, &t2, &primary, 3).await;
     let p95 = latency(&a, &team_path, 100).await;
     let start = Instant::now();
-    a.delete(&format!("{route}/{membership}")).await;
-    let ack = start.elapsed();
-    assert!(opening.is_stopped());
-    assert!(live.source.write_all(b"after").await.is_err());
     let attempts = [
         live.attempt.clone(),
         held.attempt.clone(),
         partial.attempt.clone(),
         pending_id,
     ];
-    // Both stalled streams must close independently of resuming their sinks.
-    held.closed().await;
-    let mut accepted = [0; 3];
-    partial.peer.read_exact(&mut accepted).await.unwrap();
-    assert_eq!(&accepted, b"mar");
-    partial.closed().await;
-    assert!(resume.is_closed() && release.is_closed());
-    let observed = live.closed().await;
+    let (ack, observed) = timeout(DEADLINE, async {
+        a.delete(&format!("{route}/{membership}")).await;
+        let ack = start.elapsed();
+        assert!(opening.is_stopped());
+        assert!(live.source.write_all(b"after").await.is_err());
+        // Both stalled streams must close independently of resuming their sinks.
+        held.closed().await;
+        let mut accepted = [0; 3];
+        partial.peer.read_exact(&mut accepted).await.unwrap();
+        assert_eq!(&accepted, b"mar");
+        partial.closed().await;
+        assert!(resume.is_closed() && release.is_closed());
+        let observed = live.closed().await;
+        (ack, observed)
+    })
+    .await
+    .unwrap();
     let closed = start.elapsed();
     println!(
         "20 baseline p95 {baseline:?}, 100 stalled p95 {p95:?}, revoked by {ack:?}, EOF observed at {closed:?}"
@@ -1450,16 +1455,94 @@ async fn short_ready_writes_yield_to_other_work_within_one_chunk() {
 
 #[tokio::test]
 async fn continuous_forward_stream_does_not_starve_reverse_direction() {
+    use std::{
+        pin::Pin,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        task::{Context, Poll},
+    };
+    use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
+
+    // Always-ready forward source (0 -> 1) paired with duplex reverse path (1 -> 0).
+    // Under a biased select preferring relay(0), relay(0) would never return Pending
+    // and relay(1) would starve indefinitely.
+    struct AlwaysReadForward {
+        reverse_sink: DuplexStream,
+        reads: Arc<AtomicUsize>,
+    }
+    impl AsyncRead for AlwaysReadForward {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let len = buf.remaining().min(4096);
+            buf.put_slice(&vec![b'f'; len]);
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            Poll::Ready(Ok(()))
+        }
+    }
+    impl AsyncWrite for AlwaysReadForward {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            data: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Pin::new(&mut self.reverse_sink).poll_write(cx, data)
+        }
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.reverse_sink).poll_flush(cx)
+        }
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.reverse_sink).poll_shutdown(cx)
+        }
+    }
+
+    struct AlwaysSinkForward {
+        reverse_src: DuplexStream,
+    }
+    impl AsyncRead for AlwaysSinkForward {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.reverse_src).poll_read(cx, buf)
+        }
+    }
+    impl AsyncWrite for AlwaysSinkForward {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            data: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(data.len()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
     let store = Installation::new();
     let hub = store.start();
     let user = Client::new(&hub).login("admin", &store.password).await;
     let team = user.team("Team").await;
     let target = object(&hub, &team).await;
     let ticket = pending(&hub, &user, &target).await.unwrap();
-    let (end0, mut peer0) = duplex(256 * 1024);
-    let (end1, mut peer1) = duplex(256 * 1024);
-    peer0.write_all(&vec![b'f'; 128 * 1024]).await.unwrap();
+    let (reverse_sink, mut peer0) = duplex(1024);
+    let (reverse_src, mut peer1) = duplex(1024);
+    let reads = Arc::new(AtomicUsize::new(0));
     peer1.write_all(b"reverse-ok").await.unwrap();
+    let end0 = AlwaysReadForward {
+        reverse_sink,
+        reads: reads.clone(),
+    };
+    let end1 = AlwaysSinkForward { reverse_src };
     let relay = ticket
         .activate(&hub.access, target, [Box::new(end0), Box::new(end1)])
         .await
@@ -1471,9 +1554,11 @@ async fn continuous_forward_stream_does_not_starve_reverse_direction() {
         .unwrap()
         .unwrap();
     assert_eq!(&got, b"reverse-ok");
-    drop((peer0, peer1));
+    // Forward direction remained continuously ready alongside reverse progress.
+    assert!(reads.load(Ordering::Relaxed) > 0);
+    hub.stop();
     let (result, _) = timeout(DEADLINE, run).await.unwrap().unwrap();
-    let _ = result;
+    assert!(result.is_ok());
     hub.shutdown().await.unwrap();
 }
 
@@ -1486,10 +1571,13 @@ async fn pending_audit_failure_and_rejected_activate_leave_no_phantom_events_or_
     let target = object(&hub, &team).await;
 
     // 1. Transient audit failure on pending must not register or emit stop/close.
+    // Restrict the trigger strictly to pending/allowed so any phantom stop/close
+    // would be written and caught below.
     hub.access
         .call(false, |owner| {
             owner.db.execute_batch(
                 "CREATE TEMP TRIGGER block_pending BEFORE INSERT ON access_events
+                 WHEN NEW.action = 'pending' AND NEW.result = 'allowed'
                  BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
             )?;
             Ok(())
@@ -1577,4 +1665,242 @@ async fn pending_audit_failure_and_rejected_activate_leave_no_phantom_events_or_
     expect_eof(peers).await;
     assert!(matches!(opening.await, Err(NOT_FOUND)));
     hub.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn buffered_stream_flushes_short_messages_and_stops_during_pending_flush() {
+    use std::{
+        pin::Pin,
+        sync::Arc,
+        task::{Context, Poll},
+    };
+    use tokio::{
+        io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf},
+        sync::Notify,
+    };
+
+    struct BufferedEnd {
+        inner: DuplexStream,
+        buf: Vec<u8>,
+        block_flush: Option<Arc<Notify>>,
+    }
+    impl AsyncRead for BufferedEnd {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+    impl AsyncWrite for BufferedEnd {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            data: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.buf.extend_from_slice(data);
+            Poll::Ready(Ok(data.len()))
+        }
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            if let Some(notify) = self.block_flush.take() {
+                notify.notify_one();
+                self.block_flush = Some(notify);
+                return Poll::Pending;
+            }
+            while !self.buf.is_empty() {
+                let this = &mut *self;
+                match Pin::new(&mut this.inner).poll_write(cx, &this.buf) {
+                    Poll::Ready(Ok(0)) => return Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
+                    Poll::Ready(Ok(n)) => {
+                        this.buf.drain(..n);
+                    }
+                    Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                    Poll::Pending => return Poll::Pending,
+                }
+            }
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    let store = Installation::new();
+    let hub = store.start();
+    let user = Client::new(&hub).login("admin", &store.password).await;
+    let team = user.team("Team").await;
+    let target = object(&hub, &team).await;
+
+    // 1. Short message delivered across a buffered writer that requires poll_flush.
+    let ticket = pending(&hub, &user, &target).await.unwrap();
+    let (end0, mut peer0) = duplex(1024);
+    let (end1, mut peer1) = duplex(1024);
+    let buffered = BufferedEnd {
+        inner: end1,
+        buf: Vec::new(),
+        block_flush: None,
+    };
+    let relay = ticket
+        .activate(
+            &hub.access,
+            target.clone(),
+            [Box::new(end0), Box::new(buffered)],
+        )
+        .await
+        .unwrap();
+    let run = tokio::spawn(relay.run());
+    peer0.write_all(b"ping").await.unwrap();
+    let mut got = [0u8; 4];
+    timeout(DEADLINE, peer1.read_exact(&mut got))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&got, b"ping");
+    drop((peer0, peer1));
+    let _ = timeout(DEADLINE, run).await.unwrap().unwrap();
+
+    // 2. Revocation stops relay promptly while poll_flush is pending.
+    let space = user.get(&format!("/spaces/{team}")).await;
+    let token = user
+        .create(
+            "/me/tokens",
+            json!({
+                "name": "flush-tok",
+                "spaceId": team,
+                "membershipId": field(&space, "membershipId"),
+            }),
+        )
+        .await;
+    let bearer = Client::new(&hub).bearer(field(&token, "token"));
+    let ticket2 = pending(&hub, &bearer, &target).await.unwrap();
+    let (end0, mut peer0) = duplex(1024);
+    let (end1, _peer1) = duplex(1024);
+    let flush_entered = Arc::new(Notify::new());
+    let blocked = BufferedEnd {
+        inner: end1,
+        buf: Vec::new(),
+        block_flush: Some(flush_entered.clone()),
+    };
+    let relay2 = ticket2
+        .activate(&hub.access, target, [Box::new(end0), Box::new(blocked)])
+        .await
+        .unwrap();
+    let run2 = tokio::spawn(relay2.run());
+    peer0.write_all(b"wait").await.unwrap();
+    timeout(DEADLINE, flush_entered.notified()).await.unwrap();
+    user.delete(&format!("/me/tokens/{}", id(&token))).await;
+    let (result, _) = timeout(DEADLINE, run2).await.unwrap().unwrap();
+    assert!(result.is_ok());
+    hub.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn full_channel_capacity_preserves_audit_attribution_and_auth_precedence() {
+    let store = Installation::new();
+    let hub = store.start();
+    let visitor = Client::new(&hub);
+    let admin = visitor.login("admin", &store.password).await;
+    let actor = field(&admin.get("/me").await, "actorId").to_owned();
+    let team = admin.team("Team").await;
+    let target = object(&hub, &team).await;
+
+    let mut held = Vec::new();
+    for _ in 0..128 {
+        held.push(pending(&hub, &admin, &target).await.unwrap());
+    }
+    // Unauthenticated caller still gets 401 instead of 503 capacity disclosure.
+    assert!(matches!(
+        pending(&hub, &visitor, &target).await,
+        Err(crate::access::contract::UNAUTHENTICATED)
+    ));
+    let before: i64 = hub
+        .access
+        .call(false, |owner| {
+            Ok(owner
+                .db
+                .query_one("SELECT max(sequence) FROM access_events", [], |r| r.get(0))?)
+        })
+        .await
+        .unwrap();
+    // Authenticated caller gets 503 with full actor/credential/space/target attribution.
+    assert!(matches!(
+        pending(&hub, &admin, &target).await,
+        Err(UNAVAILABLE)
+    ));
+    let row: (
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        String,
+        String,
+    ) = hub
+        .access
+        .call(false, move |owner| {
+            Ok(owner.db.query_one(
+                "SELECT initiator, credential_kind, space_id, target_id, result, reason
+                 FROM access_events WHERE sequence > ? AND action = 'pending'
+                 ORDER BY sequence DESC LIMIT 1",
+                [before],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        row,
+        (
+            actor,
+            Some("session".to_owned()),
+            Some(team),
+            Some(target.id),
+            "denied".to_owned(),
+            "unavailable".to_owned(),
+        )
+    );
+    drop(held);
+    hub.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn worker_error_shutdown_and_drop_explicitly_unlock_directory_with_cloned_fd() {
+    for via_drop in [false, true] {
+        let store = Installation::new();
+        let dir = store.root.path().join("data");
+        let opened = Store::open(&dir).unwrap();
+        let retained_dup = opened.owner.try_clone().unwrap();
+        let hub = Hub::start(opened, ORIGIN).unwrap();
+        let admin = Client::new(&hub).login("admin", &store.password).await;
+        hub.access
+            .call(false, |owner| {
+                owner.lose_commit_result = true;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        // Force a durable write with uncertain commit so the worker exits with Err.
+        admin
+            .call("POST", "/admin/spaces", json!({"name": "Lost"}), 503)
+            .await;
+        timeout(DEADLINE, hub.owner_lost()).await.unwrap();
+        if via_drop {
+            drop(hub);
+        } else {
+            assert!(hub.shutdown().await.is_err());
+        }
+        // Even while retained_dup still holds the open file description, explicit
+        // unlock() must have released the flock so a fresh Store::open succeeds.
+        drop(Store::open(&dir).unwrap());
+        drop(retained_dup);
+    }
 }

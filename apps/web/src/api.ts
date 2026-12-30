@@ -18,6 +18,11 @@ function array<T>(check: Check<T>) {
   return (value: unknown): value is T[] => Array.isArray(value) && value.every(check);
 }
 
+function nonempty<T>(check: Check<T>) {
+  return (value: unknown): value is T[] =>
+    Array.isArray(value) && value.length > 0 && value.every(check);
+}
+
 function matches(pattern: RegExp): Check<string> {
   return (value): value is string => typeof value === 'string' && pattern.test(value);
 }
@@ -75,7 +80,7 @@ const keys = object({ items: array(key) });
 
 export const check = {
   name,
-  spaces: object({ items: array(space) }),
+  spaces: object({ items: nonempty(space) }),
   teams: object({ items: array(team) }),
   space,
   team,

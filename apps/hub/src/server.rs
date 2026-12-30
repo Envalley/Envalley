@@ -19,6 +19,42 @@ use crate::Hub;
 
 // Bound sockets and parser buffers separately from the decision queue.
 const MAX_CONNECTIONS: usize = 256;
+const TCP_USER_TIMEOUT_MS: u32 = 30_000;
+
+fn backoff_accept_error(error: &std::io::Error) -> bool {
+    matches!(
+        Errno::from_io_error(error),
+        Some(
+            Errno::MFILE
+                | Errno::NFILE
+                | Errno::NOBUFS
+                | Errno::NOMEM
+                | Errno::PROTO
+                | Errno::HOSTUNREACH
+                | Errno::NETDOWN
+                | Errno::NOPROTOOPT
+                | Errno::HOSTDOWN
+                | Errno::NONET
+                | Errno::OPNOTSUPP
+                | Errno::NETUNREACH
+        )
+    )
+}
+
+async fn abort_connections(connections: &mut JoinSet<()>) -> Result<()> {
+    connections.abort_all();
+    let mut panicked = false;
+    while let Some(joined) = connections.join_next().await {
+        if joined.is_err_and(|error| error.is_panic()) {
+            panicked = true;
+        }
+    }
+    if panicked {
+        Err(anyhow::anyhow!("HTTP connection task failed"))
+    } else {
+        Ok(())
+    }
+}
 
 async fn handle_connection(stream: TcpStream, routes: Router, mut closing: watch::Receiver<()>) {
     let service = TowerToHyperService::new(routes);
@@ -44,7 +80,16 @@ pub async fn serve(
     hub: Hub,
     stop: impl Future<Output = ()>,
 ) -> Result<()> {
-    serve_with_limit(listener, routes, hub, stop, MAX_CONNECTIONS).await
+    serve_with_limit(
+        listener,
+        routes,
+        hub,
+        stop,
+        MAX_CONNECTIONS,
+        Duration::from_secs(5),
+        TCP_USER_TIMEOUT_MS,
+    )
+    .await
 }
 
 async fn serve_with_limit(
@@ -53,10 +98,12 @@ async fn serve_with_limit(
     hub: Hub,
     stop: impl Future<Output = ()>,
     limit: usize,
+    drain_timeout: Duration,
+    user_timeout_ms: u32,
 ) -> Result<()> {
     // Accepted sockets inherit the Linux limit on unacknowledged or
     // zero-window writes. An idle database decision has no such deadline.
-    rustix::net::sockopt::set_tcp_user_timeout(&listener, 30_000)?;
+    rustix::net::sockopt::set_tcp_user_timeout(&listener, user_timeout_ms)?;
     let (closing, _) = watch::channel(());
     let mut connections = JoinSet::new();
     let mut retry_at = None;
@@ -79,14 +126,15 @@ async fn serve_with_limit(
             }, if connections.len() < limit => match accepted {
                 Ok((stream, _)) => {
                     retry_at = None;
+                    let timeout_ms = rustix::net::sockopt::tcp_user_timeout(&listener)
+                        .unwrap_or(user_timeout_ms);
+                    let _ = rustix::net::sockopt::set_tcp_user_timeout(&stream, timeout_ms);
                     connections.spawn(handle_connection(stream, routes.clone(), closing.subscribe()));
                 }
                 Err(error) if matches!(error.kind(),
                     ErrorKind::ConnectionAborted | ErrorKind::ConnectionReset | ErrorKind::Interrupted
                 ) => continue,
-                Err(error) if matches!(Errno::from_io_error(&error),
-                    Some(Errno::MFILE | Errno::NFILE | Errno::NOBUFS | Errno::NOMEM)
-                ) => {
+                Err(error) if backoff_accept_error(&error) => {
                     // Keep serving existing sessions and polling stop signals.
                     retry_at = Some(Instant::now() + Duration::from_millis(100));
                 }
@@ -101,7 +149,7 @@ async fn serve_with_limit(
     drop(closing);
     let mut result = result;
     if result.is_ok() {
-        let drained = timeout(Duration::from_secs(5), async {
+        let drained = timeout(drain_timeout, async {
             while let Some(joined) = connections.join_next().await {
                 if joined.is_err() {
                     result = Err(anyhow::anyhow!("HTTP connection task failed"));
@@ -111,10 +159,11 @@ async fn serve_with_limit(
         })
         .await;
         if drained.is_err() || result.is_err() {
-            connections.shutdown().await;
+            let aborted = abort_connections(&mut connections).await;
+            result = result.and(aborted);
         }
     } else {
-        connections.shutdown().await;
+        let _ = abort_connections(&mut connections).await;
     }
     #[cfg(test)]
     tests::check_network_wait(started.elapsed());

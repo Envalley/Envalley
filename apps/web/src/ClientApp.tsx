@@ -39,8 +39,18 @@ function Wordmark() {
   );
 }
 
-function Access({ client }: { client: Client }) {
+function Access({
+  client,
+  initial,
+  publish,
+}: {
+  client: Client;
+  initial: HubStatus;
+  publish: (status: HubStatus) => void;
+}) {
   const view = useSyncExternalStore(client.subscribe, client.snapshot);
+  const first = useRef(initial);
+  useEffect(() => client.connect(first.current, publish), [client, publish]);
   const restoreFocus = useRef(false);
   const feedback = useRef<HTMLDivElement>(null);
   const heading = useRef<HTMLHeadingElement>(null);
@@ -65,12 +75,12 @@ function Access({ client }: { client: Client }) {
       <div
         className="signed-in"
         onClickCapture={(event) => {
+          const target = event.target instanceof Element ? event.target : null;
           restoreFocus.current =
-            event.detail === 0 &&
-            event.target instanceof Element &&
-            event.target.closest(
-              'button[data-remove], button[data-space], button[data-dismiss]',
-            ) === document.activeElement;
+            target?.closest('button[data-dismiss]') !== null ||
+            (event.detail === 0 &&
+              target?.closest('button[data-remove], button[data-space]') ===
+                document.activeElement);
         }}
       >
         <header className="heading">
@@ -116,7 +126,6 @@ export function ClientApp({ client }: { client: Client }) {
   const [attempt, retry] = useReducer((current: number) => current + 1, 0);
 
   useEffect(() => {
-    let disconnect: (() => void) | undefined;
     const controller = new AbortController();
     const { signal } = controller;
     const timeout = setTimeout(() => {
@@ -128,9 +137,6 @@ export function ClientApp({ client }: { client: Client }) {
       clearTimeout(timeout);
       if (!signal.aborted) {
         setStatus(result);
-        if (typeof result === 'object') {
-          disconnect = client.connect(result, setStatus);
-        }
       }
     }
 
@@ -138,7 +144,6 @@ export function ClientApp({ client }: { client: Client }) {
     return () => {
       clearTimeout(timeout);
       controller.abort();
-      disconnect?.();
     };
   }, [attempt, client]);
 
@@ -146,7 +151,7 @@ export function ClientApp({ client }: { client: Client }) {
     <UnicaProvider theme={theme}>
       <main {...getUnicaRootProps({ theme })}>
         {typeof status === 'object' ? (
-          <Access client={client} />
+          <Access key={attempt} client={client} initial={status} publish={setStatus} />
         ) : (
           <div className="entry-area">
             <Wordmark />

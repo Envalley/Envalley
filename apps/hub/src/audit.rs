@@ -1,7 +1,7 @@
 //! Only internal identifiers and fixed vocabulary cross the event boundary.
 use std::{collections::HashMap, fmt::Write, time::Duration};
 
-use crate::security::{id, timestamp, valid_id};
+use crate::security::{id, timestamp, valid_id, valid_timestamp};
 use rusqlite::{Connection, Result, params};
 
 #[derive(Clone)]
@@ -189,6 +189,21 @@ fn known_field(label: &str, value: &str, expected_history: &str) -> (bool, bool)
 }
 
 pub fn valid_events(db: &Connection, expected_history: &str) -> anyhow::Result<bool> {
+    const LABELS: [&str; 13] = [
+        "id",
+        "history_id",
+        "initiator",
+        "credential_kind",
+        "credential_id",
+        "action",
+        "space_id",
+        "target_id",
+        "subject_id",
+        "attempt_id",
+        "grant_id",
+        "result",
+        "reason",
+    ];
     let mut query = db.prepare(
         "SELECT created_at, id, history_id, initiator, credential_kind, credential_id,
                 action, space_id, target_id, subject_id, attempt_id, grant_id, result, reason, suppressed
@@ -196,15 +211,12 @@ pub fn valid_events(db: &Connection, expected_history: &str) -> anyhow::Result<b
     )?;
     let mut rows = query.query([])?;
     while let Some(row) = rows.next()? {
-        if timestamp(row.get(0)?).is_err() || row.get::<_, i64>("suppressed")? < 0 {
+        if !valid_timestamp(row.get(0)?) || row.get::<_, i64>(14)? < 0 {
             return Ok(false);
         }
-        for (index, label) in row.as_ref().column_names().enumerate().skip(1) {
-            if label == "suppressed" {
-                continue;
-            }
-            if let Some(value) = row.get::<_, Option<String>>(index)?
-                && !known_field(label, &value, expected_history).1
+        for (offset, label) in LABELS.iter().enumerate() {
+            if let Some(value) = row.get_ref(offset + 1)?.as_str_or_null()?
+                && !known_field(label, value, expected_history).1
             {
                 return Ok(false);
             }

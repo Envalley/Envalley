@@ -172,6 +172,8 @@ impl Gate {
                 }
                 remaining = &remaining[n..];
             }
+            tokio::task::consume_budget().await;
+            poll_fn(|cx| self.poll(1 - source, |stream| stream.poll_flush(cx))).await?;
         }
     }
 }
@@ -406,14 +408,14 @@ impl Access {
                 let mut event = Event::new("pending");
                 event.attempt = Some(attempt.clone());
                 let ticket = owner.transact(event, |owner, event| {
-                    if !owner.channels.has_capacity() {
-                        return Err(UNAVAILABLE);
-                    }
                     let (binding, expiry) =
                         owner.binding(event, &proof, &space, &object, lookup)?;
                     let now = owner.clock.read();
                     if expiry.as_ref().is_some_and(|e| e.expired(now)) {
                         return Err(UNAUTHENTICATED);
+                    }
+                    if !owner.channels.has_capacity() {
+                        return Err(UNAVAILABLE);
                     }
                     let gate = Arc::new(Gate {
                         binding,

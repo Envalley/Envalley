@@ -55,7 +55,15 @@ async fn stalled_response_releases_the_connection_while_serving() {
         started.send(()).unwrap();
         closed.await.unwrap();
     };
-    let task = tokio::spawn(super::serve_with_limit(listener, routes, hub, stopping, 1));
+    let task = tokio::spawn(super::serve_with_limit(
+        listener,
+        routes,
+        hub,
+        stopping,
+        1,
+        Duration::from_secs(5),
+        super::TCP_USER_TIMEOUT_MS,
+    ));
     ready.await.unwrap();
     assert_eq!(tcp_user_timeout(&control).unwrap(), 30_000);
     // Shorten the actual listener setting before opening the stalled reader.
@@ -130,6 +138,132 @@ async fn connection_task_panic_during_shutdown_drain_fails_serve() {
         .unwrap();
     assert!(result.is_err());
     assert!(Store::open(&dir).is_ok());
+}
+
+#[tokio::test]
+async fn pre_accept_connection_inherits_tcp_user_timeout_and_abort_panic_fails_serve() {
+    use rustix::{io::Errno, net::sockopt::tcp_user_timeout};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpStream,
+        time::timeout,
+    };
+
+    // 1. Transient Linux accept(2) errors are classified for backoff instead of stopping Hub.
+    for code in [
+        Errno::PROTO,
+        Errno::HOSTUNREACH,
+        Errno::NETDOWN,
+        Errno::NOPROTOOPT,
+        Errno::HOSTDOWN,
+        Errno::NONET,
+        Errno::OPNOTSUPP,
+        Errno::NETUNREACH,
+        Errno::MFILE,
+        Errno::NFILE,
+    ] {
+        assert!(super::backoff_accept_error(
+            &std::io::Error::from_raw_os_error(code.raw_os_error())
+        ));
+    }
+    assert!(!super::backoff_accept_error(
+        &std::io::Error::from_raw_os_error(Errno::INVAL.raw_os_error())
+    ));
+
+    // 2. A connection established before serve_with_limit starts still receives TCP_USER_TIMEOUT.
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("store");
+    Store::init(&dir, "admin", &crate::security::secret()).unwrap();
+    let hub = Hub::start(Store::open(&dir).unwrap(), "http://localhost:9000").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let mut preconnected = TcpStream::connect(address).await.unwrap();
+    assert_eq!(tcp_user_timeout(&listener).unwrap(), 0);
+    let (stop, closed) = tokio::sync::oneshot::channel();
+    let routes = router(&hub).route("/large", get(large_response));
+    let task = tokio::spawn(super::serve_with_limit(
+        listener,
+        routes,
+        hub,
+        async move {
+            let _ = closed.await;
+        },
+        1,
+        Duration::from_secs(5),
+        400,
+    ));
+    preconnected
+        .write_all(b"GET /large HTTP/1.1\r\nHost: localhost:9000\r\n\r\n")
+        .await
+        .unwrap();
+    preconnected.read_exact(&mut [0; 16]).await.unwrap();
+    let mut health = TcpStream::connect(address).await.unwrap();
+    health
+        .write_all(b"GET /api/status HTTP/1.1\r\nHost: localhost:9000\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut response = Vec::new();
+    timeout(Duration::from_secs(3), health.read_to_end(&mut response))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(response.starts_with(b"HTTP/1.1 200"));
+    stop.send(()).unwrap();
+    timeout(Duration::from_secs(2), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    drop(preconnected);
+
+    // 3. A panic triggered by forced abort after drain_timeout fails serve.
+    let dir2 = root.path().join("store2");
+    Store::init(&dir2, "admin", &crate::security::secret()).unwrap();
+    let hub2 = Hub::start(Store::open(&dir2).unwrap(), "http://localhost:9000").unwrap();
+    let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address2 = listener2.local_addr().unwrap();
+    let entered = Arc::new(Notify::new());
+    let entered_route = entered.clone();
+    let (stop2, closed2) = tokio::sync::oneshot::channel();
+    struct PanicOnDrop;
+    impl Drop for PanicOnDrop {
+        fn drop(&mut self) {
+            panic!("synthetic abort drop panic");
+        }
+    }
+    async fn hang(entered: Arc<Notify>) -> &'static str {
+        let _guard = PanicOnDrop;
+        entered.notify_one();
+        std::future::pending::<()>().await;
+        "never"
+    }
+    let routes2 = router(&hub2).route("/hang", get(move || hang(entered_route)));
+    let task2 = tokio::spawn(super::serve_with_limit(
+        listener2,
+        routes2,
+        hub2,
+        async move {
+            let _ = closed2.await;
+        },
+        4,
+        Duration::from_millis(50),
+        super::TCP_USER_TIMEOUT_MS,
+    ));
+    let mut client2 = TcpStream::connect(address2).await.unwrap();
+    client2
+        .write_all(b"GET /hang HTTP/1.1\r\nHost: localhost:9000\r\n\r\n")
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(2), entered.notified())
+        .await
+        .unwrap();
+    stop2.send(()).unwrap();
+    let result = timeout(Duration::from_secs(2), task2)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(result.is_err());
+    assert!(Store::open(&dir2).is_ok());
 }
 
 async fn server() {
