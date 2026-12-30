@@ -1263,9 +1263,13 @@ it.each([
       });
       hidden(true);
       hidden(false);
-      await screen.findByText(/Your access to that space changed\. Select it again/, {
-        selector: 'p',
-      });
+      const returnedNotice = (
+        await screen.findByText(/Your access to that space changed\. Select it again/, {
+          selector: 'p',
+        })
+      ).closest<HTMLElement>('div[tabindex="-1"]');
+      expect(returnedNotice).not.toBeNull();
+      expect(document.activeElement).toBe(returnedNotice);
       expect(reopened).toBe(false);
       expect(screen.queryByLabelText('Token name')).toBeNull();
       click(team.name + ' (shared)');
@@ -5441,6 +5445,7 @@ it.each([
   'navigate-401-hidden-under-lock',
   'navigate-403-hidden-under-lock-preserves-notice',
   'failed-recheck-false-hub-switch-via-storage',
+  'recheck-true-does-not-spend-sync-invalidated',
   'sibling-relogin-503-retry',
   'logout-403-then-401',
   'logout-401-external-marker-swap',
@@ -6235,6 +6240,39 @@ it.each([
       return;
     }
 
+    if (mode === 'recheck-true-does-not-spend-sync-invalidated') {
+      // Keep storeId and runId unchanged across two consecutive 403s so !recheck cannot be masked by changedHub resetting syncInvalidated.
+      const second = open();
+      await vi.waitFor(() => expect(second.snapshot().kind).toBe('dashboard'));
+      const firstMarker = localStorage.getItem(marker);
+      let spacesCalls = 0;
+      let markerBeforeSecondFailure: string | null = null;
+      serve((route) => {
+        if (route === 'GET /status') {
+          return Response.json(status);
+        }
+        if (route === 'GET /session') {
+          return snapshot(admin);
+        }
+        if (route === 'GET /spaces') {
+          spacesCalls += 1;
+          if (spacesCalls === 2) {
+            markerBeforeSecondFailure = localStorage.getItem(marker);
+          }
+          return Response.json({ error: 'stale_session' }, { status: 403 });
+        }
+      });
+      act(() => second.navigate({ kind: 'space', id: personal.id }));
+      await vi.waitFor(() =>
+        expect(safeView(second.snapshot())).toMatchObject({ kind: 'problem', retry: true }),
+      );
+      expect(spacesCalls).toBe(2);
+      expect(markerBeforeSecondFailure).not.toBeNull();
+      expect(markerBeforeSecondFailure).not.toBe(firstMarker);
+      expect(localStorage.getItem(marker)).not.toBe(markerBeforeSecondFailure);
+      return;
+    }
+
     if (mode === 'failed-recheck-false-hub-switch-via-storage') {
       const second = open();
       await vi.waitFor(() => expect(second.snapshot().kind).toBe('dashboard'));
@@ -6856,12 +6894,17 @@ it('carries writeUncertain when switching shared spaces after a lost invitation 
   const other = { ...team, id: '9'.repeat(32), name: 'North' };
   const holdAccess = Promise.withResolvers<Response>();
   let invited = false;
+  let reloadingAfter503 = false;
   serve((route) => {
     if (route === 'GET /admin/spaces') {
       return Response.json({ items: [team, other] });
     }
     if (route === 'GET /admin/spaces/' + team.id + '/access') {
-      return invited ? holdAccess.promise : Response.json(access);
+      if (invited) {
+        reloadingAfter503 = true;
+        return holdAccess.promise;
+      }
+      return Response.json(access);
     }
     if (route === 'GET /admin/spaces/' + other.id + '/access') {
       return Response.json({ ...access, members: [], invitations: [], automations: [] });
@@ -6877,10 +6920,39 @@ it('carries writeUncertain when switching shared spaces after a lost invitation 
   await screen.findByLabelText('Member login');
   input('Member login', 'west');
   click('Invite new');
-  await vi.waitFor(() => expect(invited).toBe(true));
+  await vi.waitFor(() => expect(reloadingAfter503).toBe(true));
   click(other.name);
   await screen.findByText(
     'The change could not be confirmed. Check the original list before trying again.',
   );
   holdAccess.resolve(Response.json(access));
+});
+
+it('does not force focus onto an error alert when a mouse Revoke turns into a missing space', async () => {
+  let revoked = false;
+  const sharedToken = { ...token, spaceId: team.id };
+  serve((route) => {
+    if (route === 'GET /me/tokens') {
+      return Response.json({ items: revoked ? [] : [sharedToken] });
+    }
+    if (route === 'DELETE /me/tokens/' + sharedToken.id) {
+      revoked = true;
+      return Response.json({ error: 'not_found' }, { status: 404 });
+    }
+    if (route === 'GET /spaces' && revoked) {
+      return Response.json({ items: [personal] });
+    }
+    if (route === 'GET /spaces/' + team.id && revoked) {
+      return Response.json({ error: 'not_found' }, { status: 404 });
+    }
+  });
+  page();
+  await screen.findByText('Actor ID');
+  click('Research (shared)');
+  const revoke = await screen.findByRole('button', {
+    name: 'Revoke token ' + sharedToken.name + ' in Research (shared)',
+  });
+  fireEvent.click(revoke, { detail: 1 });
+  await screen.findByText(/no longer have access to that space/, { selector: 'p' });
+  expect(document.activeElement).toBe(document.body);
 });
