@@ -924,43 +924,67 @@ it.each([true, false])(
   },
 );
 
-it('clears an invitation immediately and never applies a late acceptance to a replacement link', async () => {
-  const pending = Promise.withResolvers<Response>();
-  const calls = serve((name) => {
-    if (name === 'GET /session') {
-      return unverified();
+it.each(['201', '400'] as const)(
+  'clears an invitation immediately and never applies a late %s response to a replacement link',
+  async (lateOutcome) => {
+    const replacement = 'y'.repeat(43);
+    const pending = Promise.withResolvers<Response>();
+    let posts = 0;
+    const calls = serve((name) => {
+      if (name === 'GET /session') {
+        return unverified();
+      }
+      if (name === 'POST /invitations/accept') {
+        posts += 1;
+        return posts === 1
+          ? pending.promise
+          : issued({ actorId: colleague.actorId, login: colleague.login, spaceId: team.id });
+      }
+    });
+    history.replaceState(null, '', '/#invite=' + secret);
+    const client = page();
+    expect(location.hash === '').toBe(true);
+    await screen.findByLabelText('New password');
+    input('New password', password);
+    input('Confirm new password', password + 'x');
+    click('Accept invitation');
+    expect(screen.getAllByText('The passwords do not match.').length).toBeGreaterThan(0);
+    expect(calls.some(({ route }) => route.startsWith('POST'))).toBe(false);
+    input('Confirm new password', password);
+    click('Accept invitation');
+    await vi.waitFor(() => expect(calls.at(-1)?.route).toBe('POST /invitations/accept'));
+    expect(header(calls.at(-1)?.init, 'X-Envalley-Request')).toBe('1');
+    history.replaceState(null, '', '/#invite=' + replacement);
+    act(() => client.openInvitation(takeInvitation()));
+    expect(location.hash === '').toBe(true);
+    await screen.findByLabelText('New password');
+    await act(async () => {
+      pending.resolve(
+        lateOutcome === '400'
+          ? Response.json({ error: 'invalid_request' }, { status: 400 })
+          : issued({ actorId: colleague.actorId, login: colleague.login, spaceId: team.id }),
+      );
+      await pending.promise;
+    });
+    expect(screen.getByLabelText<HTMLInputElement>('New password').value === '').toBe(true);
+    expect(screen.queryByText(/Account created/)).toBeNull();
+    expect(screen.queryByText(/Choose a different password/)).toBeNull();
+    expect(calls.filter(({ route }) => route.startsWith('POST'))).toHaveLength(1);
+    if (lateOutcome === '400') {
+      input('New password', password);
+      input('Confirm new password', password);
+      click('Accept invitation');
+      await screen.findAllByText(/Account created for south/);
+      const acceptPosts = calls.filter(({ route }) => route === 'POST /invitations/accept');
+      expect(acceptPosts).toHaveLength(2);
+      const rawBody = acceptPosts[1]?.init?.body;
+      const secondBody = JSON.parse(typeof rawBody === 'string' ? rawBody : '{}') as {
+        token?: string;
+      };
+      expect(secondBody.token === replacement).toBe(true);
     }
-    if (name === 'POST /invitations/accept') {
-      return pending.promise;
-    }
-  });
-  history.replaceState(null, '', '/#invite=' + secret);
-  const client = page();
-  expect(location.hash === '').toBe(true);
-  await screen.findByLabelText('New password');
-  input('New password', password);
-  input('Confirm new password', password + 'x');
-  click('Accept invitation');
-  expect(screen.getAllByText('The passwords do not match.').length).toBeGreaterThan(0);
-  expect(calls.some(({ route }) => route.startsWith('POST'))).toBe(false);
-  input('Confirm new password', password);
-  click('Accept invitation');
-  await vi.waitFor(() => expect(calls.at(-1)?.route).toBe('POST /invitations/accept'));
-  expect(header(calls.at(-1)?.init, 'X-Envalley-Request')).toBe('1');
-  history.replaceState(null, '', '/#invite=' + 'y'.repeat(43));
-  act(() => client.openInvitation(takeInvitation()));
-  expect(location.hash === '').toBe(true);
-  await screen.findByLabelText('New password');
-  await act(async () => {
-    pending.resolve(
-      issued({ actorId: colleague.actorId, login: colleague.login, spaceId: team.id }),
-    );
-    await pending.promise;
-  });
-  expect(screen.getByLabelText<HTMLInputElement>('New password').value === '').toBe(true);
-  expect(screen.queryByText(/Account created/)).toBeNull();
-  expect(calls.filter(({ route }) => route.startsWith('POST'))).toHaveLength(1);
-});
+  },
+);
 
 it('does not apply an invitation to the current session', async () => {
   const calls = serve();
@@ -4454,7 +4478,7 @@ it.each([
     expect(snapA.kind === 'problem' && snapA.canSignOut).toBe(true);
     act(() => tabA.changeCookie({ kind: 'logout' }));
     await vi.waitFor(() => expect(tabA.snapshot().kind).toBe('guest'));
-    expect(activeSession).toBeNull();
+    expect(activeSession === null).toBe(true);
     // Delivering the logout StorageEvent to already-stale Tab B must never resurrect canSignOut.
     act(() => {
       window.dispatchEvent(new StorageEvent('storage', { key: marker }));
@@ -5359,3 +5383,445 @@ it('does not install a session or schedule expiry timers after disconnecting dur
     vi.useRealTimers();
   }
 });
+
+it.each([
+  'refresh-restart',
+  'navigate-401-restart',
+  'sibling-relogin-503-retry',
+  'logout-403-then-401',
+  'logout-401-external-marker-swap',
+] as const)(
+  'invalidates sibling windows on Hub restart and dead sessions without clobbering newer markers (%s)',
+  async (mode) => {
+    localStorage.clear();
+    const copy = vi.fn<() => Promise<void>>().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText: copy },
+      configurable: true,
+    });
+    const restartedStatus = { ...status, runId: '9'.repeat(32) };
+    let currentStatus = status;
+    let active: Session | null = admin;
+    let issuedToken = false;
+    let failAccountRead = false;
+    let statusUnavailable = false;
+    let sessionUnavailable = false;
+    let deleteStarted = false;
+    const pendingDelete = Promise.withResolvers<Response>();
+    serve((route, init) => {
+      if (route === 'GET /status') {
+        return statusUnavailable ? unavailable() : Response.json(currentStatus);
+      }
+      if (route === 'GET /session') {
+        if (sessionUnavailable) {
+          return unavailable();
+        }
+        return active ? snapshot(active) : unverified();
+      }
+      if (route === 'POST /me/tokens') {
+        issuedToken = true;
+        return issued({ ...token, token: secret });
+      }
+      if (route === 'GET /me/tokens') {
+        if (failAccountRead) {
+          return unverified();
+        }
+        return Response.json({ items: issuedToken ? [token] : [] });
+      }
+      if (route === 'GET /spaces') {
+        if (sessionUnavailable) {
+          return unavailable();
+        }
+        return Response.json({ items: [personal, shared] });
+      }
+      if (route === 'DELETE /session') {
+        deleteStarted = true;
+        if (mode === 'logout-401-external-marker-swap') {
+          return pendingDelete.promise;
+        }
+        if (mode === 'logout-403-then-401') {
+          const sentCsrf = header(init, 'X-CSRF-Token');
+          if (active && sentCsrf !== active.csrfToken) {
+            active = null;
+            return Response.json({ error: 'stale_session' }, { status: 403 });
+          }
+        }
+        active = null;
+        return ok();
+      }
+    });
+
+    if (mode === 'refresh-restart' || mode === 'navigate-401-restart') {
+      const first = page();
+      await screen.findByText(admin.actorId);
+      input('Token name', token.name);
+      click('Create token');
+      await expectSecretVisible(secret);
+      const revealed = first.snapshot();
+      if (revealed.kind !== 'dashboard' || !revealed.secret) {
+        throw new Error('Expected revealed secret');
+      }
+      const second = open();
+      await vi.waitFor(() => expect(second.snapshot().kind).toBe('dashboard'));
+      const markerBefore = localStorage.getItem(marker);
+      expect(markerBefore).not.toBeNull();
+      currentStatus = restartedStatus;
+      active = null;
+      if (mode === 'navigate-401-restart') {
+        failAccountRead = true;
+        act(() => second.navigate({ kind: 'account' }));
+      } else {
+        act(() => second.refresh());
+      }
+      await vi.waitFor(() => expect(second.snapshot().kind).toBe('guest'));
+      const markerAfter = localStorage.getItem(marker);
+      expect(markerAfter).not.toBe(markerBefore);
+      await expect(first.copy(revealed.secret)).rejects.toThrow('Access changed');
+      expect(copy.mock.calls.length).toBe(0);
+      expectSecretHidden(secret);
+      act(() => {
+        window.dispatchEvent(new StorageEvent('storage', { key: marker }));
+      });
+      await vi.waitFor(() => expect(first.snapshot().kind).toBe('guest'));
+      expect(localStorage.getItem(marker)).toBe(markerAfter);
+      return;
+    }
+
+    if (mode === 'sibling-relogin-503-retry') {
+      const second = page();
+      await screen.findByText(admin.actorId);
+      currentStatus = restartedStatus;
+      active = colleague;
+      const siblingMarker = 'sibling-relogin-marker';
+      statusUnavailable = true;
+      localStorage.setItem(marker, siblingMarker);
+      act(() => {
+        window.dispatchEvent(new StorageEvent('storage', { key: marker }));
+      });
+      await screen.findByRole('button', { name: 'Retry' });
+      statusUnavailable = false;
+      click('Retry');
+      await screen.findByText(colleague.actorId);
+      expect(localStorage.getItem(marker)).toBe(siblingMarker);
+      expect(second.snapshot().kind).toBe('dashboard');
+      return;
+    }
+
+    if (mode === 'logout-403-then-401') {
+      const second = open();
+      await vi.waitFor(() => expect(second.snapshot().kind).toBe('dashboard'));
+      // Switch active session to colleague on another window and reveal a token in first.
+      active = colleague;
+      const colleagueMarker = 'colleague-live-marker';
+      localStorage.setItem(marker, colleagueMarker);
+      const first = page();
+      await screen.findByText(colleague.actorId);
+      input('Token name', token.name);
+      click('Create token');
+      await expectSecretVisible(secret);
+      const revealed = first.snapshot();
+      if (revealed.kind !== 'dashboard' || !revealed.secret) {
+        throw new Error('Expected revealed secret');
+      }
+      // Put second into problem view with stale admin session synced to colleagueMarker.
+      sessionUnavailable = true;
+      act(() => {
+        window.dispatchEvent(new StorageEvent('storage', { key: marker }));
+      });
+      await vi.waitFor(() =>
+        expect(safeView(second.snapshot())).toMatchObject({ kind: 'problem', canSignOut: true }),
+      );
+      sessionUnavailable = false;
+      act(() => second.changeCookie({ kind: 'logout' }));
+      await vi.waitFor(() =>
+        expect(safeView(second.snapshot())).toMatchObject({
+          kind: 'guest',
+          notice: { text: 'There is no active session.' },
+        }),
+      );
+      expect(localStorage.getItem(marker)).not.toBe(colleagueMarker);
+      await expect(first.copy(revealed.secret)).rejects.toThrow('Access changed');
+      expect(copy.mock.calls.length).toBe(0);
+      expectSecretHidden(secret);
+      return;
+    }
+
+    // logout-401-external-marker-swap: sibling rotates marker during in-flight DELETE 401 -> advanceLogout(generation, false) keeps sibling marker and triggers recheck into colleague.
+    const second = page();
+    await screen.findByText(admin.actorId);
+    sessionUnavailable = true;
+    act(() => second.navigate({ kind: 'account' }));
+    await screen.findByRole('button', { name: 'Sign out' });
+    sessionUnavailable = false;
+    act(() => second.changeCookie({ kind: 'logout' }));
+    await vi.waitFor(() => expect(deleteStarted).toBe(true));
+    const externalMarker = 'sibling-signed-in-during-delete';
+    active = colleague;
+    localStorage.setItem(marker, externalMarker);
+    pendingDelete.resolve(unverified());
+    await screen.findByText(colleague.actorId);
+    expect(localStorage.getItem(marker)).toBe(externalMarker);
+    await screen.findAllByText(/Your session changed/);
+  },
+);
+
+it.each([
+  'password-503-hashchange-200-same',
+  'password-503-hashchange-200-replaced',
+  'password-403-503-hashchange-200',
+  'login-401-503-hashchange-401',
+  'login-429-503-hashchange-401',
+] as const)(
+  'handles invitation links cleanly across prior password and login outcomes (%s)',
+  async (mode) => {
+    localStorage.clear();
+    const pendingSession = Promise.withResolvers<Response>();
+    let submitted = false;
+    let heldFirst = false;
+    let sessionUnavailable = false;
+    const guestStart = mode.startsWith('login-');
+    serve((route) => {
+      if (route === 'PUT /me/password') {
+        submitted = true;
+        return mode === 'password-403-503-hashchange-200'
+          ? Response.json({ error: 'invalid_password' }, { status: 403 })
+          : unavailable();
+      }
+      if (route === 'POST /session') {
+        submitted = true;
+        return mode === 'login-429-503-hashchange-401'
+          ? Response.json({ error: 'rate_limited' }, { status: 429 })
+          : Response.json({ error: 'invalid_credentials' }, { status: 401 });
+      }
+      if (route === 'GET /session') {
+        if (guestStart && !submitted) {
+          return unverified();
+        }
+        if (submitted && sessionUnavailable) {
+          return unavailable();
+        }
+        if (mode.startsWith('password-503-hashchange-200')) {
+          if (submitted && !heldFirst) {
+            heldFirst = true;
+            return pendingSession.promise;
+          }
+          if (submitted) {
+            return snapshot(mode === 'password-503-hashchange-200-replaced' ? colleague : admin);
+          }
+        }
+        return guestStart ? unverified() : snapshot(admin);
+      }
+    });
+
+    const client = page();
+    if (guestStart) {
+      await screen.findByLabelText('Login');
+      sessionUnavailable = true;
+      input('Login', admin.login);
+      input('Password', password);
+      click('Sign in');
+      await screen.findByRole('button', { name: 'Retry' });
+      sessionUnavailable = false;
+      const unwatch = watchInvitations(client);
+      history.replaceState(null, '', '/#invite=' + secret);
+      act(() => {
+        window.dispatchEvent(new HashChangeEvent('hashchange'));
+      });
+      unwatch();
+      await screen.findByRole('button', { name: 'Accept invitation' });
+      expect(screen.queryByText(/Check your login and password/)).toBeNull();
+      expect(screen.queryByText(/Too many requests/)).toBeNull();
+      return;
+    }
+
+    await screen.findByText(admin.actorId);
+    if (mode === 'password-403-503-hashchange-200') {
+      sessionUnavailable = true;
+      act(() =>
+        client.changeCookie({
+          kind: 'password',
+          currentPassword: password,
+          newPassword: password + '2',
+        }),
+      );
+      await screen.findByRole('button', { name: 'Retry' });
+      expect(screen.getByText(/The current password is incorrect\./)).toBeDefined();
+      sessionUnavailable = false;
+      const unwatch = watchInvitations(client);
+      history.replaceState(null, '', '/#invite=' + secret);
+      act(() => {
+        window.dispatchEvent(new HashChangeEvent('hashchange'));
+      });
+      unwatch();
+      await screen.findByText(admin.actorId);
+      await screen.findAllByText(
+        /Sign out and open the invitation link again to create a different account\./,
+      );
+      expect(screen.queryByText(/The current password is incorrect\./)).toBeNull();
+      return;
+    }
+
+    act(() =>
+      client.changeCookie({
+        kind: 'password',
+        currentPassword: password,
+        newPassword: password + '2',
+      }),
+    );
+    await vi.waitFor(() => expect(heldFirst).toBe(true));
+    const unwatch = watchInvitations(client);
+    history.replaceState(null, '', '/#invite=' + secret);
+    act(() => {
+      window.dispatchEvent(new HashChangeEvent('hashchange'));
+    });
+    unwatch();
+    pendingSession.resolve(snapshot(admin));
+    if (mode === 'password-503-hashchange-200-replaced') {
+      await screen.findByText(colleague.actorId);
+      await screen.findAllByText(
+        /Sign out and open the invitation link again to create a different account\./,
+      );
+      expect(screen.queryByText(/The password change could not be confirmed/)).toBeNull();
+    } else {
+      await screen.findByText(admin.actorId);
+      await screen.findAllByText(
+        /The password change could not be confirmed\. Sign out if needed and try signing in with the new password\. If you cannot sign in, contact the local operator\. Sign out and open the invitation link again to create a different account\./,
+      );
+    }
+  },
+);
+
+it.each([
+  'accept-429-storage',
+  'accept-invalid-storage',
+  'accept-503-storage',
+  'issue-409-storage',
+  'issue-201-locks',
+  'cancel-invitation-404-storage',
+] as const)(
+  'preserves confirmed 4xx and recovery guidance across late storage and Web Locks failures (%s)',
+  async (mode) => {
+    localStorage.clear();
+    const pending = Promise.withResolvers<Response>();
+    let started = false;
+    let issuedToken = false;
+    let cancelHit = false;
+    const calls = serve((route) => {
+      if (mode.startsWith('accept-')) {
+        if (route === 'GET /session') {
+          return unverified();
+        }
+        if (route === 'POST /invitations/accept') {
+          started = true;
+          return pending.promise;
+        }
+      }
+      if (mode === 'issue-409-storage' && route === 'POST /me/tokens') {
+        started = true;
+        return pending.promise;
+      }
+      if (mode === 'issue-201-locks') {
+        if (route === 'POST /me/tokens') {
+          issuedToken = true;
+          return issued({ ...token, token: secret });
+        }
+        if (route === 'GET /me/tokens') {
+          return Response.json({ items: issuedToken ? [token] : [] });
+        }
+      }
+      if (mode === 'cancel-invitation-404-storage') {
+        if (route === 'DELETE ' + managed + '/invitations/' + access.invitations[0]!.id) {
+          cancelHit = true;
+          return Response.json({ error: 'not_found' }, { status: 404 });
+        }
+        if (cancelHit && route === 'GET ' + managed + '/access') {
+          started = true;
+          return pending.promise;
+        }
+      }
+    });
+
+    if (mode.startsWith('accept-')) {
+      history.replaceState(null, '', '/#invite=' + secret);
+      page();
+      await screen.findByLabelText('New password');
+      input('New password', password);
+      input('Confirm new password', password);
+      click('Accept invitation');
+      await vi.waitFor(() => expect(started).toBe(true));
+      vi.spyOn(Storage.prototype, 'getItem').mockImplementationOnce(() => {
+        throw new DOMException('Denied', 'SecurityError');
+      });
+      pending.resolve(
+        mode === 'accept-429-storage'
+          ? Response.json({ error: 'rate_limited' }, { status: 429 })
+          : mode === 'accept-invalid-storage'
+            ? Response.json({ error: 'invalid_invitation' }, { status: 400 })
+            : unavailable(),
+      );
+      const expected =
+        mode === 'accept-429-storage'
+          ? 'Too many requests. Try again later. Allow site storage in your browser, then open the invitation link again.'
+          : mode === 'accept-invalid-storage'
+            ? 'This invitation is no longer valid. Ask for a new link. Allow site storage in your browser and reload this page.'
+            : 'Could not confirm your account. Try signing in with your agreed login or ask your administrator to check the member list. Allow site storage in your browser and reload this page.';
+      await screen.findByText(expected);
+      vi.restoreAllMocks();
+      return;
+    }
+
+    page();
+    await screen.findByText(admin.actorId);
+    if (mode === 'issue-409-storage') {
+      input('Token name', token.name);
+      click('Create token');
+      await vi.waitFor(() => expect(started).toBe(true));
+      vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
+        throw new DOMException('Denied', 'SecurityError');
+      });
+      pending.resolve(Response.json({ error: 'conflict' }, { status: 409 }));
+      await screen.findByText(
+        'That name is already in use. Allow site storage in your browser and reload this page.',
+      );
+      expect(screen.queryByText(/revoke any unwanted access/)).toBeNull();
+      vi.restoreAllMocks();
+      return;
+    }
+
+    if (mode === 'issue-201-locks') {
+      Object.defineProperty(navigator, 'locks', {
+        configurable: true,
+        value: {
+          request() {
+            return Promise.reject(new DOMException('Denied', 'SecurityError'));
+          },
+        },
+      });
+      input('Token name', token.name);
+      click('Create token');
+      await screen.findByText(
+        'The result could not be verified. Check the list, revoke any unwanted access and create a replacement. Use a browser with Web Locks on HTTPS or localhost.',
+      );
+      expectSecretHidden(secret);
+      expect(calls.filter(({ route }) => route === 'POST /me/tokens')).toHaveLength(1);
+      return;
+    }
+
+    const [invitation] = access.invitations;
+    if (!invitation) {
+      throw new Error('Expected invitation fixture');
+    }
+    click('Manage spaces');
+    await screen.findByRole('button', { name: 'Cancel invitation for ' + invitation.login });
+    click('Cancel invitation for ' + invitation.login);
+    await vi.waitFor(() => expect(started).toBe(true));
+    vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
+      throw new DOMException('Denied', 'SecurityError');
+    });
+    pending.resolve(Response.json({ ...access, invitations: [] }));
+    await screen.findByText(
+      'This invitation is no longer pending. Check Members to see if it was accepted. Allow site storage in your browser and reload this page.',
+    );
+    vi.restoreAllMocks();
+  },
+);
