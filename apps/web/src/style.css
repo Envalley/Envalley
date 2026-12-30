@@ -1,0 +1,56 @@
+body {
+  margin: 0;
+}
+
+main {
+  display: grid;
+  place-items: center;
+  min-block-size: 100svh;
+  box-sizing: border-box;
+  padding: var(--space-16);
+  background: var(--bg-canvas);
+  color: var(--fg-primary);
+  font-family: var(--font-family-base);
+}
+
+.panel {
+  inline-size: min(100%, 28rem);
+  min-inline-size: 0;
+}
+
+.wordmark,
+.heading,
+.connection {
+  display: flex;
+  align-items: center;
+  gap: var(--space-8);
+}
+
+.wordmark {
+  justify-content: center;
+  margin-block-end: var(--space-24);
+}
+
+.wordmark svg {
+  color: var(--accent-solid);
+}
+
+.heading {
+  flex-wrap: wrap;
+  justify-content: space-between;
+}
+
+dl {
+  display: grid;
+  gap: var(--space-24);
+  margin: var(--space-8) 0 0;
+}
+
+dd {
+  margin: var(--space-4) 0 0;
+  overflow-wrap: anywhere;
+  font-family: var(--font-family-mono);
+  font-size: var(--text-size-body-s);
+  line-height: 1.5;
+  user-select: all;
+}
