@@ -324,6 +324,43 @@ fn initialized_metadata_rejects_another_key() {
 }
 
 #[test]
+fn metadata_column_contract() {
+    // Every schema returns the same valid row. Only the column declarations differ.
+    let row = "1, printf('%032x', 1)";
+    for (columns, values) in [
+        ("id INTEGER, store_id TEXT NOT NULL", row),
+        ("id INT PRIMARY KEY, store_id TEXT NOT NULL", row),
+        ("id INTEGER PRIMARY KEY, store_id TEXT", row),
+        ("id INTEGER PRIMARY KEY, store_id VARCHAR NOT NULL", row),
+        (
+            "id INTEGER, store_id TEXT NOT NULL, PRIMARY KEY (id, store_id)",
+            row,
+        ),
+        (
+            "id INTEGER PRIMARY KEY, store_id TEXT NOT NULL AS (printf('%032x', id))",
+            "1",
+        ),
+    ] {
+        let root = tempdir().unwrap();
+        let dir = root.path();
+        Connection::open(dir.join("hub.sqlite3"))
+            .unwrap()
+            .execute_batch(&format!(
+                "PRAGMA journal_mode=WAL;
+                 CREATE TABLE hub_metadata ({columns}, CHECK(id = 1));
+                 INSERT INTO hub_metadata VALUES ({values})"
+            ))
+            .unwrap();
+        assert_eq!(read_id(dir), "00000000000000000000000000000001");
+        reject_unchanged(
+            dir,
+            "Unexpected hub_metadata schema",
+            &["SELECT * FROM hub_metadata"],
+        );
+    }
+}
+
+#[test]
 fn unsuitable_sqlite_data_never_triggers_repairs() {
     for (change, reason) in [
         ("PRAGMA journal_mode=DELETE", "Expected WAL"),
@@ -339,12 +376,6 @@ fn unsuitable_sqlite_data_never_triggers_repairs() {
         (
             "UPDATE hub_metadata SET store_id='ab'",
             "Invalid hub_metadata",
-        ),
-        (
-            "ALTER TABLE hub_metadata RENAME TO original;
-          CREATE TABLE hub_metadata(id INTEGER, store_id TEXT NOT NULL);
-          INSERT INTO hub_metadata SELECT * FROM original; DROP TABLE original",
-            "Unexpected hub_metadata schema",
         ),
         (
             "ALTER TABLE hub_metadata RENAME TO original;
