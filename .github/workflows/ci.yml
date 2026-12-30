@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-compose-action@54042514f505b273907334ae2b9cdbb9a0213c1a # v2.4.0
+        with:
+          version: v5.6.0
+      - name: Build the pinned Unica archive
+        run: |
+          umask 022
+          unica="$RUNNER_TEMP/unica"
+          git clone --no-checkout https://github.com/docouno/unica.git "$unica"
+          git -C "$unica" checkout --detach a380c6d60993ede6020eec12d784e960097ddaad
+          make -C "$unica" setup
+          make -C "$unica" package package=ui
+          archive="$unica/packages/ui/release/docouno-unica-0.1.0.tgz"
+          echo "ad4f85cd51d2fefc505dab51f1f3082106b38e55996532fe7eb34491a3666e96  $archive" | sha256sum --check
+          install -Dm0644 "$archive" .local-deps/unica.tgz
+      - run: make setup
+      - run: make doctor
+      - run: make check test build
+      - run: test -x dist/envalley-hub
