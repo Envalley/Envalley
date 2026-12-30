@@ -25,8 +25,8 @@ sockets. The following checks cover the installation and the build workflow.
 Copy the executable alone to a clean Debian 12 x86-64 system. As a non-root
 user in a writable directory, unset `HOST` and `PORT`. Run `./envalley-hub init data`
 once and `./envalley-hub serve data`. Verify the only listener for that process
-is `127.0.0.1:8080`. Repeat with `PORT=0` and check the printed port against
-the bound socket. Use that address in the commands below.
+is `127.0.0.1:8080`. Keep that Hub running and use another terminal for
+the following requests.
 
 ```sh
 origin=http://127.0.0.1:8080
@@ -54,9 +54,15 @@ restart and compare IDs. Only the run ID should change. Use only the PID
 of your own test process. After shutdown, an independent SQLite reader
 should see that same store ID in `SELECT store_id FROM hub_metadata WHERE id=1`.
 
-Repeat with stdout connected to a full pipe whose reader stays open without
+With the previous owner stopped, run `PORT=0 ./envalley-hub serve data`.
+Check the printed port against the bound socket. Set `origin` to the new URL
+and run `curl -i "$origin/api/status"`. Expect the same store ID and a new run ID.
+Stop this Hub and wait for it to exit.
+
+For the output tests, set `PORT` to a known free loopback port and poll the
+API directly. Connect stdout to a pipe whose reader stays open without
 draining it. Fill the pipe before startup and, in a separate run, after the
-address appears. Use a known free loopback port and poll the API directly.
+address appears.
 Check that GET works, both SIGINT and SIGTERM allow a clean exit on their
 respective runs, and the next Hub can reopen the store.
 
