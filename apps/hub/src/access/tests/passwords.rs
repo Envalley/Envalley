@@ -245,7 +245,7 @@ async fn abandoned_requests_do_not_release_the_computation_slots() {
     .await;
     for task in [one, two] {
         task.abort();
-        assert!(task.await.unwrap_err().is_cancelled());
+        assert!(matches!(task.await, Err(error) if error.is_cancelled()));
     }
     assert_eq!(hub.access.computations.available_permits(), 0);
     limited(

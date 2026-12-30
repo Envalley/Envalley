@@ -1,7 +1,11 @@
 use std::{
     fs::{DirBuilder, File, TryLockError},
     io::Read,
-    os::unix::fs::{DirBuilderExt, MetadataExt},
+    ops::Deref,
+    os::{
+        fd::{AsFd, BorrowedFd},
+        unix::fs::{DirBuilderExt, MetadataExt},
+    },
     path::{Path, PathBuf},
 };
 
@@ -34,8 +38,32 @@ pub(super) struct DatabaseFiles {
     pub shm_exists: bool,
 }
 
+pub(crate) struct DirectoryLock(File);
+
+impl Deref for DirectoryLock {
+    type Target = File;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl AsFd for DirectoryLock {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.0.as_fd()
+    }
+}
+
+impl Drop for DirectoryLock {
+    fn drop(&mut self) {
+        // Explicit unlock releases flock even if a concurrent fork briefly
+        // inherited this descriptor before exec.
+        let _ = self.0.unlock();
+    }
+}
+
 pub(super) struct Installation {
-    pub owner: File,
+    pub owner: DirectoryLock,
     pub database: PathBuf,
     pub record: Record,
 }
@@ -62,7 +90,7 @@ impl Installation {
         #[cfg(test)]
         crate::pause_at("Created directory");
         let (dir, owner) = directory(dir, true)?;
-        lock_directory(&owner)?;
+        let owner = lock_directory(owner)?;
         parent
             .sync_all()
             .context("Cannot sync the parent directory")?;
@@ -97,7 +125,7 @@ impl Installation {
         // Don't race an initializer for the lock in the gap between mkdir
         // and its own lock. The anchor is only created after that lock.
         check_existing(&owner, ANCHOR)?;
-        lock_directory(&owner)?;
+        let owner = lock_directory(owner)?;
         let record = read_record(&owner)?;
         Ok(Self {
             owner,
@@ -181,9 +209,9 @@ fn directory(dir: &Path, created: bool) -> Result<(PathBuf, File)> {
     Ok((dir, owner))
 }
 
-fn lock_directory(owner: &File) -> Result<()> {
+fn lock_directory(owner: File) -> Result<DirectoryLock> {
     match owner.try_lock() {
-        Ok(()) => Ok(()),
+        Ok(()) => Ok(DirectoryLock(owner)),
         Err(TryLockError::WouldBlock) => {
             bail!("Store already in use. Stop the other Hub or choose a different data directory")
         }

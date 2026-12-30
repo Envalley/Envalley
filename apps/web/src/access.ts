@@ -12,7 +12,9 @@ import {
 } from './api.js';
 
 export type Selection =
-  { kind: 'space'; id?: string } | { kind: 'account' } | { kind: 'manage'; id?: string };
+  | { kind: 'space'; id?: string; missing?: boolean }
+  | { kind: 'account' }
+  | { kind: 'manage'; id?: string };
 
 export type Pane =
   | { kind: 'space'; space: Space; tokens: Token[] }
@@ -65,30 +67,27 @@ export async function load(api: Account, selection: Selection): Promise<Workspac
   const { items: spaces } = await api.read('/spaces', check.spaces);
   switch (selection.kind) {
     case 'account': {
-      const keysRead = api.read('/me/ssh-keys', check.keys);
-      const tokensRead = api.read('/me/tokens', check.tokens);
-      const stopOnStale = (pending: Promise<unknown>) =>
+      const settle = <T>(pending: Promise<T>) =>
         pending.then(
-          () => new Promise<never>(() => {}),
-          (error: unknown) => {
-            if (stale(error)) {
-              throw error;
+          (value) => ({ ok: true as const, value }),
+          (reason: unknown) => {
+            if (stale(reason)) {
+              throw reason;
             }
-            return new Promise<never>(() => {});
+            return { ok: false as const, reason };
           },
         );
-      const [keys, tokens] = await Promise.race([
-        Promise.allSettled([keysRead, tokensRead]),
-        stopOnStale(keysRead),
-        stopOnStale(tokensRead),
+      const [keys, tokens] = await Promise.all([
+        settle(api.read('/me/ssh-keys', check.keys)),
+        settle(api.read('/me/tokens', check.tokens)),
       ]);
-      if (keys.status === 'rejected') {
-        if (tokens.status === 'fulfilled') {
+      if (!keys.ok) {
+        if (tokens.ok) {
           throw new IncompleteAccount(keys.reason, 'tokens', tokens.value.items);
         }
-        throw stale(tokens.reason) ? tokens.reason : keys.reason;
+        throw keys.reason;
       }
-      if (tokens.status === 'rejected') {
+      if (!tokens.ok) {
         throw new IncompleteAccount(tokens.reason, 'ssh-keys', keys.value.items);
       }
       return {
@@ -106,6 +105,15 @@ export async function load(api: Account, selection: Selection): Promise<Workspac
     }
     case 'space': {
       const id = selection.id ?? spaces.find((item) => item.kind === 'personal')?.id;
+      if (selection.missing) {
+        return {
+          spaces,
+          pane: {
+            kind: 'missing',
+            available: Boolean(id && spaces.some((item) => item.id === id)),
+          },
+        };
+      }
       if (!id || !spaces.some((item) => item.id === id)) {
         return { spaces, pane: { kind: 'missing', available: false } };
       }

@@ -68,6 +68,7 @@ function TeamAccess({
               }
             >
               <bdi>{login}</bdi>
+              <code>{membershipId}</code>
             </Item>
           ))}
         </ul>

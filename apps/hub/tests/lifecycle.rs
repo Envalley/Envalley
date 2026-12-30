@@ -935,7 +935,7 @@ fn terminal_input_hides_whole_paste_restores_echo_and_flushes_on_signals() {
     use rustix::{
         fs::{OFlags, fcntl_getfl, fcntl_setfl},
         pty::{OpenptFlags, ioctl_tiocgptpeer, openpt, unlockpt},
-        termios::{LocalModes, OptionalActions, tcgetattr, tcsetattr},
+        termios::{InputModes, LocalModes, OptionalActions, tcgetattr, tcsetattr},
     };
 
     fn open_pty() -> (File, File) {
@@ -985,10 +985,15 @@ fn terminal_input_hides_whole_paste_restores_echo_and_flushes_on_signals() {
         String::from_utf8_lossy(&buf).into_owned()
     }
 
-    // 1. Whole-paste init succeeds without echoing login or password and restores ECHO.
+    // 1. Whole-paste init preserves mixed-case UTF-8 even under ISTRIP|IUCLC without echoing and restores terminal modes.
     let root = tempdir().unwrap();
     let dir = root.path().join("store");
     let (mut master, peer) = open_pty();
+    let mut initial_attrs = tcgetattr(&peer).unwrap();
+    initial_attrs
+        .input_modes
+        .insert(InputModes::ISTRIP | InputModes::IUCLC);
+    tcsetattr(&peer, OptionalActions::Now, &initial_attrs).unwrap();
     let stdin_fd = peer.try_clone().unwrap();
     let mut child = Process::spawn_with_io(
         hub().arg("init").arg(&dir).stderr(Stdio::piped()),
@@ -996,20 +1001,33 @@ fn terminal_input_hides_whole_paste_restores_echo_and_flushes_on_signals() {
         Stdio::piped(),
     );
     wait_hidden(&peer);
-    let secret = "Synthetic pty password";
+    let secret = "Synthetic Éxample Pty Password";
     master
         .write_all(format!("admin\n{secret}\n{secret}\n").as_bytes())
         .unwrap();
     assert!(child.wait().success());
     let transcript = drain_master(&mut master);
     assert!(!transcript.contains("admin") && !transcript.contains(secret));
+    let restored = tcgetattr(&peer).unwrap();
+    assert!(restored.local_modes.contains(LocalModes::ECHO));
     assert!(
-        tcgetattr(&peer)
-            .unwrap()
-            .local_modes
-            .contains(LocalModes::ECHO)
+        restored
+            .input_modes
+            .contains(InputModes::ISTRIP | InputModes::IUCLC)
     );
     assert!(inspect(&dir, 0).contains("Consistent installation"));
+    let db = rusqlite::Connection::open(dir.join("hub.sqlite3")).unwrap();
+    let phc: String = db
+        .query_one("SELECT phc FROM accounts WHERE login = 'admin'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert!(
+        argon2::Argon2::default()
+            .verify_password(secret.as_bytes(), &argon2::PasswordHash::new(&phc).unwrap())
+            .is_ok(),
+        "saved password hash must match exact mixed-case UTF-8 input"
+    );
 
     // 2. Each interruption signal discards unread input, restores ECHO, and creates no store.
     for sig in [Signal::INT, Signal::TERM, Signal::HUP, Signal::QUIT] {

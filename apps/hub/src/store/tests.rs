@@ -1,4 +1,10 @@
-use std::{env, fs, os::unix::fs::MetadataExt, os::unix::process::ExitStatusExt, process::Command};
+use std::{
+    env,
+    fs::{self, File},
+    os::unix::fs::MetadataExt,
+    os::unix::process::ExitStatusExt,
+    process::Command,
+};
 
 use rustix::process::Signal;
 use tempfile::tempdir;
@@ -639,10 +645,19 @@ fn corrupted_ssh_key_fingerprint_or_control_char_name_fails_consistency() {
     let bad_table_dir = root.path().join("bad-table-page");
     Store::init(&bad_table_dir, "admin", ORIGINAL).unwrap();
     Store::reset_password(&bad_table_dir, "admin", REPLACEMENT).unwrap();
+    let page_token_id = "55555555555555555555555555555555";
     let page_invite_id = "33333333333333333333333333333333";
     let (tokens_rootpage, page_size): (usize, usize) = {
         let store = Store::open(&bad_table_dir).unwrap();
         let now = security::now();
+        store
+            .db
+            .execute(
+                "INSERT INTO tokens(id,actor_id,space_id,membership_id,name,digest,created_at,revoked_at)
+                 SELECT ?1, actor_id, space_id, id, 'active-token', randomblob(32), ?2, NULL FROM memberships",
+                params![page_token_id, now],
+            )
+            .unwrap();
         store
             .db
             .execute(
@@ -684,9 +699,61 @@ fn corrupted_ssh_key_fingerprint_or_control_char_name_fails_consistency() {
     assert!(!consistent);
     assert!(text.contains("Administrator admin_actor_id="));
     assert!(text.contains("Membership id="));
+    assert!(!text.contains(page_token_id));
     assert!(text.contains(&format!("Invitation id={page_invite_id}")));
     assert!(text.contains("action=reset_password"));
     assert!(Store::open(&bad_table_dir).is_err());
+
+    // Dropping DirectoryLock explicitly unlocks even if a duplicate fd lingers, and
+    // corrupt non-integer audit columns do not hide later readable audit events.
+    let bad_event_int_dir = root.path().join("bad-event-int");
+    Store::init(&bad_event_int_dir, "admin", ORIGINAL).unwrap();
+    Store::reset_password(&bad_event_int_dir, "admin", REPLACEMENT).unwrap();
+    {
+        let opened = Store::open(&bad_event_int_dir).unwrap();
+        let retained_dup = opened.owner.try_clone().unwrap();
+        drop(opened);
+        assert!(Store::inspect(&bad_event_int_dir).unwrap().0);
+        drop(retained_dup);
+    }
+    let original_sql: String = {
+        let db = Connection::open(bad_event_int_dir.join(DATABASE)).unwrap();
+        let sql: String = db
+            .query_one(
+                "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 'access_events'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        db.execute_batch(
+            "PRAGMA writable_schema = ON;
+             UPDATE sqlite_schema SET sql = replace(sql, 'STRICT', '') WHERE type = 'table' AND name = 'access_events';
+             PRAGMA writable_schema = OFF;",
+        )
+        .unwrap();
+        sql
+    };
+    {
+        let db = Connection::open(bad_event_int_dir.join(DATABASE)).unwrap();
+        db.execute_batch(
+            "PRAGMA ignore_check_constraints = ON;
+             UPDATE access_events SET created_at = X'01', suppressed = X'02' WHERE sequence = 1;",
+        )
+        .unwrap();
+        db.pragma_update(None, "writable_schema", true).unwrap();
+        db.execute(
+            "UPDATE sqlite_schema SET sql = ?1 WHERE type = 'table' AND name = 'access_events'",
+            params![original_sql],
+        )
+        .unwrap();
+        db.pragma_update(None, "writable_schema", false).unwrap();
+    }
+    let (consistent, text) = Store::inspect(&bad_event_int_dir).unwrap();
+    assert!(!consistent);
+    assert!(text.contains("Event unknown "));
+    assert!(text.contains("suppressed=unknown"));
+    assert!(text.contains("action=reset_password"));
+    assert!(Store::open(&bad_event_int_dir).is_err());
 
     // Table/index mismatch passes quick_check but is rejected by integrity_check.
     let bad_index_dir = root.path().join("bad-index");

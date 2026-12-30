@@ -2,7 +2,6 @@
 use anyhow::{Context, ensure};
 use std::{
     collections::VecDeque,
-    fs::File,
     sync::{Arc, Mutex},
     thread::{self, JoinHandle, Thread},
     time::Duration,
@@ -16,7 +15,10 @@ use super::{
     clock::Clock,
     contract::{Result, UNAVAILABLE},
 };
-use crate::{Status, store::Store};
+use crate::{
+    Status,
+    store::{DirectoryLock, Store},
+};
 
 type Job = Box<dyn FnOnce(&mut Owner) + Send>;
 
@@ -73,7 +75,7 @@ pub struct Hub {
     pub(crate) origin: String,
     status: Status,
     handle: Option<JoinHandle<anyhow::Result<()>>>,
-    directory: File,
+    directory: DirectoryLock,
     channels: Arc<Registry>,
 }
 

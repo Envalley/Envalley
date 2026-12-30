@@ -1,4 +1,5 @@
 import {
+  useCallback,
   useEffect,
   useLayoutEffect,
   useReducer,
@@ -19,7 +20,7 @@ import {
   type ThemeConfig,
 } from '@docouno/unica';
 import { getStatus, type HubStatus } from './api.js';
-import type { Client } from './client.js';
+import { sessionMarker, type Client } from './client.js';
 import { SignIn } from './SignIn.js';
 import { Workspace } from './Workspace.js';
 
@@ -42,18 +43,23 @@ function Wordmark() {
 function Access({
   client,
   initial,
+  initialMarker,
   publish,
 }: {
   client: Client;
   initial: HubStatus;
+  initialMarker: string | null;
   publish: (status: HubStatus) => void;
 }) {
   const view = useSyncExternalStore(client.subscribe, client.snapshot);
-  const first = useRef(initial);
+  const boot = useRef({ initial, initialMarker });
   useEffect(() => {
-    first.current = initial;
-  }, [initial]);
-  useEffect(() => client.connect(first.current, publish), [client, publish]);
+    boot.current = { initial, initialMarker };
+  }, [initial, initialMarker]);
+  useEffect(
+    () => client.connect(boot.current.initial, publish, boot.current.initialMarker),
+    [client, publish],
+  );
   const restoreFocus = useRef<'none' | 'control' | 'form'>('none');
   const feedback = useRef<HTMLDivElement>(null);
   const heading = useRef<HTMLHeadingElement>(null);
@@ -75,11 +81,7 @@ function Access({
       active === document.body ||
       (mode === 'form' && active instanceof Element && active.closest('fieldset') !== null)
     ) {
-      if (mode === 'form') {
-        if (view.kind !== 'dashboard' || !view.secret) {
-          feedback.current?.focus();
-        }
-      } else {
+      if (mode !== 'form' || view.kind !== 'dashboard' || !view.secret) {
         (feedback.current ?? heading.current)?.focus();
       }
     }
@@ -98,7 +100,7 @@ function Access({
           restoreFocus.current =
             Boolean(target?.closest('button[data-dismiss]')) ||
             (event.detail === 0 &&
-              target?.closest('button[data-remove], button[data-space], button[data-refresh]') ===
+              target?.closest('button[data-remove], nav button, button[data-refresh]') ===
                 document.activeElement)
               ? 'control'
               : 'none';
@@ -152,36 +154,57 @@ function Access({
 }
 
 export function ClientApp({ client }: { client: Client }) {
-  const [status, setStatus] = useState<HubStatus | 'loading' | 'error'>('loading');
+  const [loaded, setLoaded] = useState<
+    { status: HubStatus; marker: string | null } | 'loading' | 'error'
+  >('loading');
   const [attempt, retry] = useReducer((current: number) => current + 1, 0);
+  const publish = useCallback(
+    (next: HubStatus) =>
+      setLoaded((current) =>
+        typeof current === 'object' ? { ...current, status: next } : current,
+      ),
+    [],
+  );
 
   useEffect(() => {
     const controller = new AbortController();
     const { signal } = controller;
+    const marker = sessionMarker();
     const timeout = setTimeout(() => {
       controller.abort();
-      setStatus('error');
+      setLoaded('error');
     }, 5000);
 
-    function finish(result: HubStatus | 'error') {
+    function finish(result: { status: HubStatus; marker: string | null } | 'error') {
       clearTimeout(timeout);
       if (!signal.aborted) {
-        setStatus(result);
+        setLoaded(result);
       }
     }
 
-    getStatus(signal).then(finish, () => finish('error'));
+    getStatus(signal).then(
+      (status) => finish({ status, marker }),
+      () => finish('error'),
+    );
     return () => {
       clearTimeout(timeout);
       controller.abort();
     };
   }, [attempt]);
 
+  const status = typeof loaded === 'object' ? loaded.status : loaded;
+
   return (
     <UnicaProvider theme={theme}>
       <main {...getUnicaRootProps({ theme })}>
-        {typeof status === 'object' ? (
-          <Access key={attempt} client={client} initial={status} publish={setStatus} />
+        {typeof loaded === 'object' ? (
+          <Access
+            key={attempt}
+            client={client}
+            initial={loaded.status}
+            initialMarker={loaded.marker}
+            publish={publish}
+          />
         ) : (
           <div className="entry-area">
             <Wordmark />
@@ -192,7 +215,7 @@ export function ClientApp({ client }: { client: Client }) {
                   <Button
                     size="s"
                     onClick={() => {
-                      setStatus('loading');
+                      setLoaded('loading');
                       retry();
                     }}
                   >

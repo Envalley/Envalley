@@ -235,11 +235,17 @@ pub fn inspect(db: &Connection, expected_history: &str, output: &mut String) -> 
     let mut complete = true;
     let mut rows = query.query([])?;
     while let Some(row) = rows.next()? {
-        let at = timestamp(row.get(0)?).unwrap_or_else(|_| {
-            complete = false;
-            "unknown".into()
-        });
-        write!(output, "Event {at}")?;
+        let at = match row.get_ref(0)? {
+            rusqlite::types::ValueRef::Integer(value) => timestamp(value).unwrap_or_else(|_| {
+                complete = false;
+                "unknown".into()
+            }),
+            _ => {
+                complete = false;
+                "unknown".into()
+            }
+        };
+        let mut line = format!("Event {at}");
         for (index, label) in row.as_ref().column_names().enumerate().skip(1) {
             if label == "suppressed" {
                 continue;
@@ -250,21 +256,29 @@ pub fn inspect(db: &Connection, expected_history: &str, output: &mut String) -> 
                     Ok(text) => text,
                     Err(_) => {
                         complete = false;
-                        write!(output, " {label}=unknown")?;
+                        write!(line, " {label}=unknown")?;
                         continue;
                     }
                 },
                 _ => {
                     complete = false;
-                    write!(output, " {label}=unknown")?;
+                    write!(line, " {label}=unknown")?;
                     continue;
                 }
             };
             let (safe, known) = known_field(label, value, expected_history);
             complete &= known;
-            write!(output, " {label}={}", if safe { value } else { "unknown" })?;
+            write!(line, " {label}={}", if safe { value } else { "unknown" })?;
         }
-        writeln!(output, " suppressed={}", row.get::<_, i64>("suppressed")?)?;
+        match row.get_ref(14)? {
+            rusqlite::types::ValueRef::Integer(value) => write!(line, " suppressed={value}")?,
+            _ => {
+                complete = false;
+                write!(line, " suppressed=unknown")?;
+            }
+        }
+        output.push_str(&line);
+        output.push('\n');
     }
     anyhow::ensure!(complete, "Cannot display every event field");
     Ok(())

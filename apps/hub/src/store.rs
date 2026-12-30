@@ -1,11 +1,12 @@
 mod installation;
 mod validation;
 
-use std::{fmt::Write, fs::File, path::Path};
+use std::{fmt::Write, path::Path};
 
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, MAIN_DB, OpenFlags, Transaction, TransactionBehavior, params};
 
+pub(crate) use self::installation::DirectoryLock;
 use self::installation::Installation;
 use crate::{Status, access, audit, security};
 
@@ -15,7 +16,7 @@ const SCHEMA: &str = include_str!("schema.sql");
 pub struct Store {
     // Drop the database before releasing the directory if startup fails.
     pub(crate) db: Connection,
-    pub(crate) owner: File,
+    pub(crate) owner: DirectoryLock,
     pub(crate) status: Status,
     pub(crate) history_id: String,
 }
@@ -195,11 +196,10 @@ fn commit(tx: Transaction<'_>) -> Result<()> {
     Ok(())
 }
 
-fn close(db: Connection, owner: File) -> Result<()> {
+fn close(db: Connection, owner: DirectoryLock) -> Result<()> {
     db.close()
         .map_err(|(_, e)| e)
         .context("Cannot close hub.sqlite3")?;
-    // A concurrent fork can briefly retain this descriptor until exec.
     owner.unlock().context("Cannot release the store lock")
 }
 

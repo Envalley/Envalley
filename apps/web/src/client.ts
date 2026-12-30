@@ -57,7 +57,13 @@ const removalResult = (resource: Removal['resource'], active: boolean) =>
 const invitationGone = warning(
   'This invitation is no longer pending. Check Members to see if it was accepted.',
 );
+const invitationGoneMoved = warning(
+  'This invitation is no longer pending. Check Members in the original space to see if it was accepted.',
+);
 const removalUncertain = warning('The removal could not be confirmed. Check the original list.');
+const writeUncertain = warning(
+  'The change could not be confirmed. Check the original list before trying again.',
+);
 const unavailable = 'Could not verify access. Check your connection and try again.';
 const uncertain = 'The change could not be confirmed. Check the current list before trying again.';
 const lostSecret =
@@ -70,6 +76,14 @@ const lostInvitation =
 // must still coordinate if the operator starts a different store here.
 const sessionKey = 'envalley-session';
 
+export function sessionMarker() {
+  try {
+    return localStorage.getItem(sessionKey);
+  } catch {
+    return null;
+  }
+}
+
 function sameSession(left: hub.Session | null, right: hub.Session | null) {
   return left?.actorId === right?.actorId && left?.csrfToken === right?.csrfToken;
 }
@@ -77,6 +91,13 @@ function sameSession(left: hub.Session | null, right: hub.Session | null) {
 function sameSelection(current: Selection, next: Selection) {
   if (current.kind === 'account' || next.kind === 'account') {
     return current.kind === next.kind;
+  }
+  if (
+    current.kind === 'space' &&
+    next.kind === 'space' &&
+    Boolean(current.missing) !== Boolean(next.missing)
+  ) {
+    return false;
   }
   return current.kind === next.kind && (!next.id || current.id === next.id);
 }
@@ -330,7 +351,11 @@ export class Client {
     );
   }
 
-  connect(status: hub.HubStatus, publish: (status: hub.HubStatus) => void) {
+  connect(
+    status: hub.HubStatus,
+    publish: (status: hub.HubStatus) => void,
+    initialMarker?: string | null,
+  ) {
     this.connection = { status, publish };
     const onStorage = (event: StorageEvent) => {
       if (event.key === sessionKey || event.key === null) {
@@ -356,7 +381,7 @@ export class Client {
     window.addEventListener('pagehide', hide);
     window.addEventListener('pageshow', restore);
     document.addEventListener('visibilitychange', visibility);
-    this.recheck({ initial: true });
+    this.recheck({ initial: initialMarker === undefined || initialMarker === sessionMarker() });
     return () => {
       window.removeEventListener('storage', onStorage);
       window.removeEventListener('pagehide', hide);
@@ -402,6 +427,9 @@ export class Client {
       this.connection.publish(status);
     }
     if (previous.storeId === status.storeId) {
+      if (previous.runId !== status.runId && this.session) {
+        this.staleSession = true;
+      }
       return true;
     }
     this.resetContext();
@@ -592,8 +620,29 @@ export class Client {
       // Sign-out must work even when protected reads cannot be audited, and
       // hiding the tab while waiting for the lock must not silently cancel it.
       if (action.kind === 'logout') {
-        if (!this.sameContext(connection, beforeStore, beforeGeneration)) {
+        if (this.connection !== connection || connection.status.storeId !== beforeStore) {
           return;
+        }
+        let marker: string | null;
+        try {
+          marker = localStorage.getItem(sessionKey);
+        } catch {
+          this.storageBlocked();
+          return;
+        }
+        if (this.generation !== beforeGeneration || marker !== beforeGeneration) {
+          if (!expected) {
+            return;
+          }
+          const live = await hub.getSession(AbortSignal.timeout(10_000));
+          if (
+            this.connection !== connection ||
+            connection.status.storeId !== beforeStore ||
+            !sameSession(live, expected)
+          ) {
+            this.current(this.active.signal);
+            return;
+          }
         }
       } else {
         if (
@@ -839,15 +888,29 @@ export class Client {
     if (view.busy && sameSelection(this.selection, selection)) {
       return;
     }
-    const carry =
-      this.pending?.kind === 'settled' &&
-      (this.pending.notice === invitationGone || this.pending.notice === removalUncertain)
-        ? this.pending.notice
+    const keepRemoval =
+      this.pending?.kind === 'removal' &&
+      this.pending.resource === 'tokens' &&
+      selection.kind === 'account';
+    const carry = keepRemoval
+      ? null
+      : this.pending?.kind === 'settled' &&
+          (this.pending.notice === invitationGone ||
+            this.pending.notice === invitationGoneMoved ||
+            this.pending.notice === removalUncertain ||
+            this.pending.notice === writeUncertain)
+        ? this.pending.notice === invitationGone
+          ? invitationGoneMoved
+          : this.pending.notice
         : this.pending?.kind === 'removal'
           ? (this.pending.observed ?? removalUncertain)
-          : null;
+          : this.pending?.kind === 'uncertain' && this.pending.what === 'write'
+            ? writeUncertain
+            : null;
     this.selection = selection;
-    this.pending = carry ? { kind: 'settled', notice: carry, scope: 'list' } : null;
+    if (!keepRemoval) {
+      this.pending = carry ? { kind: 'settled', notice: carry, scope: 'list' } : null;
+    }
     this.readPage(view.session, carry);
   }
 
@@ -943,6 +1006,11 @@ export class Client {
       this.selection = { kind: 'space', id: pane.space.id };
     } else if (pane.kind === 'manage' && pane.selected) {
       this.selection = { kind: 'manage', id: pane.selected.team.id };
+    } else if (pane.kind === 'missing') {
+      this.selection =
+        this.selection.kind === 'space' && this.selection.id !== undefined
+          ? { kind: 'space', id: this.selection.id, missing: true }
+          : { kind: 'space', missing: true };
     }
     if (secret?.expiresAt) {
       const remaining = session.remaining(secret.expiresAt);
