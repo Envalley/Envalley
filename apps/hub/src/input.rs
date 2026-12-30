@@ -19,28 +19,27 @@ const RESET: &str = "Reset revokes this user's personal tokens and SSH registrat
                      unused invitations they issued. Independent automations keep working.\n";
 
 pub async fn init() -> Result<(String, String)> {
-    let (login, password, confirmation) = if io::stdin().is_terminal() {
-        let tty = terminal()?;
-        let login = prompt(&tty, "Administrator login: ").await?;
-        let (password, confirmation) = hidden(&tty, "").await?;
-        (login, password, confirmation)
-    } else {
-        let mut input = io::stdin().lock();
-        (line(&mut input)?, line(&mut input)?, line(&mut input)?)
-    };
-    ensure!(password == confirmation, "Passwords do not match");
-    Ok((login, password))
+    read_credentials(true).await
 }
 
 pub async fn reset() -> Result<String> {
-    let (password, confirmation) = if io::stdin().is_terminal() {
-        hidden(&terminal()?, RESET).await?
+    Ok(read_credentials(false).await?.1)
+}
+
+async fn read_credentials(initializing: bool) -> Result<(String, String)> {
+    let (login, password, confirmation) = if io::stdin().is_terminal() {
+        hidden(&terminal()?, initializing).await?
     } else {
         let mut input = io::stdin().lock();
-        (line(&mut input)?, line(&mut input)?)
+        let login = if initializing {
+            line(&mut input)?
+        } else {
+            String::new()
+        };
+        (login, line(&mut input)?, line(&mut input)?)
     };
     ensure!(password == confirmation, "Passwords do not match");
-    Ok(password)
+    Ok((login, password))
 }
 
 fn line(input: &mut impl BufRead) -> Result<String> {
@@ -82,7 +81,7 @@ async fn prompt(mut tty: &File, label: &str) -> Result<String> {
     complete(std::str::from_utf8(&bytes[..len]).context("Expected UTF-8 input")?)
 }
 
-async fn hidden(mut tty: &File, warning: &str) -> Result<(String, String)> {
+async fn hidden(mut tty: &File, initializing: bool) -> Result<(String, String, String)> {
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut terminate = signal(SignalKind::terminate())?;
     let mut hangup = signal(SignalKind::hangup())?;
@@ -102,7 +101,10 @@ async fn hidden(mut tty: &File, warning: &str) -> Result<(String, String)> {
         !tcgetattr(tty)?.local_modes.contains(LocalModes::ECHO),
         "Cannot hide input"
     );
-    tty.write_all(warning.as_bytes())?;
+    // A single paste can include every field. Hide input before the first prompt.
+    if !initializing {
+        tty.write_all(RESET.as_bytes())?;
+    }
     tokio::select! {
         biased;
         _ = interrupt.recv() => {},
@@ -110,9 +112,14 @@ async fn hidden(mut tty: &File, warning: &str) -> Result<(String, String)> {
         _ = hangup.recv() => {},
         _ = quit.recv() => {},
         pair = async {
+            let login=if initializing {
+                let login=prompt(tty,"Administrator login (hidden): ").await?;
+                tty.write_all(b"\n")?;
+                login
+            } else {String::new()};
             let password = prompt(tty, "New password: ").await?;
             let confirmation = prompt(tty, "\nConfirm password: ").await?;
-            Ok((password, confirmation))
+            Ok((login, password, confirmation))
         } => return pair,
     }
     bail!("Input interrupted")
@@ -122,6 +129,8 @@ struct Restore<'a>(&'a File, Termios);
 
 impl Drop for Restore<'_> {
     fn drop(&mut self) {
+        // Discard input queued by the terminal driver before restoring echo.
+        let _ = rustix::termios::tcflush(self.0, rustix::termios::QueueSelector::IFlush);
         let _ = tcsetattr(self.0, OptionalActions::Flush, &self.1);
         let _ = self.0.write_all(b"\n");
     }
