@@ -1,3 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["apps/hub"]
+
+# The distributed binary uses this profile. Keep the memory-hard password
+# calculation at its full work factor without debug-build overhead.
+[profile.dev.package.argon2]
+opt-level = 3

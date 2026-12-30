@@ -1,5 +1,3 @@
-mod store;
-
 use std::{
     env::{self, VarError},
     io::{self, Write},
@@ -12,9 +10,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use app_hub::{Status, router};
-use axum::Router;
-use store::Store;
+use app_hub::{Hub, input, router, serve, store::Store};
 use tokio::{
     net::TcpListener,
     signal::unix::{SignalKind, signal},
@@ -22,10 +18,11 @@ use tokio::{
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
+    app_hub::install_panic_handler();
     match run().await {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(error) => {
-            report_result(io::stderr(), format!("envalley-hub: {error:#}"));
+            let _ = report_result(io::stderr(), format!("envalley-hub: {error:#}"));
             ExitCode::FAILURE
         }
     }
@@ -35,48 +32,65 @@ async fn main() -> ExitCode {
 fn write_in_background(
     mut output: impl Write + Send + 'static,
     line: String,
-) -> io::Result<mpsc::Receiver<()>> {
+) -> io::Result<mpsc::Receiver<io::Result<()>>> {
     let (sent, done) = mpsc::channel();
     thread::Builder::new().spawn(move || {
-        let _ = writeln!(output, "{line}");
-        let _ = sent.send(());
+        let result = writeln!(output, "{line}").and_then(|_| output.flush());
+        let _ = sent.send(result);
     })?;
     Ok(done)
 }
 
-fn report_result(output: impl Write + Send + 'static, line: String) {
-    if let Ok(done) = write_in_background(output, line) {
-        let _ = done.recv_timeout(Duration::from_millis(250));
-    }
+fn report_result(output: impl Write + Send + 'static, line: String) -> Result<()> {
+    write_in_background(output, line)?.recv_timeout(Duration::from_millis(250))??;
+    Ok(())
 }
 
-async fn run() -> Result<()> {
-    let mut args = env::args_os().skip(1);
-    let usage = "Usage: envalley-hub <init|serve> DIR";
-    let action = args.next().context(usage)?;
-    let dir = args.next().filter(|s| !s.is_empty()).context(usage)?;
-    if args.next().is_some() {
-        bail!(usage);
-    }
-    let dir = Path::new(&dir);
-    match action.to_str() {
-        Some("init") => {
-            Store::init(dir).with_context(|| format!("Cannot initialize {}", dir.display()))?;
-            report_result(io::stdout(), format!("Initialized {}", dir.display()));
-            Ok(())
+async fn run() -> Result<ExitCode> {
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    let usage =
+        "Usage: envalley-hub <init|serve|inspect> DIR or envalley-hub reset-password DIR LOGIN";
+    let action = args.first().and_then(|v| v.to_str()).context(usage)?;
+    let dir = Path::new(args.get(1).filter(|s| !s.is_empty()).context(usage)?);
+    let path = dir.display();
+    match (action, args.len()) {
+        ("init", 2) => {
+            let (login, password) = input::init().await?;
+            Store::init(dir, &login, &password)?;
+            let _ = report_result(
+                io::stdout(),
+                format!("Initialized {path}. Run envalley-hub serve DIR to start the Hub."),
+            );
         }
-        Some("serve") => {
+        ("inspect", 2) => {
+            let (ok, text) = Store::inspect(dir).context("Cannot inspect the installation")?;
+            report_result(io::stdout(), text)
+                .context("Cannot write the complete inspection report")?;
+            if !ok {
+                return Ok(ExitCode::from(2));
+            }
+        }
+        ("reset-password", 3) => {
+            let login = args[2].to_str().filter(|v| !v.is_empty()).context(usage)?;
+            let password = input::reset().await?;
+            Store::reset_password(dir, login, &password).context(
+                "Cannot reset password. Preserve the installation directory and run inspect before retrying",
+            )?;
+            let _ = report_result(
+                io::stdout(),
+                "Password reset. Review access with inspect before starting the Hub.".into(),
+            );
+        }
+        ("serve", 2) => {
             let addr = listen_address()?;
-            let (store, status) = Store::open(dir).with_context(|| {
-                format!(
-                    "Cannot open store at {}. Check the directory and permissions",
-                    dir.display()
-                )
+            let store = Store::open(dir).with_context(|| {
+                format!("Cannot open store at {path}. Check the directory and permissions, then run inspect")
             })?;
-            serve(addr, router(status), store).await
+            start(addr, store).await?;
         }
         _ => bail!(usage),
     }
+    Ok(ExitCode::SUCCESS)
 }
 
 fn listen_address() -> Result<SocketAddr> {
@@ -98,28 +112,46 @@ fn listen_address() -> Result<SocketAddr> {
     Ok(SocketAddr::new(host, port))
 }
 
-async fn serve(addr: SocketAddr, routes: Router, store: Store) -> Result<()> {
+async fn start(addr: SocketAddr, store: Store) -> Result<()> {
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut terminate = signal(SignalKind::terminate())?;
+    let configured = match env::var("ENVALLEY_PUBLIC_ORIGIN") {
+        Ok(value) => Some(value),
+        Err(VarError::NotPresent)
+            if addr.ip() == Ipv4Addr::LOCALHOST || addr.ip() == std::net::Ipv6Addr::LOCALHOST =>
+        {
+            None
+        }
+        _ => bail!("Set ENVALLEY_PUBLIC_ORIGIN for the public address"),
+    };
     let listener = TcpListener::bind(addr)
         .await
         .with_context(|| format!("Cannot bind {addr}. Check HOST and PORT"))?;
     let address = listener.local_addr()?;
-    write_in_background(io::stdout(), format!("Listening on http://{address}"))
-        .context("Cannot start listener notification")?;
-    axum::serve(listener, routes)
-        .with_graceful_shutdown(async move {
+    let origin = configured.unwrap_or_else(|| match address.port() {
+        80 => "http://localhost".into(),
+        port => format!("http://localhost:{port}"),
+    });
+    let hub = Hub::start(store, &origin)?;
+    let routes = router(&hub);
+    serve(
+        listener,
+        routes,
+        hub,
+        async move {
             tokio::select! {
                 _ = interrupt.recv() => {},
                 _ = terminate.recv() => {},
             }
-            #[cfg(test)]
-            println!("Shutting down");
-        })
-        .await?;
-    store.close()
+        },
+        move || {
+            write_in_background(
+                io::stdout(),
+                format!("Listening on http://{address}\nOpen {origin}/"),
+            )
+            .context("Cannot start listener notification")
+            .map(|_| ())
+        },
+    )
+    .await
 }
-
-#[cfg(test)]
-#[path = "../tests/support/mod.rs"]
-mod support;

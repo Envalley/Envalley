@@ -1,6 +1,15 @@
 services:
   hub:
-    command: ["cargo", "run", "--locked", "--offline", "--", "serve", "/var/lib/envalley"]
+    command:
+      - sh
+      - -ec
+      - |
+        if [ ! -f /var/lib/envalley/web-origin ] || ! IFS= read -r origin < /var/lib/envalley/web-origin || [ -z "$$origin" ]; then
+          echo "Write http://localhost:<web-port> (from make info) with a trailing newline to .local-data/web-origin; see README Daily development" >&2
+          exit 1
+        fi
+        export ENVALLEY_PUBLIC_ORIGIN="$$origin"
+        exec cargo run --locked --offline -- serve /var/lib/envalley
     volumes:
       - type: bind
         source: ${DEVKIT_PROJECT_ROOT:?}/.local-data

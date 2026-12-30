@@ -12,6 +12,14 @@ logger.warnOnce = (message, options) => {
   }
   warnOnce(message, options);
 };
+const logError = logger.error;
+logger.error = (message, options) => {
+  if (message.includes('http proxy error')) {
+    logError('API proxy error: Hub is unavailable', options);
+    return;
+  }
+  logError(message, options);
+};
 
 export default defineConfig({
   // Only Vite-processed resources may receive immutable cache headers.
@@ -27,6 +35,8 @@ export default defineConfig({
     port: 5173,
     strictPort: true,
     cors: false,
-    ...(env.DEVKIT_API_TARGET ? { proxy: { '/api': env.DEVKIT_API_TARGET } } : {}),
+    ...(env.DEVKIT_API_TARGET
+      ? { proxy: { '/api': { target: env.DEVKIT_API_TARGET, changeOrigin: false, ws: false } } }
+      : {}),
   },
 });

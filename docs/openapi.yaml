@@ -1,0 +1,1399 @@
+openapi: 3.1.1
+info:
+  title: Envalley Hub
+  version: 0.1.0
+  license:
+    name: MIT
+    identifier: MIT
+  description: |
+    Use the Hub's configured Web origin for API calls. Except for public status,
+    Host must match its authority. If present, Origin must match exactly.
+    Writes require Origin and X-Envalley-Request, each exactly once. The Hub
+    offers no cross-origin access. Use HTTPS for network access.
+
+    Sign in to obtain a session cookie and a CSRF token. Send both on every
+    private request, including reads, except that GET and HEAD /session need
+    only the cookie. On stale_session, discard the old view and fetch the
+    current session before taking a new action. Alternatively, a personal
+    or automation bearer token allows only GET and HEAD on /me, /spaces
+    and /spaces/{spaceId}. Send it alone in Authorization. Combining it with
+    this installation's session cookie gives 400 ambiguous_credentials.
+
+    POST and PUT require a JSON object. Send GET, HEAD and DELETE without a
+    body. Except on /status, a body over 16384 bytes gives 413 payload_too_large
+    even on methods that require an empty body. Unexpected bodies, read errors,
+    body timeouts, duplicate fields and unknown fields give 400 invalid_request.
+
+    All API responses carry `Cache-Control: no-store`. HEAD checks the same
+    permissions and returns the same headers as GET without a body, including
+    on failure. Unknown paths give 404 not_found. Unsupported methods give
+    405 method_not_allowed with Allow listing the methods on that path.
+
+    After losing a revocation response, check the relevant list for the
+    original grant ID before acting again. Issued secrets cannot be retrieved.
+    If lost, identify the grant in the list, revoke it and issue a new one.
+    A successful revocation stops new access and local transfers under that
+    grant. It cannot retract bytes already sent or confirm that a remote
+    process has stopped.
+servers:
+  - url: /api
+tags:
+  - name: Hub
+    description: Public installation and process identifiers.
+  - name: Sessions
+    description: Local sign-in, session lifetime and invited registration.
+  - name: Spaces
+    description: Identity and spaces accessible with the presented credential.
+  - name: Account
+    description: A signed-in person's own password, personal tokens and SSH keys.
+  - name: Administration
+    description: |
+      Only the installation administrator's Web session can manage shared
+      spaces, including spaces they have left. Using a shared space requires
+      its own membership or automation grant. Personal spaces are private.
+paths:
+  /status:
+    get:
+      tags: [Hub]
+      operationId: getStatus
+      summary: Identify the store and running Hub
+      security: []
+      responses:
+        '200':
+          description: The store ID survives restarts. The run ID changes on each start.
+          headers:
+            Cache-Control: { $ref: '#/components/headers/NoStore' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Status' }
+    head:
+      tags: [Hub]
+      operationId: headStatus
+      summary: Check access to the public status
+      security: []
+      responses:
+        '200': { $ref: '#/components/responses/Head' }
+  /session:
+    get:
+      tags: [Sessions]
+      operationId: getSession
+      summary: Read the current session and its CSRF token
+      security:
+        - Session: []
+      responses:
+        '200':
+          description: Current session with its effective expiry. Reading it never renews the session.
+          headers:
+            Date: { $ref: '#/components/headers/SessionDate' }
+            Cache-Control: { $ref: '#/components/headers/NoStore' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SessionSnapshot' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/SessionRequired' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '413': { $ref: '#/components/responses/TooLarge' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+    head:
+      tags: [Sessions]
+      operationId: headSession
+      summary: Check access to the current session
+      security:
+        - Session: []
+      responses:
+        '200':
+          description: Active session.
+          headers:
+            Date: { $ref: '#/components/headers/SessionDate' }
+            Cache-Control: { $ref: '#/components/headers/NoStore' }
+        '400': { $ref: '#/components/responses/HeadError' }
+        '401': { $ref: '#/components/responses/HeadSessionRequired' }
+        '403': { $ref: '#/components/responses/HeadError' }
+        '413': { $ref: '#/components/responses/HeadError' }
+        '503': { $ref: '#/components/responses/HeadError' }
+    post:
+      tags: [Sessions]
+      operationId: signIn
+      summary: Sign in with a local account
+      description: |
+        Sign out of any active session first or receive 409 session_active.
+        For input in the documented format, an unknown login and an
+        incorrect password both give 401 invalid_credentials. Sessions
+        last up to 12 hours without renewal and end when the Hub restarts.
+      security: []
+      parameters:
+        - { $ref: '#/components/parameters/Origin' }
+        - { $ref: '#/components/parameters/WebRequest' }
+        - { $ref: '#/components/parameters/ExpectedStore' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SignIn' }
+      responses:
+        '200':
+          description: Signed in. Keep the CSRF token in page memory only.
+          headers:
+            Date: { $ref: '#/components/headers/SessionDate' }
+            Cache-Control: { $ref: '#/components/headers/NoStore' }
+            Set-Cookie: { $ref: '#/components/headers/SessionCookie' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SessionSnapshot' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/SessionRequired' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '413': { $ref: '#/components/responses/TooLarge' }
+        '415': { $ref: '#/components/responses/NotJson' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+    delete:
+      tags: [Sessions]
+      operationId: signOut
+      summary: End this session and its managed channels
+      description: |
+        Send the current CSRF token directly. Sign-out does not require
+        a prior read. Other sessions and personal tokens remain valid.
+      security:
+        - Session: []
+          CSRF: []
+      parameters:
+        - { $ref: '#/components/parameters/Origin' }
+        - { $ref: '#/components/parameters/WebRequest' }
+      responses:
+        '204':
+          description: The Hub ended the session and cleared its cookie.
+          headers:
+            Cache-Control: { $ref: '#/components/headers/NoStore' }
+            Set-Cookie: { $ref: '#/components/headers/ClearCookie' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/SessionRequired' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '413': { $ref: '#/components/responses/TooLarge' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /invitations/accept:
+    post:
+      tags: [Sessions]
+      operationId: acceptInvitation
+      summary: Create an account from a single-use invitation
+      description: |
+        Sign out first or receive 409 session_active. Submit the invitation
+        token from the URL fragment with a new password. Invalid, used,
+        cancelled and expired invitations give 400 invalid_invitation.
+        Omit Authorization. With no cookie, an invalid or revoked bearer
+        token gives 401 unauthenticated and a valid one gives 403 forbidden.
+        Neither response consumes the invitation. A rejected password also
+        leaves it available.
+      security: []
+      parameters:
+        - { $ref: '#/components/parameters/Origin' }
+        - { $ref: '#/components/parameters/WebRequest' }
+        - { $ref: '#/components/parameters/ExpectedStore' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AcceptInvitation' }
+      responses:
+        '201':
+          description: Account created with personal and shared access. Sign in separately.
+          headers:
+            Cache-Control: { $ref: '#/components/headers/NoStore' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AcceptedInvitation' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/SessionRequired' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '413': { $ref: '#/components/responses/TooLarge' }
+        '415': { $ref: '#/components/responses/NotJson' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /me:
+    get:
+      tags: [Spaces]
+      operationId: getActor
+      summary: Identify the current person or automation
+      security:
+        - Session: []
+          CSRF: []
+        - Bearer: []
+      responses:
+        '200':
+          description: A personal token identifies the same person as their session.
+          headers:
+            Cache-Control: { $ref: '#/components/headers/NoStore' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Actor' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/BearerRequired' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '413': { $ref: '#/components/responses/TooLarge' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+    head:
+      tags: [Spaces]
+      operationId: headActor
+      summary: Check access to the current actor
+      security:
+        - Session: []
+          CSRF: []
+        - Bearer: []
+      responses:
+        '200': { $ref: '#/components/responses/Head' }
+        '400': { $ref: '#/components/responses/HeadError' }
+        '401': { $ref: '#/components/responses/HeadBearerRequired' }
+        '403': { $ref: '#/components/responses/HeadError' }
+        '413': { $ref: '#/components/responses/HeadError' }
+        '503': { $ref: '#/components/responses/HeadError' }
+  /spaces:
+    get:
+      tags: [Spaces]
+      operationId: listSpaces
+      summary: List the spaces this credential can use
+      description: |
+        Sessions see the personal space first, then shared spaces sorted
+        by name and ID. Each entry includes the current membership ID.
+        A bearer token sees only its own space without a membership ID.
+      security:
+        - Session: []
+          CSRF: []
+        - Bearer: []
+      responses:
+        '200':
+          description: Accessible spaces.
+          headers:
+            Cache-Control: { $ref: '#/components/headers/NoStore' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SpaceList' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/BearerRequired' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '413': { $ref: '#/components/responses/TooLarge' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+    head:
+      tags: [Spaces]
+      operationId: headSpaces
+      summary: Check access to the space list
+      security:
+        - Session: []
+          CSRF: []
+        - Bearer: []
+      responses:
+        '200': { $ref: '#/components/responses/Head' }
+        '400': { $ref: '#/components/responses/HeadError' }
+        '401': { $ref: '#/components/responses/HeadBearerRequired' }
+        '403': { $ref: '#/components/responses/HeadError' }
+        '413': { $ref: '#/components/responses/HeadError' }
+        '503': { $ref: '#/components/responses/HeadError' }
+  /spaces/{spaceId}:
+    parameters:
+      - { $ref: '#/components/parameters/SpaceId' }
+    get:
+      tags: [Spaces]
+      operationId: getSpace
+      summary: Read one space with the current grant
+      description: |
+        Even an administrator needs a current grant for this space.
+        Only a Web session receives a membership ID.
+      security:
+        - Session: []
+          CSRF: []
+        - Bearer: []
+      responses:
+        '200':
+          description: The requested space.
+          headers:
+            Cache-Control: { $ref: '#/components/headers/NoStore' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AccessibleSpace' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/BearerRequired' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '413': { $ref: '#/components/responses/TooLarge' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+    head:
+      tags: [Spaces]
+      operationId: headSpace
+      summary: Check access to one space
+      security:
+        - Session: []
+          CSRF: []
+        - Bearer: []
+      responses:
+        '200': { $ref: '#/components/responses/Head' }
+        '400': { $ref: '#/components/responses/HeadError' }
+        '401': { $ref: '#/components/responses/HeadBearerRequired' }
+        '403': { $ref: '#/components/responses/HeadError' }
+        '404': { $ref: '#/components/responses/HeadError' }
+        '413': { $ref: '#/components/responses/HeadError' }
+        '503': { $ref: '#/components/responses/HeadError' }
+  /me/password:
+    put:
+      tags: [Account]
+      operationId: changePassword
+      summary: Replace the password and end all sessions for this account
+      description: |
+        An incorrect current password gives 403 invalid_password.
+        Personal tokens and SSH registrations remain active. If the
+        response is lost, check by signing in with the intended password
+        after signing out of any surviving session.
+      security:
+        - Session: []
+          CSRF: []
+      parameters:
+        - { $ref: '#/components/parameters/Origin' }
+        - { $ref: '#/components/parameters/WebRequest' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ChangePassword' }
+      responses:
+        '204':
+          description: All Web sessions for this account have ended. Sign in again.
+          headers:
+            Cache-Control: { $ref: '#/components/headers/NoStore' }
+            Set-Cookie: { $ref: '#/components/headers/ClearCookie' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/SessionRequired' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '413': { $ref: '#/components/responses/TooLarge' }
+        '415': { $ref: '#/components/responses/NotJson' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /me/tokens:
+    get:
+      tags: [Account]
+      operationId: listPersonalTokens
+      summary: List your active personal tokens across spaces
+      security:
+        - Session: []
+          CSRF: []
+      responses:
+        '200':
+          description: Token metadata sorted by ID.
+          headers:
+            Cache-Control: { $ref: '#/components/headers/NoStore' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PersonalTokenList' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/SessionRequired' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '413': { $ref: '#/components/responses/TooLarge' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+    head:
+      tags: [Account]
+      operationId: headPersonalTokens
+      summary: Check access to your personal token list
+      security:
+        - Session: []
+          CSRF: []
+      responses:
+        '200': { $ref: '#/components/responses/Head' }
+        '400': { $ref: '#/components/responses/HeadError' }
+        '401': { $ref: '#/components/responses/HeadSessionRequired' }
+        '403': { $ref: '#/components/responses/HeadError' }
+        '413': { $ref: '#/components/responses/HeadError' }
+        '503': { $ref: '#/components/responses/HeadError' }
+    post:
+      tags: [Account]
+      operationId: issuePersonalToken
+      summary: Issue a token for one current membership
+      description: |
+        Use the membershipId returned by GET /spaces/{spaceId}. A malformed
+        spaceId or membershipId gives 400 invalid_request. A well-formed
+        pair without a matching active membership gives 404 not_found.
+        Leaving the space invalidates the token, even after rejoining.
+        Each active token name must be unique for this person in this space.
+      security:
+        - Session: []
+          CSRF: []
+      parameters:
+        - { $ref: '#/components/parameters/Origin' }
+        - { $ref: '#/components/parameters/WebRequest' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/IssuePersonalToken' }
+      responses:
+        '201':
+          description: Personal token with its only disclosure of the secret.
+          headers:
+            Cache-Control: { $ref: '#/components/headers/NoStore' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/IssuedPersonalToken' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/SessionRequired' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '413': { $ref: '#/components/responses/TooLarge' }
+        '415': { $ref: '#/components/responses/NotJson' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /me/tokens/{id}:
+    parameters:
+      - { $ref: '#/components/parameters/TokenId' }
+    delete:
+      tags: [Account]
+      operationId: revokePersonalToken
+      summary: Revoke one of your personal tokens
+      security:
+        - Session: []
+          CSRF: []
+      parameters:
+        - { $ref: '#/components/parameters/Origin' }
+        - { $ref: '#/components/parameters/WebRequest' }
+      responses:
+        '204': { $ref: '#/components/responses/Revoked' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/SessionRequired' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '413': { $ref: '#/components/responses/TooLarge' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /me/ssh-keys:
+    get:
+      tags: [Account]
+      operationId: listSshKeys
+      summary: List your active SSH key registrations
+      security:
+        - Session: []
+          CSRF: []
+      responses:
+        '200':
+          description: Key fingerprints and registration IDs sorted by ID.
+          headers:
+            Cache-Control: { $ref: '#/components/headers/NoStore' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SshKeyList' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/SessionRequired' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '413': { $ref: '#/components/responses/TooLarge' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+    head:
+      tags: [Account]
+      operationId: headSshKeys
+      summary: Check access to your SSH key list
+      security:
+        - Session: []
+          CSRF: []
+      responses:
+        '200': { $ref: '#/components/responses/Head' }
+        '400': { $ref: '#/components/responses/HeadError' }
+        '401': { $ref: '#/components/responses/HeadSessionRequired' }
+        '403': { $ref: '#/components/responses/HeadError' }
+        '413': { $ref: '#/components/responses/HeadError' }
+        '503': { $ref: '#/components/responses/HeadError' }
+    post:
+      tags: [Account]
+      operationId: registerSshKey
+      summary: Register an OpenSSH public key for your account
+      description: |
+        A key can have only one active registration. A duplicate,
+        including one with a different comment, gives 409 key_unavailable.
+        Registration alone is not proof of possession.
+      security:
+        - Session: []
+          CSRF: []
+      parameters:
+        - { $ref: '#/components/parameters/Origin' }
+        - { $ref: '#/components/parameters/WebRequest' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RegisterSshKey' }
+      responses:
+        '201':
+          description: Registered key. The Hub discards any comment.
+          headers:
+            Cache-Control: { $ref: '#/components/headers/NoStore' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SshKey' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/SessionRequired' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '413': { $ref: '#/components/responses/TooLarge' }
+        '415': { $ref: '#/components/responses/NotJson' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /me/ssh-keys/{id}:
+    parameters:
+      - { $ref: '#/components/parameters/KeyId' }
+    delete:
+      tags: [Account]
+      operationId: removeSshKey
+      summary: Remove one SSH key registration across all your spaces
+      security:
+        - Session: []
+          CSRF: []
+      parameters:
+        - { $ref: '#/components/parameters/Origin' }
+        - { $ref: '#/components/parameters/WebRequest' }
+      responses:
+        '204': { $ref: '#/components/responses/Revoked' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/SessionRequired' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '413': { $ref: '#/components/responses/TooLarge' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /admin/spaces:
+    get:
+      tags: [Administration]
+      operationId: listSharedSpaces
+      summary: List all shared spaces for administration
+      security:
+        - Session: [admin]
+          CSRF: []
+      responses:
+        '200':
+          description: All shared spaces, including empty ones.
+          headers:
+            Cache-Control: { $ref: '#/components/headers/NoStore' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SharedSpaceList' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/SessionRequired' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '413': { $ref: '#/components/responses/TooLarge' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+    head:
+      tags: [Administration]
+      operationId: headSharedSpaces
+      summary: Check access to the administration list
+      security:
+        - Session: [admin]
+          CSRF: []
+      responses:
+        '200': { $ref: '#/components/responses/Head' }
+        '400': { $ref: '#/components/responses/HeadError' }
+        '401': { $ref: '#/components/responses/HeadSessionRequired' }
+        '403': { $ref: '#/components/responses/HeadError' }
+        '413': { $ref: '#/components/responses/HeadError' }
+        '503': { $ref: '#/components/responses/HeadError' }
+    post:
+      tags: [Administration]
+      operationId: createSpace
+      summary: Create a shared space and join it as a member
+      description: |
+        Shared space names must be unique after trimming. The initial
+        access revision is 1.
+      security:
+        - Session: [admin]
+          CSRF: []
+      parameters:
+        - { $ref: '#/components/parameters/Origin' }
+        - { $ref: '#/components/parameters/WebRequest' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateSpace' }
+      responses:
+        '201':
+          description: Created shared space.
+          headers:
+            Cache-Control: { $ref: '#/components/headers/NoStore' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SharedSpace' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/SessionRequired' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '413': { $ref: '#/components/responses/TooLarge' }
+        '415': { $ref: '#/components/responses/NotJson' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /admin/spaces/{spaceId}/access:
+    parameters:
+      - { $ref: '#/components/parameters/SpaceId' }
+    get:
+      tags: [Administration]
+      operationId: getSpaceAccess
+      summary: Read active grants and the current access revision
+      description: |
+        Use the latest revision to add a member, invite a new person
+        or create an automation. A change to this roster can cause
+        409 stale_access. Read the roster again before a new action.
+        Revocations always address a specific grant by ID.
+      security:
+        - Session: [admin]
+          CSRF: []
+      responses:
+        '200':
+          description: Members, outstanding invitations and active automations.
+          headers:
+            Cache-Control: { $ref: '#/components/headers/NoStore' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SpaceAccess' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/SessionRequired' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '413': { $ref: '#/components/responses/TooLarge' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+    head:
+      tags: [Administration]
+      operationId: headSpaceAccess
+      summary: Check access to the shared space roster
+      security:
+        - Session: [admin]
+          CSRF: []
+      responses:
+        '200': { $ref: '#/components/responses/Head' }
+        '400': { $ref: '#/components/responses/HeadError' }
+        '401': { $ref: '#/components/responses/HeadSessionRequired' }
+        '403': { $ref: '#/components/responses/HeadError' }
+        '404': { $ref: '#/components/responses/HeadError' }
+        '413': { $ref: '#/components/responses/HeadError' }
+        '503': { $ref: '#/components/responses/HeadError' }
+  /admin/spaces/{spaceId}/members:
+    parameters:
+      - { $ref: '#/components/parameters/SpaceId' }
+    post:
+      tags: [Administration]
+      operationId: addMember
+      summary: Add an existing account to this shared space
+      description: |
+        An unknown login gives 404 not_found. An existing membership
+        gives 409 already_member. Rejoining creates a fresh membership.
+      security:
+        - Session: [admin]
+          CSRF: []
+      parameters:
+        - { $ref: '#/components/parameters/Origin' }
+        - { $ref: '#/components/parameters/WebRequest' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AccessByLogin' }
+      responses:
+        '201':
+          description: New membership.
+          headers:
+            Cache-Control: { $ref: '#/components/headers/NoStore' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Member' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/SessionRequired' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '413': { $ref: '#/components/responses/TooLarge' }
+        '415': { $ref: '#/components/responses/NotJson' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /admin/spaces/{spaceId}/members/{membershipId}:
+    parameters:
+      - { $ref: '#/components/parameters/SpaceId' }
+      - { $ref: '#/components/parameters/MembershipId' }
+    delete:
+      tags: [Administration]
+      operationId: removeMember
+      summary: Remove a membership and revoke all its personal tokens
+      description: |
+        Removing the last member leaves the shared space available for
+        administration. Members retain their own accounts, SSH keys and
+        access in other spaces. Automations remain independent.
+      security:
+        - Session: [admin]
+          CSRF: []
+      parameters:
+        - { $ref: '#/components/parameters/Origin' }
+        - { $ref: '#/components/parameters/WebRequest' }
+      responses:
+        '204': { $ref: '#/components/responses/Revoked' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/SessionRequired' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '413': { $ref: '#/components/responses/TooLarge' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /admin/spaces/{spaceId}/invitations:
+    parameters:
+      - { $ref: '#/components/parameters/SpaceId' }
+    post:
+      tags: [Administration]
+      operationId: inviteMember
+      summary: Reserve a new login and issue a single-use invitation
+      description: |
+        The link expires in 24 hours. Anyone with the link can claim
+        the reserved login, so share it privately. Use a reachable HTTPS
+        origin for a different device. An existing account gives 409
+        account_exists. An outstanding reservation anywhere on this Hub
+        gives 409 login_reserved.
+      security:
+        - Session: [admin]
+          CSRF: []
+      parameters:
+        - { $ref: '#/components/parameters/Origin' }
+        - { $ref: '#/components/parameters/WebRequest' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AccessByLogin' }
+      responses:
+        '201':
+          description: Invitation with its only disclosure of the link.
+          headers:
+            Cache-Control: { $ref: '#/components/headers/NoStore' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/IssuedInvitation' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/SessionRequired' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '413': { $ref: '#/components/responses/TooLarge' }
+        '415': { $ref: '#/components/responses/NotJson' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /admin/spaces/{spaceId}/invitations/{id}:
+    parameters:
+      - { $ref: '#/components/parameters/SpaceId' }
+      - { $ref: '#/components/parameters/InvitationId' }
+    delete:
+      tags: [Administration]
+      operationId: cancelInvitation
+      summary: Cancel an outstanding invitation and free its login
+      description: |
+        A consumed invitation cannot be cancelled. Check the current
+        roster to see whether the account joined.
+      security:
+        - Session: [admin]
+          CSRF: []
+      parameters:
+        - { $ref: '#/components/parameters/Origin' }
+        - { $ref: '#/components/parameters/WebRequest' }
+      responses:
+        '204': { $ref: '#/components/responses/Revoked' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/SessionRequired' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '413': { $ref: '#/components/responses/TooLarge' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /admin/spaces/{spaceId}/automations:
+    parameters:
+      - { $ref: '#/components/parameters/SpaceId' }
+    post:
+      tags: [Administration]
+      operationId: createAutomation
+      summary: Create a separate identity and token in this shared space
+      description: |
+        Each active automation name must be unique in the shared space.
+        The automation stays active if its creator leaves.
+      security:
+        - Session: [admin]
+          CSRF: []
+      parameters:
+        - { $ref: '#/components/parameters/Origin' }
+        - { $ref: '#/components/parameters/WebRequest' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateAutomation' }
+      responses:
+        '201':
+          description: Automation with its only disclosure of the secret.
+          headers:
+            Cache-Control: { $ref: '#/components/headers/NoStore' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/IssuedAutomation' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/SessionRequired' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '413': { $ref: '#/components/responses/TooLarge' }
+        '415': { $ref: '#/components/responses/NotJson' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /admin/spaces/{spaceId}/automations/{actorId}:
+    parameters:
+      - { $ref: '#/components/parameters/SpaceId' }
+      - { $ref: '#/components/parameters/AutomationActorId' }
+    delete:
+      tags: [Administration]
+      operationId: revokeAutomation
+      summary: Revoke an automation and its token by actor ID
+      security:
+        - Session: [admin]
+          CSRF: []
+      parameters:
+        - { $ref: '#/components/parameters/Origin' }
+        - { $ref: '#/components/parameters/WebRequest' }
+      responses:
+        '204': { $ref: '#/components/responses/Revoked' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/SessionRequired' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '413': { $ref: '#/components/responses/TooLarge' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+components:
+  securitySchemes:
+    Session:
+      type: apiKey
+      in: cookie
+      name: __Host-envalley-{storeId}
+      description: |
+        Substitute the storeId from GET /status in the cookie name, for
+        example `__Host-envalley-0123456789abcdef0123456789abcdef`.
+        The browser receives the cookie from POST /session. The admin
+        role requires isAdmin to be true in the session snapshot.
+    CSRF:
+      type: apiKey
+      in: header
+      name: X-CSRF-Token
+      description: Exactly one csrfToken from the current session snapshot.
+    Bearer:
+      type: http
+      scheme: bearer
+      description: Personal or automation token for a single space.
+  parameters:
+    Origin:
+      name: Origin
+      in: header
+      required: true
+      description: Exact public origin with scheme, host and any non-default port.
+      schema: { type: string, format: uri }
+      example: https://hub.example.org
+    WebRequest:
+      name: X-Envalley-Request
+      in: header
+      required: true
+      description: Required even on sign-in and invitation acceptance.
+      schema: { type: string, const: '1' }
+    ExpectedStore:
+      name: X-Envalley-Store
+      in: header
+      required: true
+      description: |
+        Send the storeId observed via GET /status when preparing the form.
+        If missing, repeated or different from this installation, the Hub
+        returns 403 forbidden before processing the body.
+      schema: { $ref: '#/components/schemas/Id' }
+    SpaceId:
+      name: spaceId
+      in: path
+      required: true
+      description: Space ID. Administration paths accept only shared spaces.
+      schema: { $ref: '#/components/schemas/Id' }
+    MembershipId:
+      name: membershipId
+      in: path
+      required: true
+      description: The exact membership to end, including when removing yourself.
+      schema: { $ref: '#/components/schemas/Id' }
+    TokenId:
+      name: id
+      in: path
+      required: true
+      description: ID from the personal token list.
+      schema: { $ref: '#/components/schemas/Id' }
+    KeyId:
+      name: id
+      in: path
+      required: true
+      description: Registration ID from the SSH key list.
+      schema: { $ref: '#/components/schemas/Id' }
+    InvitationId:
+      name: id
+      in: path
+      required: true
+      description: ID of an outstanding invitation in this shared space.
+      schema: { $ref: '#/components/schemas/Id' }
+    AutomationActorId:
+      name: actorId
+      in: path
+      required: true
+      description: The actorId of the automation in this shared space.
+      schema: { $ref: '#/components/schemas/Id' }
+  headers:
+    SessionDate:
+      required: true
+      description: |
+        HTTP time used to compute the session snapshot. The difference
+        between expiresAt and Date reflects the earlier of the UTC deadline
+        and 12 hours of elapsed time, rounded to the second.
+      schema: { type: string }
+    NoStore:
+      required: true
+      schema: { type: string, const: no-store }
+    SessionCookie:
+      required: true
+      description: |
+        The store-specific session cookie has Path=/, Secure, HttpOnly,
+        SameSite=Lax and no Domain. Max-Age is at most 12 hours.
+      schema: { type: string }
+    ClearCookie:
+      required: true
+      description: The same session cookie attributes with Max-Age=0.
+      schema: { type: string }
+    SessionChallenge:
+      required: true
+      description: Sign in with POST /session to obtain a session cookie.
+      schema: { type: string, const: 'Session realm="Envalley"' }
+    BearerChallenge:
+      required: true
+      schema: { type: string, const: Bearer }
+    RetryAfter:
+      required: true
+      description: Seconds to wait before trying again.
+      schema: { type: integer, minimum: 1 }
+  responses:
+    Head:
+      description: The corresponding GET is authorized. No body.
+      headers:
+        Cache-Control: { $ref: '#/components/headers/NoStore' }
+    HeadError:
+      description: The same rejection as GET, without a body.
+      headers:
+        Cache-Control: { $ref: '#/components/headers/NoStore' }
+    HeadSessionRequired:
+      description: No valid Web session.
+      headers:
+        Cache-Control: { $ref: '#/components/headers/NoStore' }
+        WWW-Authenticate: { $ref: '#/components/headers/SessionChallenge' }
+    HeadBearerRequired:
+      description: No valid credential.
+      headers:
+        Cache-Control: { $ref: '#/components/headers/NoStore' }
+        WWW-Authenticate: { $ref: '#/components/headers/BearerChallenge' }
+    Revoked:
+      description: This grant is no longer active.
+      headers:
+        Cache-Control: { $ref: '#/components/headers/NoStore' }
+    BadRequest:
+      description: |
+        Malformed input gives invalid_request. Ambiguous credentials give
+        ambiguous_credentials. An unusable invitation gives invalid_invitation.
+      headers:
+        Cache-Control: { $ref: '#/components/headers/NoStore' }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    SessionRequired:
+      description: |
+        Missing required session or invalid credential (unauthenticated).
+        Incorrect sign-in details give invalid_credentials.
+      headers:
+        Cache-Control: { $ref: '#/components/headers/NoStore' }
+        WWW-Authenticate: { $ref: '#/components/headers/SessionChallenge' }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    BearerRequired:
+      description: Missing, invalid or revoked credential (unauthenticated).
+      headers:
+        Cache-Control: { $ref: '#/components/headers/NoStore' }
+        WWW-Authenticate: { $ref: '#/components/headers/BearerChallenge' }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    Forbidden:
+      description: |
+        A rejected origin, Web header, credential type or permission gives forbidden.
+        A missing or mismatched CSRF token for a valid session gives
+        stale_session. A wrong current password gives invalid_password.
+      headers:
+        Cache-Control: { $ref: '#/components/headers/NoStore' }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    NotFound:
+      description: Unknown or hidden target, or the IDs do not belong together (not_found).
+      headers:
+        Cache-Control: { $ref: '#/components/headers/NoStore' }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    Conflict:
+      description: |
+        A duplicate name gives conflict and an active session on a guest write
+        gives session_active. Access changes can give stale_access,
+        already_member, account_exists, login_reserved or key_unavailable.
+        Refresh before acting again.
+      headers:
+        Cache-Control: { $ref: '#/components/headers/NoStore' }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    TooLarge:
+      description: The request body exceeds 16384 bytes (payload_too_large).
+      headers:
+        Cache-Control: { $ref: '#/components/headers/NoStore' }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    NotJson:
+      description: This request requires application/json (unsupported_media_type).
+      headers:
+        Cache-Control: { $ref: '#/components/headers/NoStore' }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    RateLimited:
+      description: |
+        A busy password worker pool or a sliding one-minute limit gives
+        rate_limited. Sign-in allows 10 attempts per login and shares a
+        limit of 60 with invitation acceptance. Password changes allow 10
+        attempts per person.
+      headers:
+        Cache-Control: { $ref: '#/components/headers/NoStore' }
+        Retry-After: { $ref: '#/components/headers/RetryAfter' }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    Unavailable:
+      description: The Hub could not complete the check or confirm a change (unavailable).
+      headers:
+        Cache-Control: { $ref: '#/components/headers/NoStore' }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+  schemas:
+    Id:
+      type: string
+      minLength: 32
+      maxLength: 32
+      pattern: '^[0-9a-f]{32}$'
+      description: An opaque Hub identifier.
+    Timestamp:
+      type: string
+      format: date-time
+      pattern: 'Z$'
+      description: UTC time in RFC 3339 format.
+    Login:
+      type: string
+      pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$'
+      description: The Hub converts ASCII letters to lowercase before lookup.
+    AccountLogin:
+      type: string
+      pattern: '^[a-z0-9][a-z0-9._-]{0,63}$'
+    Password:
+      type: string
+      format: password
+      writeOnly: true
+      pattern: '^[^\u0000\r\n]+(?![\s\S])'
+      description: |
+        Use 15 to 256 Unicode scalar values after NFC normalization.
+        Case and spaces are preserved. A new password cannot match the
+        login ignoring ASCII case or consist of just one repeated character.
+    Secret:
+      type: string
+      pattern: '^[A-Za-z0-9_-]{43}$'
+      description: A secret of 32 random bytes in unpadded base64url.
+    Name:
+      type: string
+      minLength: 1
+      description: After trimming, 1 to 80 characters without control characters.
+    Revision:
+      type: integer
+      minimum: 1
+      maximum: 9007199254740991
+      description: Shared space access revision from the current roster.
+    Error:
+      type: object
+      additionalProperties: false
+      required: [error]
+      properties:
+        error:
+          type: string
+          enum:
+            - invalid_request
+            - ambiguous_credentials
+            - invalid_invitation
+            - unauthenticated
+            - invalid_credentials
+            - forbidden
+            - stale_session
+            - invalid_password
+            - not_found
+            - method_not_allowed
+            - conflict
+            - session_active
+            - stale_access
+            - already_member
+            - account_exists
+            - login_reserved
+            - key_unavailable
+            - payload_too_large
+            - unsupported_media_type
+            - rate_limited
+            - unavailable
+    Status:
+      type: object
+      additionalProperties: false
+      required: [storeId, runId]
+      properties:
+        storeId: { $ref: '#/components/schemas/Id' }
+        runId: { $ref: '#/components/schemas/Id' }
+      examples:
+        - storeId: 0123456789abcdef0123456789abcdef
+          runId: fedcba9876543210fedcba9876543210
+    SignIn:
+      type: object
+      additionalProperties: false
+      required: [login, password]
+      properties:
+        login: { $ref: '#/components/schemas/Login' }
+        password: { $ref: '#/components/schemas/Password' }
+    SessionSnapshot:
+      type: object
+      additionalProperties: false
+      required: [storeId, actorId, login, isAdmin, csrfToken, expiresAt]
+      properties:
+        storeId: { $ref: '#/components/schemas/Id' }
+        actorId: { $ref: '#/components/schemas/Id' }
+        login: { $ref: '#/components/schemas/AccountLogin' }
+        isAdmin: { type: boolean }
+        csrfToken: { $ref: '#/components/schemas/Secret' }
+        expiresAt: { $ref: '#/components/schemas/Timestamp' }
+    AcceptInvitation:
+      type: object
+      additionalProperties: false
+      required: [token, password]
+      properties:
+        token: { $ref: '#/components/schemas/Secret' }
+        password: { $ref: '#/components/schemas/Password' }
+    AcceptedInvitation:
+      type: object
+      additionalProperties: false
+      required: [actorId, login, spaceId]
+      properties:
+        actorId: { $ref: '#/components/schemas/Id' }
+        login: { $ref: '#/components/schemas/AccountLogin' }
+        spaceId: { $ref: '#/components/schemas/Id' }
+    ChangePassword:
+      type: object
+      additionalProperties: false
+      required: [currentPassword, newPassword]
+      properties:
+        currentPassword: { $ref: '#/components/schemas/Password' }
+        newPassword: { $ref: '#/components/schemas/Password' }
+    Actor:
+      type: object
+      additionalProperties: false
+      required: [actorId, kind]
+      properties:
+        actorId: { $ref: '#/components/schemas/Id' }
+        kind: { type: string, enum: [human, automation] }
+    Space:
+      type: object
+      description: Space visible to a bearer token.
+      additionalProperties: false
+      required: [id, kind, name]
+      properties:
+        id: { $ref: '#/components/schemas/Id' }
+        kind: { type: string, enum: [personal, shared] }
+        name: { $ref: '#/components/schemas/Name' }
+    MemberSpace:
+      type: object
+      description: Space visible to a Web session.
+      additionalProperties: false
+      required: [id, kind, name, membershipId]
+      properties:
+        id: { $ref: '#/components/schemas/Id' }
+        kind: { type: string, enum: [personal, shared] }
+        name: { $ref: '#/components/schemas/Name' }
+        membershipId: { $ref: '#/components/schemas/Id' }
+    AccessibleSpace:
+      oneOf:
+        - { $ref: '#/components/schemas/Space' }
+        - { $ref: '#/components/schemas/MemberSpace' }
+    SpaceList:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items:
+          type: array
+          oneOf:
+            - minItems: 1
+              maxItems: 1
+              items: { $ref: '#/components/schemas/Space' }
+            - minItems: 1
+              items: { $ref: '#/components/schemas/MemberSpace' }
+    IssuePersonalToken:
+      type: object
+      additionalProperties: false
+      required: [name, spaceId, membershipId]
+      properties:
+        name: { $ref: '#/components/schemas/Name' }
+        spaceId: { $ref: '#/components/schemas/Id' }
+        membershipId: { $ref: '#/components/schemas/Id' }
+    PersonalToken:
+      type: object
+      additionalProperties: false
+      required: [id, name, spaceId, createdAt]
+      properties:
+        id: { $ref: '#/components/schemas/Id' }
+        name: { $ref: '#/components/schemas/Name' }
+        spaceId: { $ref: '#/components/schemas/Id' }
+        createdAt: { $ref: '#/components/schemas/Timestamp' }
+    IssuedPersonalToken:
+      type: object
+      additionalProperties: false
+      required: [id, name, spaceId, createdAt, token]
+      properties:
+        id: { $ref: '#/components/schemas/Id' }
+        name: { $ref: '#/components/schemas/Name' }
+        spaceId: { $ref: '#/components/schemas/Id' }
+        createdAt: { $ref: '#/components/schemas/Timestamp' }
+        token: { $ref: '#/components/schemas/Secret' }
+    PersonalTokenList:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/PersonalToken' }
+    RegisterSshKey:
+      type: object
+      additionalProperties: false
+      required: [publicKey]
+      properties:
+        publicKey:
+          type: string
+          description: |
+            One OpenSSH ssh-ed25519 public key, optionally followed by
+            a comment. No options, certificates or additional lines.
+    SshKey:
+      type: object
+      additionalProperties: false
+      required: [id, fingerprint, createdAt]
+      properties:
+        id: { $ref: '#/components/schemas/Id' }
+        fingerprint: { type: string, pattern: '^SHA256:[A-Za-z0-9+/]{43}$' }
+        createdAt: { $ref: '#/components/schemas/Timestamp' }
+    SshKeyList:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/SshKey' }
+    CreateSpace:
+      type: object
+      additionalProperties: false
+      required: [name]
+      properties:
+        name: { $ref: '#/components/schemas/Name' }
+    SharedSpace:
+      type: object
+      additionalProperties: false
+      required: [id, kind, name]
+      properties:
+        id: { $ref: '#/components/schemas/Id' }
+        kind: { type: string, const: shared }
+        name: { $ref: '#/components/schemas/Name' }
+    SharedSpaceList:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/SharedSpace' }
+    SpaceAccess:
+      type: object
+      additionalProperties: false
+      required: [revision, members, invitations, automations]
+      properties:
+        revision: { $ref: '#/components/schemas/Revision' }
+        members:
+          type: array
+          items: { $ref: '#/components/schemas/Member' }
+        invitations:
+          type: array
+          items: { $ref: '#/components/schemas/Invitation' }
+        automations:
+          type: array
+          items: { $ref: '#/components/schemas/Automation' }
+    AccessByLogin:
+      type: object
+      additionalProperties: false
+      required: [login, revision]
+      properties:
+        login: { $ref: '#/components/schemas/Login' }
+        revision: { $ref: '#/components/schemas/Revision' }
+    Member:
+      type: object
+      additionalProperties: false
+      required: [membershipId, actorId, login]
+      properties:
+        membershipId: { $ref: '#/components/schemas/Id' }
+        actorId: { $ref: '#/components/schemas/Id' }
+        login: { $ref: '#/components/schemas/AccountLogin' }
+    Invitation:
+      type: object
+      additionalProperties: false
+      required: [id, login, expiresAt]
+      properties:
+        id: { $ref: '#/components/schemas/Id' }
+        login: { $ref: '#/components/schemas/AccountLogin' }
+        expiresAt: { $ref: '#/components/schemas/Timestamp' }
+    IssuedInvitation:
+      type: object
+      additionalProperties: false
+      required: [id, login, expiresAt, inviteUrl]
+      properties:
+        id: { $ref: '#/components/schemas/Id' }
+        login: { $ref: '#/components/schemas/AccountLogin' }
+        expiresAt: { $ref: '#/components/schemas/Timestamp' }
+        inviteUrl:
+          type: string
+          format: uri
+          pattern: '/#invite=[A-Za-z0-9_-]{43}$'
+          description: A secret link on the configured Web origin.
+    CreateAutomation:
+      type: object
+      additionalProperties: false
+      required: [name, revision]
+      properties:
+        name: { $ref: '#/components/schemas/Name' }
+        revision: { $ref: '#/components/schemas/Revision' }
+    Automation:
+      type: object
+      description: actorId identifies the automation. id identifies its token.
+      additionalProperties: false
+      required: [actorId, id, name, spaceId, createdAt]
+      properties:
+        actorId: { $ref: '#/components/schemas/Id' }
+        id: { $ref: '#/components/schemas/Id' }
+        name: { $ref: '#/components/schemas/Name' }
+        spaceId: { $ref: '#/components/schemas/Id' }
+        createdAt: { $ref: '#/components/schemas/Timestamp' }
+    IssuedAutomation:
+      type: object
+      additionalProperties: false
+      required: [actorId, id, name, spaceId, createdAt, token]
+      properties:
+        actorId: { $ref: '#/components/schemas/Id' }
+        id: { $ref: '#/components/schemas/Id' }
+        name: { $ref: '#/components/schemas/Name' }
+        spaceId: { $ref: '#/components/schemas/Id' }
+        createdAt: { $ref: '#/components/schemas/Timestamp' }
+        token: { $ref: '#/components/schemas/Secret' }
