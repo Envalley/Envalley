@@ -1,5 +1,5 @@
 import { field } from './fields.js';
-import { useRef, useState } from 'react';
+import { useRef, useState, type Ref } from 'react';
 import {
   Alert,
   AlertTitle,
@@ -192,11 +192,13 @@ export function SignIn({
   login,
   invited,
   notice,
+  heading,
 }: {
   client: Client;
   login: string;
   invited: boolean;
   notice: Notice | null;
+  heading?: Ref<HTMLHeadingElement>;
 }) {
   return (
     <Card className="entry" size="l">
@@ -206,7 +208,7 @@ export function SignIn({
         </CardMedia>
       </CardSection>
       <CardHeader>
-        <CardTitle as="h1" size="heading-l">
+        <CardTitle ref={heading} tabIndex={-1} as="h1" size="heading-l">
           {invited ? 'Join a shared space' : 'Sign in'}
         </CardTitle>
         <Text color="muted" size="body-s">

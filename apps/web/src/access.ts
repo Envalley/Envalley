@@ -19,7 +19,7 @@ export type Pane =
   | { kind: 'account'; keys: SshKey[]; tokens: Token[] }
   | { kind: 'manage'; teams: Team[]; selected: { team: Team; access: Access } | null }
   | { kind: 'loading' }
-  | { kind: 'missing' };
+  | { kind: 'missing'; available: boolean };
 
 export interface Workspace {
   spaces: Space[];
@@ -65,9 +65,22 @@ export async function load(api: Account, selection: Selection): Promise<Workspac
   const { items: spaces } = await api.read('/spaces', check.spaces);
   switch (selection.kind) {
     case 'account': {
-      const [keys, tokens] = await Promise.allSettled([
-        api.read('/me/ssh-keys', check.keys),
-        api.read('/me/tokens', check.tokens),
+      const keysRead = api.read('/me/ssh-keys', check.keys);
+      const tokensRead = api.read('/me/tokens', check.tokens);
+      const stopOnStale = (pending: Promise<unknown>) =>
+        pending.then(
+          () => new Promise<never>(() => {}),
+          (error: unknown) => {
+            if (stale(error)) {
+              throw error;
+            }
+            return new Promise<never>(() => {});
+          },
+        );
+      const [keys, tokens] = await Promise.race([
+        Promise.allSettled([keysRead, tokensRead]),
+        stopOnStale(keysRead),
+        stopOnStale(tokensRead),
       ]);
       if (keys.status === 'rejected') {
         if (tokens.status === 'fulfilled') {
@@ -94,7 +107,7 @@ export async function load(api: Account, selection: Selection): Promise<Workspac
     case 'space': {
       const id = selection.id ?? spaces.find((item) => item.kind === 'personal')?.id;
       if (!id || !spaces.some((item) => item.id === id)) {
-        return { spaces, pane: { kind: 'missing' } };
+        return { spaces, pane: { kind: 'missing', available: false } };
       }
       try {
         const space = await api.read('/spaces/' + id, check.space);
@@ -108,9 +121,10 @@ export async function load(api: Account, selection: Selection): Promise<Workspac
         };
       } catch (error) {
         if (error instanceof HubError && error.status === 404) {
+          const current = (await api.read('/spaces', check.spaces)).items;
           return {
-            spaces: (await api.read('/spaces', check.spaces)).items,
-            pane: { kind: 'missing' },
+            spaces: current,
+            pane: { kind: 'missing', available: current.some((item) => item.id === id) },
           };
         }
         throw error;

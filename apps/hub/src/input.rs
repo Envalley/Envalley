@@ -8,7 +8,7 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use rustix::{
     fs::{Mode, OFlags, open},
-    termios::{LocalModes, OptionalActions, Termios, tcgetattr, tcsetattr},
+    termios::{InputModes, LocalModes, OptionalActions, Termios, tcgetattr, tcsetattr},
 };
 use tokio::signal::unix::{SignalKind, signal};
 use unicode_normalization::UnicodeNormalization;
@@ -93,6 +93,7 @@ async fn hidden(mut tty: &File, initializing: bool) -> Result<(String, String, S
 
     let original = tcgetattr(tty)?;
     let mut hidden = original.clone();
+    hidden.input_modes.remove(InputModes::ISTRIP);
     hidden
         .local_modes
         .remove(LocalModes::ECHO | LocalModes::ECHONL);

@@ -289,6 +289,28 @@ fn check_wal_full(db: &Connection) -> Result<()> {
     Ok(())
 }
 
+fn append_records(db: &Connection, label: &str, sql: &str, output: &mut String) -> Result<bool> {
+    let mut complete = true;
+    let mut query = db.prepare(sql)?;
+    let mut rows = query.query([])?;
+    while let Some(row) = rows.next()? {
+        let mut line = String::from(label);
+        for (index, field) in row.as_ref().column_names().enumerate() {
+            let value = match row.get_ref(index)? {
+                rusqlite::types::ValueRef::Text(bytes) => std::str::from_utf8(bytes)
+                    .ok()
+                    .filter(|v| security::valid_id(v)),
+                _ => None,
+            };
+            complete &= value.is_some();
+            write!(line, " {field}={}", value.unwrap_or("unknown"))?;
+        }
+        output.push_str(&line);
+        output.push('\n');
+    }
+    Ok(complete)
+}
+
 fn recorded_access(db: &Connection, expected_history: &str, output: &mut String) -> Result<()> {
     let mut complete = true;
     for (label, sql) in [
@@ -314,21 +336,9 @@ fn recorded_access(db: &Connection, expected_history: &str, output: &mut String)
             "SELECT id, issuer_id, space_id FROM invitations WHERE outcome IS NULL AND expires_at > unixepoch() ORDER BY id",
         ),
     ] {
-        let mut query = db.prepare(sql)?;
-        let mut rows = query.query([])?;
-        while let Some(row) = rows.next()? {
-            output.push_str(label);
-            for (index, field) in row.as_ref().column_names().enumerate() {
-                let value = match row.get_ref(index)? {
-                    rusqlite::types::ValueRef::Text(bytes) => std::str::from_utf8(bytes)
-                        .ok()
-                        .filter(|v| security::valid_id(v)),
-                    _ => None,
-                };
-                complete &= value.is_some();
-                write!(output, " {field}={}", value.unwrap_or("unknown"))?;
-            }
-            output.push('\n');
+        match append_records(db, label, sql, output) {
+            Ok(section_complete) => complete &= section_complete,
+            Err(_) => complete = false,
         }
     }
     let audit_result = audit::inspect(db, expected_history, output);

@@ -1,6 +1,6 @@
 import { field } from './fields.js';
 import { distinctLabels, stripBidi, visibleName } from './labels.js';
-import { useLayoutEffect, useRef, type Ref } from 'react';
+import { useLayoutEffect, useRef, useState, type Ref } from 'react';
 import {
   Badge,
   Button,
@@ -111,6 +111,8 @@ function Tokens({
 }
 
 function Keys({ client, keys, login }: { client: Client; keys: SshKey[]; login: string }) {
+  const [error, setError] = useState<string | null>(null);
+  const keyInput = useRef<HTMLTextAreaElement>(null);
   return (
     <Section
       title="SSH keys"
@@ -121,19 +123,33 @@ function Keys({ client, keys, login }: { client: Client; keys: SshKey[]; login: 
         method="post"
         onSubmit={(event) => {
           event.preventDefault();
-          const value = field(new FormData(event.currentTarget), 'key');
-          client.change({ kind: 'key', publicKey: value.trim() });
+          const value = field(new FormData(event.currentTarget), 'key').trim();
+          if (/[\r\n\0]/.test(value) || !/^ssh-ed25519[ \t]+\S/.test(value)) {
+            setError(
+              'Paste one single-line ssh-ed25519 public key. Keep your private key on your device.',
+            );
+            keyInput.current?.focus();
+            return;
+          }
+          setError(null);
+          client.change({ kind: 'key', publicKey: value });
           event.currentTarget.reset();
         }}
       >
-        <FormField label="SSH public key">
+        <FormField
+          label="SSH public key"
+          status={error ? 'danger' : undefined}
+          message={error ?? undefined}
+        >
           <Textarea
+            ref={keyInput}
             required
             name="key"
             rows={2}
             placeholder="ssh-ed25519 …"
             spellCheck={false}
             autoComplete="off"
+            onChange={() => setError(null)}
           />
         </FormField>
         <Button type="submit">Add key</Button>
@@ -268,7 +284,11 @@ export function Workspace({
           <fieldset className="stack" disabled={busy} aria-busy={busy}>
             {pane.kind === 'missing' && (
               <div role="status" ref={view.notice ? undefined : feedback} tabIndex={-1}>
-                <Text>You no longer have access to that space. Select another one.</Text>
+                <Text>
+                  {pane.available
+                    ? 'Your access to that space changed. Select it again or choose another space.'
+                    : 'You no longer have access to that space. Select another one.'}
+                </Text>
               </div>
             )}
             {pane.kind === 'space' && (

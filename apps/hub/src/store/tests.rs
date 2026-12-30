@@ -388,7 +388,8 @@ fn read_only_checks_never_create_sidecars_or_accept_unexpected_wal() {
     assert!(Store::open(&dir).is_err());
     assert!(!wal.exists() && !shm.exists());
     fs::set_permissions(&main, fs::Permissions::from_mode(0o600)).unwrap();
-    drop(Store::open(&dir).unwrap());
+    let store = Store::open(&dir).unwrap();
+    close(store.db, store.owner).unwrap();
 
     // Rollback-mode DB with a nonempty unexpected WAL must fail both open and inspect.
     Connection::open(&main)
@@ -422,7 +423,8 @@ fn read_only_wal_inspection_cleans_transient_shm_and_rejects_unexpected_journal(
     let special = root.path().join("store ?#% name");
     Store::init(&special, "admin", ORIGINAL).unwrap();
     assert!(Store::inspect(&special).unwrap().0);
-    drop(Store::open(&special).unwrap());
+    let store = Store::open(&special).unwrap();
+    close(store.db, store.owner).unwrap();
 
     // 2. 0400 WAL DB with nonempty -wal and no -shm must read WAL-only records
     // and must not leak -shm on inspect or open.
@@ -459,7 +461,8 @@ fn read_only_wal_inspection_cleans_transient_shm_and_rejects_unexpected_journal(
     assert!(Store::open(&snapshot).is_err());
     assert!(!shm.exists());
     fs::set_permissions(&main, fs::Permissions::from_mode(0o600)).unwrap();
-    drop(Store::open(&snapshot).unwrap());
+    let store = Store::open(&snapshot).unwrap();
+    close(store.db, store.owner).unwrap();
     assert!(!wal.exists() && !shm.exists());
 
     // 3. WAL DB with nonempty -journal must fail before SQLite without creating -wal/-shm.
@@ -631,6 +634,59 @@ fn corrupted_ssh_key_fingerprint_or_control_char_name_fails_consistency() {
     assert!(text.contains(&format!("Invitation id={invite_id}")));
     assert!(text.contains("action=reset_password"));
     assert!(Store::open(&bad_grant_utf8_dir).is_err());
+
+    // A corrupt table B-tree page does not hide later access sections or audit events.
+    let bad_table_dir = root.path().join("bad-table-page");
+    Store::init(&bad_table_dir, "admin", ORIGINAL).unwrap();
+    Store::reset_password(&bad_table_dir, "admin", REPLACEMENT).unwrap();
+    let page_invite_id = "33333333333333333333333333333333";
+    let (tokens_rootpage, page_size): (usize, usize) = {
+        let store = Store::open(&bad_table_dir).unwrap();
+        let now = security::now();
+        store
+            .db
+            .execute(
+                "INSERT INTO spaces(id,kind,name,revision) VALUES ('44444444444444444444444444444444','shared','Team',1)",
+                [],
+            )
+            .unwrap();
+        store
+            .db
+            .execute(
+                "INSERT INTO invitations(id,space_id,login,issuer_id,digest,created_at,expires_at)
+                 SELECT ?1,'44444444444444444444444444444444','west',admin_actor_id,randomblob(32),?2,?3 FROM hub_metadata",
+                params![page_invite_id, now, now + 86_400],
+            )
+            .unwrap();
+        let rootpage: i64 = store
+            .db
+            .query_one(
+                "SELECT rootpage FROM sqlite_schema WHERE type='table' AND name='tokens'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let page_size: i64 = store
+            .db
+            .query_one("PRAGMA page_size", [], |row| row.get(0))
+            .unwrap();
+        close(store.db, store.owner).unwrap();
+        (rootpage as usize, page_size as usize)
+    };
+    {
+        let db_path = bad_table_dir.join(DATABASE);
+        let mut bytes = fs::read(&db_path).unwrap();
+        let offset = (tokens_rootpage - 1) * page_size;
+        bytes[offset] = 0xFF;
+        fs::write(&db_path, bytes).unwrap();
+    }
+    let (consistent, text) = Store::inspect(&bad_table_dir).unwrap();
+    assert!(!consistent);
+    assert!(text.contains("Administrator admin_actor_id="));
+    assert!(text.contains("Membership id="));
+    assert!(text.contains(&format!("Invitation id={page_invite_id}")));
+    assert!(text.contains("action=reset_password"));
+    assert!(Store::open(&bad_table_dir).is_err());
 
     // Table/index mismatch passes quick_check but is rejected by integrity_check.
     let bad_index_dir = root.path().join("bad-index");

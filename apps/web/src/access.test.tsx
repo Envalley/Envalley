@@ -1,4 +1,13 @@
-import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import {
+  act,
+  cleanup,
+  configure,
+  fireEvent,
+  prettyDOM,
+  render,
+  screen,
+  within,
+} from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import access from '../../../fixtures/access.json';
@@ -6,6 +15,19 @@ import status from '../../../fixtures/status.json';
 import { check, type Session } from './api.js';
 import { Client, takeInvitation, watchInvitations } from './client.js';
 import { ClientApp } from './ClientApp.js';
+
+configure({
+  getElementError(message, container) {
+    const dom = prettyDOM(container, undefined, {
+      filterNode: (node) =>
+        node.nodeType !== 8 &&
+        !(node instanceof Element && node.matches('script, style, code.secret')),
+    });
+    const error = new Error([message, dom].filter(Boolean).join('\n\n'));
+    error.name = 'TestingLibraryElementError';
+    return error;
+  },
+});
 
 const marker = 'envalley-session';
 const admin: Session = {
@@ -1069,6 +1091,7 @@ it.each([
   { missing: 'list', moved: false },
   { missing: 'direct', moved: false },
   { missing: 'direct', moved: true },
+  { missing: 'readmitted', moved: false },
 ])(
   'announces a disappearing space on $missing read and preserves user focus, moved $moved',
   async ({ missing, moved }) => {
@@ -1085,7 +1108,12 @@ it.each([
         return delayed.promise;
       }
       if (name === 'GET /spaces' && removed) {
-        return Response.json({ items: [personal] });
+        return Response.json({
+          items:
+            missing === 'readmitted'
+              ? [personal, { ...shared, membershipId: '9'.repeat(32) }]
+              : [personal],
+        });
       }
     });
     page();
@@ -1103,12 +1131,22 @@ it.each([
         ? Response.json({ items: [personal] })
         : Response.json({ error: 'not_found' }, { status: 404 }),
     );
-    const announcement = (await screen.findByText(/no longer have access/)).closest(
-      '[role="status"]',
-    );
+    const announcement = (
+      await screen.findByText(
+        missing === 'readmitted'
+          ? /Your access to that space changed\. Select it again/
+          : /no longer have access/,
+      )
+    ).closest('[role="status"]');
     expect(announcement).not.toBeNull();
-    expect(document.activeElement).toBe(moved ? button('Account') : announcement);
-    expect(screen.queryByRole('button', { name: team.name + ' (shared)' })).toBeNull();
+    expect(document.activeElement).toBe(
+      moved ? button('Account') : missing === 'readmitted' ? select : announcement,
+    );
+    if (missing === 'readmitted') {
+      expect(screen.getByRole('button', { name: team.name + ' (shared)' })).toBeDefined();
+    } else {
+      expect(screen.queryByRole('button', { name: team.name + ' (shared)' })).toBeNull();
+    }
     expect(screen.queryByLabelText('Token name')).toBeNull();
   },
 );
@@ -3515,42 +3553,57 @@ it('handles list 401 before status 503, post-check session changes across 503, b
   click('Retry');
   await screen.findByText(admin.actorId);
   await screen.findAllByText(/result could not be verified/);
-
-  // 2. Active-session invitation -> GET /spaces 401 -> GET /status 503 hides Sign out and uses guest invite wording.
-  cleanup();
-  let spaces401 = false;
-  let inviteStatusDown = false;
-  let sessionGone = false;
-  serve((route) => {
-    if (spaces401 && route === 'GET /spaces') {
-      inviteStatusDown = true;
-      return unverified();
-    }
-    if (inviteStatusDown && route === 'GET /status') {
-      return unavailable();
-    }
-    if (sessionGone && route === 'GET /session') {
-      return unverified();
-    }
-  });
-  const inviteClient = page();
-  await screen.findByText(admin.actorId);
-  spaces401 = true;
-  act(() => inviteClient.openInvitation(secret));
+  statusDown = true;
+  click('Refresh');
   await screen.findByRole('button', { name: 'Retry' });
-  expect(screen.queryByRole('button', { name: 'Sign out' })).toBeNull();
-  await screen.findAllByText(
-    /^Open the invitation link again to create a different account\..*Could not verify access/,
-  );
-  expect(screen.queryByText(/Sign out and open/)).toBeNull();
-  inviteStatusDown = false;
-  spaces401 = false;
-  sessionGone = true;
-  click('Retry');
-  await screen.findByLabelText('Login');
-  await screen.findAllByText(/^Open the invitation link again to create a different account\.$/);
+  expect(screen.getByRole('button', { name: 'Sign out' })).toBeDefined();
 
-  // 3. update() post-issuance GET /session -> colleague + GET /status 503 -> Retry keeps "Your session changed".
+  // 2. Active-session invitation -> GET /spaces 401 -> GET /status 503 hides Sign out and adjusts invite wording across Retry.
+  for (const sessionGone of [true, false]) {
+    cleanup();
+    let spaces401 = false;
+    let inviteStatusDown = false;
+    let signedOut = false;
+    serve((route) => {
+      if (spaces401 && route === 'GET /spaces') {
+        inviteStatusDown = true;
+        return unverified();
+      }
+      if (inviteStatusDown && route === 'GET /status') {
+        return unavailable();
+      }
+      if (signedOut && route === 'GET /session') {
+        return unverified();
+      }
+    });
+    const inviteClient = page();
+    await screen.findByText(admin.actorId);
+    spaces401 = true;
+    act(() => inviteClient.openInvitation(secret));
+    await screen.findByRole('button', { name: 'Retry' });
+    expect(screen.queryByRole('button', { name: 'Sign out' })).toBeNull();
+    await screen.findAllByText(
+      /^Open the invitation link again to create a different account\..*Could not verify access/,
+    );
+    expect(screen.queryByText(/Sign out and open/)).toBeNull();
+    inviteStatusDown = false;
+    spaces401 = false;
+    signedOut = sessionGone;
+    click('Retry');
+    if (sessionGone) {
+      await screen.findByLabelText('Login');
+      await screen.findAllByText(
+        /^Open the invitation link again to create a different account\.$/,
+      );
+    } else {
+      await screen.findByText(admin.actorId);
+      await screen.findAllByText(
+        /^Sign out and open the invitation link again to create a different account\.$/,
+      );
+    }
+  }
+
+  // 3. update() post-issuance GET /session -> colleague + GET /status 503 hides Sign out and stale pending, keeps "Your session changed".
   cleanup();
   let issuedForSwap = false;
   let swapStatusDown = false;
@@ -3575,12 +3628,15 @@ it('handles list 401 before status 503, post-check session changes across 503, b
   input('Token name', token.name);
   click('Create token');
   await screen.findByRole('button', { name: 'Retry' });
+  expect(screen.queryByRole('button', { name: 'Sign out' })).toBeNull();
+  await screen.findAllByText(/Your session changed\..*Could not verify access/);
+  expect(screen.queryByText(/result could not be verified/)).toBeNull();
   swapStatusDown = false;
   click('Retry');
   await screen.findByText(colleague.actorId);
   await screen.findAllByText(/Your session changed/);
 
-  // 4. changeCookie() PUT /me/password 503 -> GET /session -> colleague + GET /status 503 -> Retry keeps "Your session changed".
+  // 4. changeCookie() PUT /me/password 503 -> GET /session -> colleague + GET /status 503 hides Sign out and stale pending, keeps "Your session changed".
   cleanup();
   let pwSent = false;
   let pwStatusDown = false;
@@ -3607,6 +3663,9 @@ it('handles list 401 before status 503, post-check session changes across 503, b
     }),
   );
   await screen.findByRole('button', { name: 'Retry' });
+  expect(screen.queryByRole('button', { name: 'Sign out' })).toBeNull();
+  await screen.findAllByText(/Your session changed\..*Could not verify access/);
+  expect(screen.queryByText(/password change could not be confirmed/i)).toBeNull();
   pwStatusDown = false;
   click('Retry');
   await screen.findByText(colleague.actorId);
@@ -3691,4 +3750,194 @@ it('handles list 401 before status 503, post-check session changes across 503, b
   await user.keyboard('{Enter}');
   await screen.findByRole('heading', { level: 1, name: 'Account' });
   expect(document.activeElement).toBe(screen.getByRole('heading', { level: 1, name: 'Account' }));
+});
+
+it('guards stale sessions, in-flight mutations, private SSH key paste, parallel 401 reads, and SignIn Refresh focus', async () => {
+  const user = userEvent.setup();
+
+  // 1. GET /session 503 after issuance -> Retry returns colleague -> shows "Your session changed."
+  let issuedRetry = false;
+  let failSession = false;
+  serve((route) => {
+    if (route === 'POST /me/tokens') {
+      issuedRetry = true;
+      failSession = true;
+      return issued({ ...token, token: secret });
+    }
+    if (route === 'GET /me/tokens') {
+      return Response.json({ items: issuedRetry ? [token] : [] });
+    }
+    if (issuedRetry && route === 'GET /session') {
+      return failSession ? unavailable() : snapshot(colleague);
+    }
+  });
+  page();
+  await screen.findByText(admin.actorId);
+  input('Token name', token.name);
+  click('Create token');
+  await screen.findByRole('button', { name: 'Retry' });
+  failSession = false;
+  click('Retry');
+  await screen.findByText(colleague.actorId);
+  await screen.findAllByText(/Your session changed/);
+
+  // 2. DELETE /session 403 stale_session -> GET /status 503 hides stale Sign out.
+  cleanup();
+  let statusDown = false;
+  serve((route) => {
+    if (route === 'DELETE /session') {
+      statusDown = true;
+      return Response.json({ error: 'stale_session' }, { status: 403 });
+    }
+    if (statusDown && route === 'GET /status') {
+      return unavailable();
+    }
+  });
+  page();
+  await screen.findByText(admin.actorId);
+  click('Sign out');
+  await screen.findByRole('button', { name: 'Retry' });
+  expect(screen.queryByRole('button', { name: 'Sign out' })).toBeNull();
+  await screen.findAllByText(/Your session changed\..*Could not verify access/);
+
+  // 3. Switching teams while invitation-cancel 404 refresh or unverified member removal is in flight carries the warning without blocking navigation.
+  cleanup();
+  const otherTeam = { id: '7'.repeat(32), name: 'Platform', kind: 'shared' };
+  const otherAccess = { revision: 1, members: [], invitations: [], automations: [] };
+  const slowAccess = Promise.withResolvers<Response>();
+  let cancelledInvite = false;
+  const invite = access.invitations[0];
+  expect(invite).toBeDefined();
+  const inviteCalls = serve((route) => {
+    if (route === 'GET /admin/spaces') {
+      return Response.json({ items: [team, otherTeam] });
+    }
+    if (route === 'GET /admin/spaces/' + otherTeam.id + '/access') {
+      return Response.json(otherAccess);
+    }
+    if (route === 'DELETE ' + managed + '/invitations/' + invite!.id) {
+      cancelledInvite = true;
+      return Response.json({ error: 'not_found' }, { status: 404 });
+    }
+    if (cancelledInvite && route === 'GET ' + managed + '/access') {
+      return slowAccess.promise;
+    }
+  });
+  page();
+  await screen.findByText(admin.actorId);
+  click('Manage spaces');
+  await screen.findByRole('button', { name: 'Cancel invitation for east' });
+  click('Cancel invitation for east');
+  await vi.waitFor(() =>
+    expect(inviteCalls.filter(({ route }) => route === 'GET ' + managed + '/access')).toHaveLength(
+      2,
+    ),
+  );
+  click('Platform');
+  await screen.findAllByText(/This invitation is no longer pending\. Check Members/);
+  expect(inviteCalls.filter(({ route }) => route.includes(otherTeam.id))).toHaveLength(1);
+  slowAccess.resolve(Response.json({ ...access, invitations: [] }));
+
+  // 4. Switching teams while member removal is in flight carries the unconfirmed-removal warning without checking the wrong list.
+  cleanup();
+  const slowDelete = Promise.withResolvers<Response>();
+  serve((route) => {
+    if (route === 'GET /admin/spaces') {
+      return Response.json({ items: [team, otherTeam] });
+    }
+    if (route === 'GET /admin/spaces/' + otherTeam.id + '/access') {
+      return Response.json(otherAccess);
+    }
+    if (route === 'DELETE ' + managed + '/members/' + access.members[1]!.membershipId) {
+      return slowDelete.promise;
+    }
+  });
+  page();
+  await screen.findByText(admin.actorId);
+  click('Manage spaces');
+  await screen.findByRole('button', { name: 'Remove south from Research' });
+  click('Remove south from Research');
+  click('Platform');
+  await screen.findAllByText(/The removal could not be confirmed\. Check the original list/);
+  slowDelete.resolve(new Response(null, { status: 204 }));
+
+  // 5. Pasting a private key or multi-line input into SSH public key is blocked client-side.
+  cleanup();
+  const keyCalls = serve();
+  page();
+  await screen.findByText(admin.actorId);
+  click('Account');
+  const keyField = await screen.findByLabelText('SSH public key');
+  input(
+    'SSH public key',
+    '-----BEGIN OPENSSH PRIVATE KEY-----\nsynthetic-material\n-----END OPENSSH PRIVATE KEY-----',
+  );
+  click('Add key');
+  await screen.findByText(/single-line ssh-ed25519 public key/);
+  expect(document.activeElement).toBe(keyField);
+  expect(keyCalls.filter(({ route }) => route === 'POST /me/ssh-keys')).toHaveLength(0);
+
+  // 6. Parallel Account read reacts immediately to 401 while sibling hangs and hides Sign out across tab hide + 503.
+  cleanup();
+  const hangingTokens = Promise.withResolvers<Response>();
+  let removedKey = false;
+  let downOnReturn = false;
+  const keyId = '5'.repeat(32);
+  const fingerprint = 'SHA256:' + 's'.repeat(43);
+  const parallelCalls = serve((route) => {
+    if (route === 'DELETE /me/ssh-keys/' + keyId) {
+      removedKey = true;
+      return new Response(null, { status: 204 });
+    }
+    if (route === 'GET /me/ssh-keys') {
+      return removedKey
+        ? unverified()
+        : Response.json({
+            items: [{ id: keyId, fingerprint, createdAt: token.createdAt }],
+          });
+    }
+    if (route === 'GET /me/tokens') {
+      return removedKey ? hangingTokens.promise : Response.json({ items: [] });
+    }
+    if (downOnReturn && route === 'GET /status') {
+      return unavailable();
+    }
+  });
+  page();
+  await screen.findByText(admin.actorId);
+  click('Account');
+  const removeKeyLabel = 'Remove key ' + fingerprint + ' from account north';
+  await screen.findByRole('button', { name: removeKeyLabel });
+  downOnReturn = true;
+  click(removeKeyLabel);
+  await screen.findByRole('button', { name: 'Retry' });
+  expect(screen.queryByRole('button', { name: 'Sign out' })).toBeNull();
+  const hangingCall = parallelCalls.filter(({ route }) => route === 'GET /me/tokens').at(-1);
+  expect(hangingCall?.init.signal?.aborted).toBe(true);
+  try {
+    Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+    document.dispatchEvent(new Event('visibilitychange'));
+  } finally {
+    Object.defineProperty(document, 'hidden', { configurable: true, value: false });
+    document.dispatchEvent(new Event('visibilitychange'));
+  }
+  await screen.findByRole('button', { name: 'Retry' });
+  expect(screen.queryByRole('button', { name: 'Sign out' })).toBeNull();
+
+  // 7. Keyboard Refresh when session ended (401) focuses the Sign in heading instead of document.body.
+  cleanup();
+  let ended = false;
+  serve((route) => {
+    if (ended && route === 'GET /session') {
+      return unverified();
+    }
+  });
+  page();
+  await screen.findByText(admin.actorId);
+  ended = true;
+  const refreshButton = button('Refresh');
+  refreshButton.focus();
+  await user.keyboard('{Enter}');
+  const signInHeading = await screen.findByRole('heading', { level: 1, name: 'Sign in' });
+  expect(document.activeElement).toBe(signInHeading);
 });

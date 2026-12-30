@@ -139,7 +139,13 @@ function Access({
         </div>
       )}
       {view.kind === 'guest' && (
-        <SignIn client={client} login={view.login} invited={view.invited} notice={view.notice} />
+        <SignIn
+          client={client}
+          login={view.login}
+          invited={view.invited}
+          notice={view.notice}
+          heading={heading}
+        />
       )}
     </div>
   );
