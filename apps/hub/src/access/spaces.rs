@@ -227,9 +227,10 @@ fn access(db: &Connection, team: &str, revision: i64, now: i64) -> Result<Respon
         WHERE space_id=? AND revoked_at IS NULL ORDER BY id",
         [team],
         |r| {
-            Ok(
-                json!({"actorId":text(r,0)?,"id":text(r,1)?,"name":text(r,2)?,"spaceId":team,"createdAt":timestamp(r.get(3)?)?}),
-            )
+            Ok(json!({
+                "actorId": text(r, 0)?, "id": text(r, 1)?, "name": text(r, 2)?,
+                "spaceId": team, "createdAt": timestamp(r.get(3)?)?,
+            }))
         },
     )?;
     Ok(Response::Ok(
@@ -259,8 +260,10 @@ fn change(
                 .optional()?
                 .ok_or(NOT_FOUND)?;
             event.subject = Some(actor.clone());
-            if db.prepare_cached("SELECT 1 FROM memberships WHERE space_id=? AND actor_id=? AND revoked_at IS NULL")?.exists(params![team,actor])? {
-                return Err(Error::new(409,"already_member"));
+            if db.prepare_cached(
+                "SELECT 1 FROM memberships WHERE space_id=? AND actor_id=? AND revoked_at IS NULL"
+            )?.exists(params![team, actor])? {
+                return Err(Error::new(409, "already_member"));
             }
             let membership = join(db, team, &actor, now)?;
             event.target = Some(membership.clone());
@@ -270,10 +273,15 @@ fn change(
             ))
         }
         Team::Remove(membership) => {
-            let actor:String=db.query_row(
-                "SELECT actor_id FROM memberships WHERE id=? AND space_id=? AND revoked_at IS NULL",
-                params![membership,team],|r|r.get(0)
-            ).optional()?.ok_or(NOT_FOUND)?;
+            let actor: String = db
+                .query_row(
+                    "SELECT actor_id FROM memberships
+                 WHERE id=? AND space_id=? AND revoked_at IS NULL",
+                    params![membership, team],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .ok_or(NOT_FOUND)?;
             event.subject = Some(actor);
             event.target = Some(membership.clone());
             event.grant = Some(membership.clone());
@@ -282,8 +290,11 @@ fn change(
                 "UPDATE memberships SET revoked_at=? WHERE id=? AND revoked_at IS NULL",
                 params![now, membership],
             )?)?;
-            db.execute("UPDATE tokens SET revoked_at=? WHERE actor_id=? AND space_id=? AND membership_id=? AND revoked_at IS NULL",
-                params![now,event.subject,team,membership])?;
+            db.execute(
+                "UPDATE tokens SET revoked_at=? WHERE actor_id=? AND space_id=?
+                 AND membership_id=? AND revoked_at IS NULL",
+                params![now, event.subject, team, membership],
+            )?;
             Ok(Response::Done)
         }
         Team::Invite(input) => {
@@ -294,15 +305,20 @@ fn change(
             {
                 return Err(Error::new(409, "account_exists"));
             }
-            db.execute("UPDATE invitations SET outcome='expired' WHERE login=? AND outcome IS NULL AND expires_at<=?",
-                params![login,now])?;
+            db.execute(
+                "UPDATE invitations SET outcome='expired'
+                 WHERE login=? AND outcome IS NULL AND expires_at<=?",
+                params![login, now],
+            )?;
             let invite = id();
             let (secret, digest) = Purpose::Invitation.issue();
             let end = now + 86400;
-            let issued=db.execute(
-                "INSERT INTO invitations(id,space_id,login,issuer_id,digest,created_at,expires_at) VALUES (?,?,?,?,?,?,?)
+            let issued = db.execute(
+                "INSERT INTO invitations(id,space_id,login,issuer_id,digest,created_at,expires_at)
+                 VALUES (?,?,?,?,?,?,?)
                  ON CONFLICT(login) WHERE outcome IS NULL DO NOTHING",
-                params![invite,team,login,event.initiator,digest,now,end])?;
+                params![invite, team, login, event.initiator, digest, now, end],
+            )?;
             if issued == 0 {
                 return Err(Error::new(409, "login_reserved"));
             }
@@ -313,8 +329,11 @@ fn change(
             ))
         }
         Team::Cancel(invite) => {
-            changed(db.execute("UPDATE invitations SET outcome='cancelled' WHERE space_id=? AND id=? AND outcome IS NULL AND expires_at>?",
-                params![team,invite,now])?)?;
+            changed(db.execute(
+                "UPDATE invitations SET outcome='cancelled'
+                 WHERE space_id=? AND id=? AND outcome IS NULL AND expires_at>?",
+                params![team, invite, now],
+            )?)?;
             event.target = Some(invite);
             Ok(Response::Done)
         }
@@ -325,9 +344,12 @@ fn change(
             let (secret, digest) = Purpose::Automation.issue();
             db.execute("INSERT INTO actors VALUES (?,'automation')", [&actor])?;
             if db.execute(
-                "INSERT INTO automations(id,actor_id,space_id,name,digest,created_at) VALUES (?,?,?,?,?,?)
+                "INSERT INTO automations(id,actor_id,space_id,name,digest,created_at)
+                 VALUES (?,?,?,?,?,?)
                  ON CONFLICT(space_id,name) WHERE revoked_at IS NULL DO NOTHING",
-                params![token,actor,team,name,digest,now])?==0 {
+                params![token, actor, team, name, digest, now],
+            )? == 0
+            {
                 return Err(CONFLICT);
             }
             event.subject = Some(actor.clone());
@@ -338,10 +360,15 @@ fn change(
             ))
         }
         Team::Revoke(actor) => {
-            let token:String=db.query_row(
-                "SELECT id FROM automations WHERE space_id=? AND actor_id=? AND revoked_at IS NULL",
-                params![team,actor],|row|row.get(0)
-            ).optional()?.ok_or(NOT_FOUND)?;
+            let token: String = db
+                .query_row(
+                    "SELECT id FROM automations
+                 WHERE space_id=? AND actor_id=? AND revoked_at IS NULL",
+                    params![team, actor],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .ok_or(NOT_FOUND)?;
             event.subject = Some(actor);
             event.target = Some(token.clone());
             *revoke = Some(Revoke::Credential(Method::Automation, token.clone()));

@@ -1,4 +1,4 @@
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::json;
 use ssh_key::{Algorithm, HashAlg, PublicKey};
 
@@ -38,12 +38,21 @@ pub(super) fn manage(
     event.subject = Some(actor.clone());
     match command {
         Command::Tokens => {
-            let items=rows(db,
-                "SELECT t.id,t.name,t.space_id,t.created_at FROM tokens t
-                 JOIN memberships m ON (t.membership_id,t.actor_id,t.space_id)=(m.id,m.actor_id,m.space_id)
-                 WHERE t.actor_id=? AND t.revoked_at IS NULL AND m.revoked_at IS NULL ORDER BY t.id",[actor],|row| {
-                Ok(json!({"id":text(row,0)?,"name":text(row,1)?,"spaceId":text(row,2)?,"createdAt":timestamp(row.get(3)?)?}))
-            })?;
+            let items = rows(
+                db,
+                "SELECT t.id, t.name, t.space_id, t.created_at FROM tokens t
+                 JOIN memberships m ON t.membership_id=m.id AND t.actor_id=m.actor_id
+                    AND t.space_id=m.space_id
+                 WHERE t.actor_id=? AND t.revoked_at IS NULL AND m.revoked_at IS NULL
+                 ORDER BY t.id",
+                [actor],
+                |row| {
+                    Ok(json!({
+                        "id": text(row, 0)?, "name": text(row, 1)?,
+                        "spaceId": text(row, 2)?, "createdAt": timestamp(row.get(3)?)?,
+                    }))
+                },
+            )?;
             Ok(Response::Ok(json!({"items":items})))
         }
         Command::Issue(input) => {
@@ -58,17 +67,20 @@ pub(super) fn manage(
             let (secret, digest) = Purpose::Personal.issue();
             if db.execute(
                 "INSERT INTO tokens(id,actor_id,space_id,membership_id,name,digest,created_at)
-                 VALUES (?,?,?,?,?,?,?) ON CONFLICT(actor_id,space_id,name) WHERE revoked_at IS NULL DO NOTHING",
-                params![token,actor,input.space_id,membership,name,digest,now])?==0 {
+                 VALUES (?,?,?,?,?,?,?)
+                 ON CONFLICT(actor_id,space_id,name) WHERE revoked_at IS NULL DO NOTHING",
+                params![token, actor, input.space_id, membership, name, digest, now],
+            )? == 0
+            {
                 return Err(CONFLICT);
             }
             event.target = Some(token.clone());
-            Ok(Response::Created(
-                json!({"id":token,"name":name,"spaceId":input.space_id,"createdAt":timestamp(now)?,"token":secret}),
-            ))
+            Ok(Response::Created(json!({
+                "id": token, "name": name, "spaceId": input.space_id,
+                "createdAt": timestamp(now)?, "token": secret,
+            })))
         }
         Command::Revoke(token) => {
-            use rusqlite::OptionalExtension;
             let space = db
                 .query_row(
                     "SELECT space_id FROM tokens WHERE actor_id=? AND id=? AND revoked_at IS NULL",
@@ -89,12 +101,14 @@ pub(super) fn manage(
         Command::Keys => {
             let items = rows(
                 db,
-                "SELECT id,fingerprint,created_at FROM ssh_keys WHERE actor_id=? AND revoked_at IS NULL ORDER BY id",
+                "SELECT id, fingerprint, created_at FROM ssh_keys
+                 WHERE actor_id=? AND revoked_at IS NULL ORDER BY id",
                 [actor],
                 |row| {
-                    Ok(
-                        json!({"id":text(row,0)?,"fingerprint":text(row,1)?,"createdAt":timestamp(row.get(2)?)?}),
-                    )
+                    Ok(json!({
+                        "id": text(row, 0)?, "fingerprint": text(row, 1)?,
+                        "createdAt": timestamp(row.get(2)?)?,
+                    }))
                 },
             )?;
             Ok(Response::Ok(json!({"items":items})))
@@ -102,10 +116,14 @@ pub(super) fn manage(
         Command::Register(input) => {
             let (key, fingerprint) = public_key(&input.public_key)?;
             let registration = id();
-            if db.execute("INSERT INTO ssh_keys(id,actor_id,public_key,fingerprint,created_at) VALUES (?,?,?,?,?)
-                ON CONFLICT(public_key) WHERE revoked_at IS NULL DO NOTHING",
-                params![registration,actor,key,fingerprint,now])?==0 {
-                return Err(Error::new(409,"key_unavailable"));
+            if db.execute(
+                "INSERT INTO ssh_keys(id,actor_id,public_key,fingerprint,created_at)
+                 VALUES (?,?,?,?,?)
+                 ON CONFLICT(public_key) WHERE revoked_at IS NULL DO NOTHING",
+                params![registration, actor, key, fingerprint, now],
+            )? == 0
+            {
+                return Err(Error::new(409, "key_unavailable"));
             }
             event.target = Some(registration.clone());
             Ok(Response::Created(

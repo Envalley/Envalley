@@ -5,7 +5,7 @@ use std::{
     time::Duration,
 };
 
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{OptionalExtension, Row, params};
 use serde_json::json;
 use unicode_normalization::UnicodeNormalization;
 
@@ -80,52 +80,67 @@ struct Invitation {
     digest: Hash,
 }
 
-enum Proof {
-    Login(Option<AccountVersion>),
-    Change(AccountVersion),
-    Accept(Invitation),
+// The snapshot includes the current hash only until verification finishes.
+struct Account {
+    version: AccountVersion,
+    phc: String,
 }
 
-struct Work {
-    credentials: Credentials,
-    event: Event,
-    proof: Proof,
-    current: Option<(String, String)>,
-    new: Option<String>,
+fn account(row: &Row<'_>) -> rusqlite::Result<Account> {
+    Ok(Account {
+        version: AccountVersion {
+            actor: row.get(0)?,
+            login: row.get(1)?,
+            revision: row.get(2)?,
+        },
+        phc: row.get(3)?,
+    })
 }
 
-struct Verified {
-    credentials: Credentials,
-    event: Event,
-    proof: Proof,
-    result: Result<Option<String>>,
+enum Work {
+    Login(Option<Account>, String),
+    Change {
+        account: Account,
+        current: String,
+        new: String,
+    },
+    Accept(Invitation, String),
+}
+
+enum Verified {
+    Login(AccountVersion),
+    Change(AccountVersion, String),
+    Accept(Invitation, String),
 }
 
 impl Work {
-    fn compute(self) -> Verified {
-        let result = (|| {
-            if let Some((raw, phc)) = self.current {
+    fn compute(self) -> Result<Verified> {
+        match self {
+            Self::Login(known, raw) => {
                 let password: String = raw.nfc().collect();
-                if matches!(self.proof, Proof::Login(None)) {
+                let Some(account) = known else {
                     // Unknown and known logins use one identical Argon2 work factor.
                     security::hash(&password)?;
                     return Err(INVALID_CREDENTIALS);
+                };
+                if !security::verify(&password, &account.phc) {
+                    return Err(INVALID_CREDENTIALS);
                 }
-                if !security::verify(&password, &phc) {
-                    return Err(if matches!(self.proof, Proof::Change(_)) {
-                        Error::new(403, "invalid_password")
-                    } else {
-                        INVALID_CREDENTIALS
-                    });
-                }
+                Ok(Verified::Login(account.version))
             }
-            Ok(self.new.as_deref().map(security::hash).transpose()?)
-        })();
-        Verified {
-            credentials: self.credentials,
-            event: self.event,
-            proof: self.proof,
-            result,
+            Self::Change {
+                account,
+                current,
+                new,
+            } => {
+                if !security::verify(&current.nfc().collect::<String>(), &account.phc) {
+                    return Err(Error::new(403, "invalid_password"));
+                }
+                Ok(Verified::Change(account.version, security::hash(&new)?))
+            }
+            Self::Accept(invitation, new) => {
+                Ok(Verified::Accept(invitation, security::hash(&new)?))
+            }
         }
     }
 }
@@ -136,19 +151,27 @@ impl Access {
         credentials: Credentials,
         command: Command,
     ) -> Result<Response> {
-        let work = self
-            .call(false, move |owner| owner.prepare(credentials, command))
+        let (credentials, event, work) = self
+            .call(false, move |owner| {
+                let mut event = Event::new(command.action());
+                match owner.prepare(&credentials, command, &mut event) {
+                    Ok(work) => Ok((credentials, event, work)),
+                    Err(error) => Err(owner.deny(event, error)),
+                }
+            })
             .await?;
         let Ok(permit) = self.computations.clone().try_acquire_owned() else {
             return self
-                .call(false, move |owner| {
-                    Err(owner.deny(work.event, Error::limited(1)))
-                })
+                .call(
+                    false,
+                    move |owner| Err(owner.deny(event, Error::limited(1))),
+                )
                 .await;
         };
         #[cfg(test)]
         let pause = self.pauses.lock().unwrap().pop_front();
         let verified = tokio::task::spawn_blocking(move || {
+            // Cancellation of the HTTP task must not release a running worker's slot.
             let _permit = permit;
             let result = work.compute();
             #[cfg(test)]
@@ -159,9 +182,12 @@ impl Access {
         })
         .await
         .map_err(|_| UNAVAILABLE)?;
-        let change = matches!(verified.proof, Proof::Change(_));
-        self.call(change, move |owner| owner.complete(verified))
-            .await
+        let change = matches!(verified, Ok(Verified::Change(..)));
+        self.call(change, move |owner| match verified {
+            Ok(proof) => owner.complete(credentials, event, proof),
+            Err(error) => Err(owner.deny(event, error)),
+        })
+        .await
     }
 }
 
@@ -185,133 +211,184 @@ impl Owner {
         }
     }
 
-    fn prepare(&mut self, credentials: Credentials, command: Command) -> Result<Work> {
-        let mut event = Event::new(command.action());
-        let mut current = None;
-        let mut new = None;
-        let proof=(|| {
-            self.check_installation()?;
-            let now=self.clock.read();
-            match command {
-                Command::SignIn(input)=>{
-                    self.logged_out(&credentials,&mut event)?;
-                    let login=security::login(&input.login).ok_or(BAD_REQUEST)?;
-                    self.limits.attempt(now.boot,Some(&login))?;
-                    let record=self.db.query_row(
-                        "SELECT actor_id,phc,revision FROM accounts JOIN actors ON actors.id=actor_id
-                         WHERE login=? AND actors.kind='human'",[&login],
-                        |r|Ok((r.get(0)?,r.get::<_,String>(1)?,r.get(2)?))
-                    ).optional()?;
-                    let (account,phc)=match record {
-                        Some((actor,phc,revision))=>(Some(AccountVersion{actor,login,revision}),phc),
-                        None=>(None,String::new()),
-                    };
-                    current=Some((input.password,phc));
-                    Ok(Proof::Login(account))
-                }
-                Command::ChangePassword(input)=>{
-                    let user=self.authenticate(&credentials,&mut event,false)?;
-                    if user.method!=Method::Session {return Err(FORBIDDEN);}
-                    self.limits.change(now.boot,&user.actor)?;
-                    let (version,phc)=self.db.query_one(
-                        "SELECT login,phc,revision FROM accounts WHERE actor_id=?",[&user.actor],
-                        |r|Ok((AccountVersion{actor:user.actor.clone(),login:r.get(0)?,revision:r.get(2)?},r.get(1)?))
-                    )?;
-                    new=Some(security::password(&version.login,&input.new_password).ok_or(BAD_REQUEST)?);
-                    current=Some((input.current_password,phc));
-                    Ok(Proof::Change(version))
-                }
-                Command::Accept(input)=>{
-                    self.logged_out(&credentials,&mut event)?;
-                    self.limits.attempt(now.boot,None)?;
-                    let digest=Purpose::Invitation.digest(&input.token).ok_or(INVALID_LINK)?;
-                    let invite=self.db.query_row(
-                        "SELECT i.id,i.login,i.space_id FROM invitations i JOIN spaces s ON i.space_id=s.id
-                         WHERE i.digest=? AND i.expires_at>? AND i.outcome IS NULL AND s.kind='shared'",
-                        params![digest,now.utc],|r|Ok(Invitation{id:r.get(0)?,login:r.get(1)?,space:r.get(2)?,digest})
-                    ).optional()?.ok_or(INVALID_LINK)?;
-                    event.space=Some(invite.space.clone());
-                    event.method=Some("invitation");
-                    event.credential=Some(invite.id.clone());
-                    new=Some(security::password(&invite.login,&input.password).ok_or(BAD_REQUEST)?);
-                    Ok(Proof::Accept(invite))
-                }
-                _=>Err(BAD_REQUEST)
+    fn prepare(
+        &mut self,
+        credentials: &Credentials,
+        command: Command,
+        event: &mut Event,
+    ) -> Result<Work> {
+        self.check_installation()?;
+        let now = self.clock.read();
+        match command {
+            Command::SignIn(input) => {
+                self.logged_out(credentials, event)?;
+                let login = security::login(&input.login).ok_or(BAD_REQUEST)?;
+                self.limits.attempt(now.boot, Some(&login))?;
+                let known = self
+                    .db
+                    .query_row(
+                        "SELECT actor_id, login, revision, phc FROM accounts
+                     JOIN actors ON actors.id=actor_id
+                     WHERE login=? AND actors.kind='human'",
+                        [login],
+                        account,
+                    )
+                    .optional()?;
+                Ok(Work::Login(known, input.password))
             }
-        })().map_err(|error|self.deny(event.clone(),error))?;
-        Ok(Work {
-            credentials,
-            event,
-            proof,
-            current,
-            new,
-        })
+            Command::ChangePassword(input) => {
+                let user = self.authenticate(credentials, event, false)?;
+                if user.method != Method::Session {
+                    return Err(FORBIDDEN);
+                }
+                self.limits.change(now.boot, &user.actor)?;
+                let account = self.db.query_one(
+                    "SELECT actor_id, login, revision, phc FROM accounts WHERE actor_id=?",
+                    [&user.actor],
+                    account,
+                )?;
+                let new = security::password(&account.version.login, &input.new_password)
+                    .ok_or(BAD_REQUEST)?;
+                Ok(Work::Change {
+                    account,
+                    current: input.current_password,
+                    new,
+                })
+            }
+            Command::Accept(input) => {
+                self.logged_out(credentials, event)?;
+                self.limits.attempt(now.boot, None)?;
+                let digest = Purpose::Invitation
+                    .digest(&input.token)
+                    .ok_or(INVALID_LINK)?;
+                let invite = self
+                    .db
+                    .query_row(
+                        "SELECT i.id, i.login, i.space_id FROM invitations i
+                     JOIN spaces s ON i.space_id=s.id AND s.kind='shared'
+                     WHERE i.digest=? AND i.expires_at>? AND i.outcome IS NULL",
+                        params![digest, now.utc],
+                        |r| {
+                            Ok(Invitation {
+                                id: r.get(0)?,
+                                login: r.get(1)?,
+                                space: r.get(2)?,
+                                digest,
+                            })
+                        },
+                    )
+                    .optional()?
+                    .ok_or(INVALID_LINK)?;
+                event.space = Some(invite.space.clone());
+                event.method = Some("invitation");
+                event.credential = Some(invite.id.clone());
+                let new = security::password(&invite.login, &input.password).ok_or(BAD_REQUEST)?;
+                Ok(Work::Accept(invite, new))
+            }
+            _ => Err(BAD_REQUEST),
+        }
     }
 
-    fn complete(&mut self, verified: Verified) -> Result<Response> {
-        let Verified {
-            credentials,
-            event,
-            proof,
-            result,
-        } = verified;
-        let mut established = None;
-        let response=self.transact(event,|owner,event,revoke| {
-            let hash=result?;
-            let db=&owner.db;
-            let now=owner.clock.read();
-            match proof {
-                Proof::Login(Some(version))=>{
-                    if owner.closing {return Err(UNAVAILABLE);}
-                    owner.logged_out(&credentials,event)?;
-                    let admin=db.query_row(
-                        "SELECT admin_actor_id=actor_id FROM accounts,hub_metadata
-                         WHERE actor_id=? AND login=? AND revision=?",
-                        params![version.actor,version.login,version.revision], |r|r.get(0)
-                    ).optional()?.ok_or(INVALID_CREDENTIALS)?;
-                    let (cookie,digest)=Purpose::Session.issue();
-                    let session=Session{
-                        identity:Identity{
-                            actor:version.actor, method:Method::Session, credential:id(), scope:None,
-                        },
-                        login:version.login, admin, csrf:security::secret(), expiry:Expiry::new(&owner.clock),
-                    };
-                    session.identity.identify(event);
-                    let snapshot=session.snapshot()?;
-                    let expiry=session.expiry.clone();
-                    established=Some((digest,session));
-                    Ok(Response::SignedIn{snapshot,cookie,expiry})
+    fn complete(
+        &mut self,
+        credentials: Credentials,
+        event: Event,
+        proof: Verified,
+    ) -> Result<Response> {
+        match proof {
+            Verified::Login(version) => self.sign_in(credentials, event, version),
+            Verified::Change(version, hash) => self.transact(event, |owner, event, revoke| {
+                let user = owner.authenticate(&credentials, event, false)?;
+                if user.actor != version.actor || user.method != Method::Session {
+                    return Err(UNAUTHENTICATED);
                 }
-                Proof::Login(None)=>Err(INVALID_CREDENTIALS),
-                Proof::Change(version)=>{
-                    let user=owner.authenticate(&credentials,event,false)?;
-                    if user.actor!=version.actor || user.method!=Method::Session {return Err(UNAUTHENTICATED);}
-                    let changed=db.execute(
-                        "UPDATE accounts SET phc=?,revision=revision+1 WHERE actor_id=? AND revision=?",
-                        params![hash.ok_or(UNAVAILABLE)?,user.actor,version.revision])?;
-                    if changed!=1 {return Err(UNAUTHENTICATED);}
-                    event.subject=Some(user.actor.clone());
-                    *revoke=Some(Revoke::Sessions(user.actor));
-                    Ok(Response::SignedOut)
+                let changed = owner.db.execute(
+                    "UPDATE accounts SET phc=?, revision=revision+1
+                     WHERE actor_id=? AND revision=?",
+                    params![hash, user.actor, version.revision],
+                )?;
+                if changed != 1 {
+                    return Err(UNAUTHENTICATED);
                 }
-                Proof::Accept(invite)=>{
-                    owner.logged_out(&credentials,event)?;
-                    let accepted=db.execute(
-                        "UPDATE invitations SET outcome='accepted' WHERE id=? AND digest=? AND space_id=? AND login=?
-                         AND expires_at>? AND outcome IS NULL AND NOT EXISTS (SELECT 1 FROM accounts WHERE login=?)",
-                        params![invite.id,invite.digest,invite.space,invite.login,now.utc,invite.login])?;
-                    if accepted!=1 {return Err(INVALID_LINK);}
-                    let actor=spaces::create_human(db,&invite.login,&hash.ok_or(UNAVAILABLE)?,now.utc)?;
-                    event.subject=Some(actor.clone());
-                    event.target=Some(spaces::join(db,&invite.space,&actor,now.utc)?);
-                    spaces::bump(db,&invite.space)?;
-                    Ok(Response::Created(json!({"actorId":actor,"login":invite.login,"spaceId":invite.space})))
+                event.subject = Some(user.actor.clone());
+                *revoke = Some(Revoke::Sessions(user.actor));
+                Ok(Response::SignedOut)
+            }),
+            Verified::Accept(invite, hash) => self.transact(event, |owner, event, _| {
+                owner.logged_out(&credentials, event)?;
+                let db = &owner.db;
+                let now = owner.clock.read().utc;
+                let accepted = db.execute(
+                    "UPDATE invitations SET outcome='accepted'
+                     WHERE id=? AND digest=? AND space_id=? AND login=?
+                       AND expires_at>? AND outcome IS NULL
+                       AND NOT EXISTS (SELECT 1 FROM accounts WHERE login=?)",
+                    params![
+                        invite.id,
+                        invite.digest,
+                        invite.space,
+                        invite.login,
+                        now,
+                        invite.login
+                    ],
+                )?;
+                if accepted != 1 {
+                    return Err(INVALID_LINK);
                 }
-            }
-        })?;
-        if let Some((hash, session)) = established {
-            self.sessions.insert(hash, session);
+                let actor = spaces::create_human(db, &invite.login, &hash, now)?;
+                event.subject = Some(actor.clone());
+                event.target = Some(spaces::join(db, &invite.space, &actor, now)?);
+                spaces::bump(db, &invite.space)?;
+                Ok(Response::Created(json!({
+                    "actorId": actor, "login": invite.login, "spaceId": invite.space,
+                })))
+            }),
         }
+    }
+
+    fn sign_in(
+        &mut self,
+        credentials: Credentials,
+        event: Event,
+        version: AccountVersion,
+    ) -> Result<Response> {
+        let (hash, session, response) = self.transact(event, |owner, event, _| {
+            if owner.closing {
+                return Err(UNAVAILABLE);
+            }
+            owner.logged_out(&credentials, event)?;
+            let admin = owner
+                .db
+                .query_row(
+                    "SELECT admin_actor_id=actor_id FROM accounts, hub_metadata
+                 WHERE actor_id=? AND login=? AND revision=?",
+                    params![version.actor, version.login, version.revision],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .ok_or(INVALID_CREDENTIALS)?;
+            let (cookie, digest) = Purpose::Session.issue();
+            let session = Session {
+                identity: Identity {
+                    actor: version.actor,
+                    method: Method::Session,
+                    credential: id(),
+                    scope: None,
+                },
+                login: version.login,
+                admin,
+                csrf: security::secret(),
+                expiry: Expiry::new(&owner.clock),
+            };
+            session.identity.identify(event);
+            let response = Response::SignedIn {
+                snapshot: session.snapshot()?,
+                cookie,
+                expiry: session.expiry.clone(),
+            };
+            Ok((digest, session, response))
+        })?;
+        self.sessions.insert(hash, session);
         Ok(response)
     }
 }

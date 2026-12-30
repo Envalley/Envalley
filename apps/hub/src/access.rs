@@ -158,7 +158,10 @@ impl Owner {
         // On an uncertain commit, serve nothing else until a verified reopen.
         self.failed |= uncertain || !self.db.is_autocommit();
         if let Some(revoke) = revoke {
-            self.close_grants(&revoke, "revoked");
+            if let Revoke::Sessions(actor) = &revoke {
+                self.sessions.retain(|_, s| s.identity.actor != *actor);
+            }
+            self.channels.revoke(&revoke, "revoked");
         }
         if self.failed {
             return Err(UNAVAILABLE);
@@ -166,25 +169,20 @@ impl Owner {
         outcome.map_err(|error| self.deny(event, error))
     }
 
-    fn close_grants(&mut self, revoke: &Revoke, reason: &'static str) {
-        self.sessions
-            .retain(|_, s| !revoke.matches(&s.identity, ""));
-        self.channels.revoke(revoke, reason);
-    }
-
     fn logout(&mut self, credentials: Credentials) -> Result<Response> {
         let mut event = Event::new("sign_out");
         let user = self
             .authenticate(&credentials, &mut event, false)
-            .and_then(|u| {
-                if u.method == Method::Session {
-                    Ok(u)
-                } else {
-                    Err(FORBIDDEN)
-                }
-            })
             .map_err(|e| self.deny(event.clone(), e))?;
-        self.close_grants(
+        let Credentials::Browser {
+            session: Some(hash),
+            ..
+        } = credentials
+        else {
+            return Err(self.deny(event, FORBIDDEN));
+        };
+        self.sessions.remove(&hash);
+        self.channels.revoke(
             &Revoke::Credential(Method::Session, user.credential),
             "revoked",
         );
