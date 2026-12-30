@@ -985,14 +985,15 @@ fn terminal_input_hides_whole_paste_restores_echo_and_flushes_on_signals() {
         String::from_utf8_lossy(&buf).into_owned()
     }
 
-    // 1. Whole-paste init preserves mixed-case UTF-8 even under ISTRIP|IUCLC without echoing and restores terminal modes.
+    // 1. Whole-paste init preserves mixed-case UTF-8 even under ISTRIP|IUCLC|INLCR|-ICRNL without echoing and restores terminal modes.
     let root = tempdir().unwrap();
     let dir = root.path().join("store");
     let (mut master, peer) = open_pty();
     let mut initial_attrs = tcgetattr(&peer).unwrap();
     initial_attrs
         .input_modes
-        .insert(InputModes::ISTRIP | InputModes::IUCLC);
+        .insert(InputModes::ISTRIP | InputModes::IUCLC | InputModes::INLCR);
+    initial_attrs.input_modes.remove(InputModes::ICRNL);
     tcsetattr(&peer, OptionalActions::Now, &initial_attrs).unwrap();
     let stdin_fd = peer.try_clone().unwrap();
     let mut child = Process::spawn_with_io(
@@ -1003,7 +1004,7 @@ fn terminal_input_hides_whole_paste_restores_echo_and_flushes_on_signals() {
     wait_hidden(&peer);
     let secret = "Synthetic Éxample Pty Password";
     master
-        .write_all(format!("admin\n{secret}\n{secret}\n").as_bytes())
+        .write_all(format!("admin\r{secret}\r{secret}\r").as_bytes())
         .unwrap();
     assert!(child.wait().success());
     let transcript = drain_master(&mut master);
@@ -1013,8 +1014,9 @@ fn terminal_input_hides_whole_paste_restores_echo_and_flushes_on_signals() {
     assert!(
         restored
             .input_modes
-            .contains(InputModes::ISTRIP | InputModes::IUCLC)
+            .contains(InputModes::ISTRIP | InputModes::IUCLC | InputModes::INLCR)
     );
+    assert!(!restored.input_modes.contains(InputModes::ICRNL));
     assert!(inspect(&dir, 0).contains("Consistent installation"));
     let db = rusqlite::Connection::open(dir.join("hub.sqlite3")).unwrap();
     let phc: String = db

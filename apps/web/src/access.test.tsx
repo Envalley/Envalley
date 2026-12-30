@@ -13,7 +13,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import access from '../../../fixtures/access.json';
 import status from '../../../fixtures/status.json';
 import { check, type Session } from './api.js';
-import { Client, takeInvitation, watchInvitations } from './client.js';
+import { Client, sessionMarker, takeInvitation, watchInvitations } from './client.js';
 import { ClientApp } from './ClientApp.js';
 
 configure({
@@ -189,7 +189,7 @@ function page() {
 
 function open() {
   const client = new Client(null);
-  stop.push(client.connect(status, vi.fn()));
+  stop.push(client.connect(status, vi.fn(), sessionMarker()));
   return client;
 }
 
@@ -1102,7 +1102,7 @@ it.each([
     const delayed = Promise.withResolvers<Response>();
     let navigating = false;
     let removed = false;
-    const calls = serve((name) => {
+    serve((name) => {
       if (name === 'GET /spaces' && navigating && missing === 'list') {
         return delayed.promise;
       }
@@ -1149,20 +1149,22 @@ it.each([
       expect(screen.getByRole('button', { name: team.name + ' (shared)' })).toBeDefined();
       const hidden = visibilityChange();
       let reopened = false;
-      const before = calls.length;
-      hidden(true);
-      hidden(false);
-      await vi.waitFor(() => expect(calls.length).toBeGreaterThan(before));
-      expect(screen.getByText(/Your access to that space changed\. Select it again/)).toBeDefined();
-      expect(screen.queryByLabelText('Token name')).toBeNull();
-      // Explicitly clicking the space button now opens it under the fresh membership.
-      removed = false;
       serve((name) => {
+        if (name === 'GET /spaces') {
+          return Response.json({
+            items: [personal, { ...shared, membershipId: '9'.repeat(32) }],
+          });
+        }
         if (name === 'GET /spaces/' + team.id) {
           reopened = true;
           return Response.json({ ...shared, membershipId: '9'.repeat(32) });
         }
       });
+      hidden(true);
+      hidden(false);
+      await screen.findByText(/Your access to that space changed\. Select it again/);
+      expect(reopened).toBe(false);
+      expect(screen.queryByLabelText('Token name')).toBeNull();
       click(team.name + ' (shared)');
       await screen.findByLabelText('Token name');
       expect(reopened).toBe(true);
@@ -3933,11 +3935,15 @@ it('guards stale sessions, in-flight mutations, private SSH key paste, parallel 
   await screen.findByText(/single-line ssh-ed25519 public key/);
   expect(document.activeElement).toBe(keyField);
   expect(keyCalls.filter(({ route }) => route === 'POST /me/ssh-keys')).toHaveLength(0);
-  input('SSH public key', 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKey comment');
+  const validPublicKey =
+    'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJC synthetic';
+  input('SSH public key', validPublicKey);
   expect(screen.queryByText(/single-line ssh-ed25519 public key/)).toBeNull();
   click('Add key');
   await screen.findAllByText('SSH key registered.');
-  expect(keyCalls.filter(({ route }) => route === 'POST /me/ssh-keys')).toHaveLength(1);
+  const keyPosts = keyCalls.filter(({ route }) => route === 'POST /me/ssh-keys');
+  expect(keyPosts).toHaveLength(1);
+  expect(keyPosts[0]?.init.body).toBe(JSON.stringify({ publicKey: validPublicKey }));
 
   // 6. Parallel Account read reacts immediately to 401 from either endpoint while sibling hangs, aborts sibling before /status resolves, and rechecks after visibilitychange.
   for (const failing of ['ssh-keys', 'tokens'] as const) {
@@ -3995,44 +4001,119 @@ it('guards stale sessions, in-flight mutations, private SSH key paste, parallel 
     expect(screen.queryByRole('button', { name: 'Sign out' })).toBeNull();
   }
 
-  // 7. Keyboard Refresh and Account navigation when session ended (401) focus Sign in heading.
-  for (const trigger of ['Refresh', 'Account'] as const) {
+  // 7. Keyboard Refresh, Account -> 401, Sign out, Sign in, and Retry restore focus cleanly.
+  for (const trigger of ['Refresh', 'Account', 'Sign out'] as const) {
     cleanup();
     let ended = false;
     serve((route) => {
+      if (route === 'DELETE /session') {
+        ended = true;
+        return ok();
+      }
       if (ended && (route === 'GET /session' || route === 'GET /spaces')) {
         return unverified();
       }
     });
     page();
     await screen.findByText(admin.actorId);
-    ended = true;
+    if (trigger !== 'Sign out') {
+      ended = true;
+    }
     const control = button(trigger);
     control.focus();
     await user.keyboard('{Enter}');
     const signInHeading = await screen.findByRole('heading', { level: 1, name: 'Sign in' });
     expect(document.activeElement).toBe(signInHeading);
   }
-});
-
-it('handles token removal -> Account check, Hub restart stale Sign out, queued Sign out across failed password change, initial status race, and secret DOM redaction', async () => {
-  // 1. Navigating from a space to Account during a lost token DELETE still checks the exact token ID (A vs new B with same name).
-  let deleted = false;
-  const replacementToken = { ...token, id: '6'.repeat(32) };
+  // Keyboard Sign in -> dashboard focuses the Personal heading; Retry after 503 focuses Account heading.
+  cleanup();
+  let signedInNow = false;
+  let failOnce = false;
   serve((route) => {
-    if (route === 'GET /me/tokens') {
-      return Response.json({ items: deleted ? [replacementToken] : [token] });
+    if (route === 'POST /session') {
+      signedInNow = true;
+      return snapshot(admin);
     }
-    if (route === 'DELETE /me/tokens/' + token.id) {
-      deleted = true;
-      return Promise.reject(new Error('lost'));
+    if (route === 'GET /session') {
+      return signedInNow ? snapshot(admin) : unverified();
+    }
+    if (failOnce && route === 'GET /me/ssh-keys') {
+      failOnce = false;
+      return unavailable();
     }
   });
   page();
-  await screen.findByText(admin.actorId);
-  click('Revoke token ' + token.name + ' in Personal (private)');
+  await screen.findByLabelText('Login');
+  input('Login', admin.login);
+  const pwInput = screen.getByLabelText('Password');
+  input('Password', password);
+  pwInput.focus();
+  await user.keyboard('{Enter}');
+  const personalHeading = await screen.findByRole('heading', { level: 1, name: 'Personal' });
+  expect(document.activeElement).toBe(personalHeading);
+  failOnce = true;
   click('Account');
-  await screen.findAllByText(/That access is no longer active/);
+  const retryBtn = await screen.findByRole('button', { name: 'Retry' });
+  retryBtn.focus();
+  await user.keyboard('{Enter}');
+  const accountHeading = await screen.findByRole('heading', { level: 1, name: 'Account' });
+  expect(document.activeElement).toBe(accountHeading);
+});
+
+it('verifies token removal symmetrically across Space and Account, shows non-secret IDs, handles Hub restart stale Sign out, and redacts secret DOM dumps', async () => {
+  // 1. Navigating Space -> Account and Account -> original Space during a lost token DELETE both verify the exact token ID (A vs B), and rows show non-secret IDs.
+  const replacementToken = { ...token, id: '6'.repeat(32) };
+  const sshKeyId = '5'.repeat(32);
+  const fingerprint = 'SHA256:' + 's'.repeat(43);
+  for (const dir of [
+    'space-to-account',
+    'account-to-space-deleted',
+    'account-to-space-active',
+  ] as const) {
+    cleanup();
+    let deleted = false;
+    serve((route) => {
+      if (route === 'GET /me/tokens') {
+        const items = deleted && dir !== 'account-to-space-active' ? [replacementToken] : [token];
+        return Response.json({ items });
+      }
+      if (route === 'GET /me/ssh-keys') {
+        return Response.json({
+          items: [{ id: sshKeyId, fingerprint, createdAt: token.createdAt }],
+        });
+      }
+      if (route === 'DELETE /me/tokens/' + token.id) {
+        deleted = true;
+        return Promise.reject(new Error('lost'));
+      }
+    });
+    page();
+    await screen.findByText(admin.actorId);
+    expect(screen.getByText(token.id)).toBeDefined();
+    if (dir === 'space-to-account') {
+      click('Revoke token ' + token.name + ' in Personal (private)');
+      click('Account');
+      await screen.findAllByText(/That access is no longer active/);
+      expect(screen.getByText(sshKeyId)).toBeDefined();
+    } else {
+      click('Account');
+      await screen.findByText(sshKeyId);
+      click('Revoke token ' + token.name + ' in Personal (private)');
+      click('Personal (private)');
+      await screen.findAllByText(
+        dir === 'account-to-space-active'
+          ? /That access is still active/
+          : /That access is no longer active/,
+      );
+    }
+  }
+  // Invitation rows in Manage also display their non-secret invitation ID.
+  cleanup();
+  serve();
+  page();
+  await screen.findByText(admin.actorId);
+  click('Manage spaces');
+  await screen.findByText(access.invitations[0]!.id);
 
   // 2. Hub restart (new runId, same storeId) followed by GET /session 503 hides dead Sign out.
   cleanup();
@@ -4053,69 +4134,7 @@ it('handles token removal -> Account check, Hub restart stale Sign out, queued S
   expect(screen.queryByRole('button', { name: 'Sign out' })).toBeNull();
   expect(screen.getByText('f'.repeat(32))).toBeDefined();
 
-  // 3. Another tab's rejected PUT /me/password (403) does not cancel a queued Sign out for the same live session.
-  cleanup();
-  const holdPrecheck = Promise.withResolvers<Response>();
-  let signedOut = false;
-  let precheckHeld = false;
-  const calls = serve((route) => {
-    if (route === 'GET /session') {
-      if (signedOut) {
-        return unverified();
-      }
-      if (precheckHeld) {
-        precheckHeld = false;
-        return holdPrecheck.promise;
-      }
-      return snapshot(admin);
-    }
-    if (route === 'PUT /me/password') {
-      return Response.json({ error: 'invalid_password' }, { status: 403 });
-    }
-    if (route === 'DELETE /session') {
-      signedOut = true;
-      return ok();
-    }
-  });
-  const tabA = open();
-  await vi.waitFor(() => expect(tabA.snapshot().kind).toBe('dashboard'));
-  const tabB = open();
-  await vi.waitFor(() => expect(tabB.snapshot().kind).toBe('dashboard'));
-  precheckHeld = true;
-  act(() =>
-    tabA.changeCookie({
-      kind: 'password',
-      currentPassword: password,
-      newPassword: password + '2',
-    }),
-  );
-  act(() => tabB.changeCookie({ kind: 'logout' }));
-  holdPrecheck.resolve(snapshot(admin));
-  await vi.waitFor(() => expect(tabB.snapshot().kind).toBe('guest'));
-  expect(calls.filter(({ route }) => route === 'DELETE /session')).toHaveLength(1);
-
-  // 4. Delayed initial GET /status followed by another tab signing into Hub B forces checkStore and displays Hub B's Store ID.
-  cleanup();
-  const initialStatus = Promise.withResolvers<Response>();
-  const hubB = { storeId: 'b'.repeat(32), runId: 'e'.repeat(32) };
-  let statusCount = 0;
-  serve((route) => {
-    if (route === 'GET /status') {
-      statusCount += 1;
-      return statusCount === 1 ? initialStatus.promise : Response.json(hubB);
-    }
-    if (route === 'GET /session') {
-      return snapshot(colleague);
-    }
-  });
-  page();
-  localStorage.setItem(marker, 'other-tab-login');
-  initialStatus.resolve(Response.json(status));
-  await screen.findByText(colleague.actorId);
-  expect(screen.getByText(hubB.storeId)).toBeDefined();
-  await screen.findAllByText(/different Hub/);
-
-  // 5. Testing Library getElementError redacts code.secret from both document-root and secret-root failures.
+  // 3. Testing Library getElementError redacts code.secret from both document-root and secret-root failures.
   cleanup();
   serve((route) => {
     if (route === 'POST /me/tokens') {
@@ -4148,4 +4167,128 @@ it('handles token removal -> Account check, Hub restart stale Sign out, queued S
   expect(docMessage.includes(secret)).toBe(false);
   expect(rootMessage.includes(secret)).toBe(false);
   expect(rootMessage.includes('[redacted secret]')).toBe(true);
+});
+
+it.each(['audit-down', 'pre-click-rotation', 'colleague-swap', 'storage-delete-503'] as const)(
+  'handles concurrent two-tab Sign out reliably (%s)',
+  async (mode) => {
+    const holdPrecheck = Promise.withResolvers<Response>();
+    let signedOut = false;
+    let precheckHeld = false;
+    let auditDown = false;
+    let deleteFails = false;
+    const calls = serve((route, init) => {
+      if (route === 'GET /session') {
+        if (auditDown) {
+          return unavailable();
+        }
+        if (signedOut) {
+          return unverified();
+        }
+        if (mode === 'colleague-swap' && precheckHeld) {
+          return snapshot(colleague);
+        }
+        if (precheckHeld) {
+          precheckHeld = false;
+          return holdPrecheck.promise;
+        }
+        return snapshot(admin);
+      }
+      if (route === 'PUT /me/password') {
+        if (mode === 'audit-down') {
+          auditDown = true;
+          return unavailable();
+        }
+        return Response.json({ error: 'invalid_password' }, { status: 403 });
+      }
+      if (route === 'DELETE /session') {
+        if (mode === 'colleague-swap') {
+          return Response.json({ error: 'stale_session' }, { status: 403 });
+        }
+        if (deleteFails) {
+          deleteFails = false;
+          return unavailable();
+        }
+        expect(header(init, 'X-CSRF-Token') === admin.csrfToken).toBe(true);
+        signedOut = true;
+        return ok();
+      }
+    });
+    const tabA = open();
+    await vi.waitFor(() => expect(tabA.snapshot().kind).toBe('dashboard'));
+    const tabB = open();
+    await vi.waitFor(() => expect(tabB.snapshot().kind).toBe('dashboard'));
+
+    if (mode === 'pre-click-rotation') {
+      localStorage.setItem(marker, 'rotated-before-click');
+      act(() => tabB.changeCookie({ kind: 'logout' }));
+      await vi.waitFor(() => expect(tabB.snapshot().kind).toBe('guest'));
+      expect(calls.filter(({ route }) => route === 'DELETE /session')).toHaveLength(1);
+      return;
+    }
+
+    if (mode === 'colleague-swap') {
+      precheckHeld = true;
+      localStorage.setItem(marker, 'colleague-login');
+      act(() => tabB.changeCookie({ kind: 'logout' }));
+      await vi.waitFor(() => {
+        const snap = tabB.snapshot();
+        expect(snap.kind === 'dashboard' && snap.session.actorId === colleague.actorId).toBe(true);
+      });
+      expect(signedOut).toBe(false);
+      return;
+    }
+
+    precheckHeld = true;
+    act(() =>
+      tabA.changeCookie({
+        kind: 'password',
+        currentPassword: password,
+        newPassword: password + '2',
+      }),
+    );
+    if (mode === 'storage-delete-503') {
+      deleteFails = true;
+    }
+    act(() => tabB.changeCookie({ kind: 'logout' }));
+    if (mode === 'storage-delete-503') {
+      localStorage.setItem(marker, 'tab-a-rotated');
+      window.dispatchEvent(new StorageEvent('storage', { key: marker }));
+    }
+    holdPrecheck.resolve(snapshot(admin));
+    if (mode === 'storage-delete-503') {
+      await vi.waitFor(() => {
+        const snap = tabB.snapshot();
+        expect(
+          snap.kind === 'dashboard' &&
+            Boolean(snap.notice?.text.includes('Could not confirm sign-out')),
+        ).toBe(true);
+      });
+    } else {
+      await vi.waitFor(() => expect(tabB.snapshot().kind).toBe('guest'));
+    }
+    expect(calls.filter(({ route }) => route === 'DELETE /session')).toHaveLength(1);
+  },
+);
+
+it('detects Hub switch during delayed initial GET /status on a cold start with empty localStorage', async () => {
+  expect(localStorage.getItem(marker)).toBeNull();
+  const initialStatus = Promise.withResolvers<Response>();
+  const hubB = { storeId: 'b'.repeat(32), runId: 'e'.repeat(32) };
+  let statusCount = 0;
+  serve((route) => {
+    if (route === 'GET /status') {
+      statusCount += 1;
+      return statusCount === 1 ? initialStatus.promise : Response.json(hubB);
+    }
+    if (route === 'GET /session') {
+      return snapshot(colleague);
+    }
+  });
+  page();
+  localStorage.setItem(marker, 'other-tab-login');
+  initialStatus.resolve(Response.json(status));
+  await screen.findByText(colleague.actorId);
+  expect(screen.getByText(hubB.storeId)).toBeDefined();
+  await screen.findAllByText(/different Hub/);
 });

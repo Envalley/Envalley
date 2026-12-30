@@ -89,7 +89,7 @@ function Tokens({
   );
   return (
     <ul className="entries">
-      {rows.map(({ item: { id, spaceId, name, createdAt }, label, duplicate }) => {
+      {rows.map(({ item: { id, spaceId, name, createdAt }, label }) => {
         const space = names.get(spaceId) ?? spaceId;
         return (
           <Item
@@ -102,7 +102,7 @@ function Tokens({
             <Text size="body-s" color="muted">
               <bdi>{space}</bdi> · Created <When at={createdAt} />
             </Text>
-            {duplicate && <code>{id}</code>}
+            <code>{id}</code>
           </Item>
         );
       })}
@@ -163,6 +163,7 @@ function Keys({ client, keys, login }: { client: Client; keys: SshKey[]; login: 
             onClick={() => client.change({ kind: 'remove', resource: 'ssh-keys', id })}
           >
             <code>{fingerprint}</code>
+            <code>{id}</code>
             <Text size="body-s" color="muted">
               Added <When at={createdAt} />
             </Text>

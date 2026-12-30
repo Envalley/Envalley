@@ -95,7 +95,8 @@ async fn hidden(mut tty: &File, initializing: bool) -> Result<(String, String, S
     let mut hidden = original.clone();
     hidden
         .input_modes
-        .remove(InputModes::ISTRIP | InputModes::IUCLC);
+        .remove(InputModes::ISTRIP | InputModes::IUCLC | InputModes::INLCR | InputModes::IGNCR);
+    hidden.input_modes.insert(InputModes::ICRNL);
     hidden
         .local_modes
         .remove(LocalModes::ECHO | LocalModes::ECHONL);

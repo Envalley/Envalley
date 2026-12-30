@@ -87,6 +87,7 @@ function TeamAccess({
                 onClick={() => client.change({ kind: 'remove', resource: 'invitations', id })}
               >
                 <bdi>{login}</bdi>
+                <code>{id}</code>
                 <Text color="muted" size="body-s">
                   Expires <When at={expiresAt} />
                 </Text>

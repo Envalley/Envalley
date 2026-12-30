@@ -167,7 +167,13 @@ type Pending =
       kind: 'uncertain';
       what: 'password' | 'accept' | 'issue' | 'write' | 'removal' | 'logout' | 'login';
     }
-  | { kind: 'removal'; resource: Removal['resource']; id: string; observed?: Notice }
+  | {
+      kind: 'removal';
+      resource: Removal['resource'];
+      id: string;
+      spaceId?: string;
+      observed?: Notice;
+    }
   | { kind: 'settled'; notice: Notice; scope: 'session' | 'list' };
 
 // One client per window. The signal identifies the current local selection.
@@ -222,7 +228,11 @@ export class Client {
 
   private clearObserved() {
     if (this.pending?.kind === 'removal') {
-      this.pending = { kind: 'removal', resource: this.pending.resource, id: this.pending.id };
+      const { resource, id, spaceId } = this.pending;
+      this.pending =
+        spaceId !== undefined
+          ? { kind: 'removal', resource, id, spaceId }
+          : { kind: 'removal', resource, id };
     }
   }
 
@@ -354,7 +364,7 @@ export class Client {
   connect(
     status: hub.HubStatus,
     publish: (status: hub.HubStatus) => void,
-    initialMarker?: string | null,
+    initialMarker: string | null,
   ) {
     this.connection = { status, publish };
     const onStorage = (event: StorageEvent) => {
@@ -381,7 +391,7 @@ export class Client {
     window.addEventListener('pagehide', hide);
     window.addEventListener('pageshow', restore);
     document.addEventListener('visibilitychange', visibility);
-    this.recheck({ initial: initialMarker === undefined || initialMarker === sessionMarker() });
+    this.recheck({ initial: initialMarker === sessionMarker() });
     return () => {
       window.removeEventListener('storage', onStorage);
       window.removeEventListener('pagehide', hide);
@@ -604,11 +614,13 @@ export class Client {
 
   changeCookie(action: CookieChange) {
     const connection = this.connection;
-    if (!connection || !this.current(this.active.signal)) {
+    if (!connection || (action.kind !== 'logout' && !this.current(this.active.signal))) {
       return;
     }
     const expected = this.session;
-    const beforeGeneration = this.generation;
+    if (action.kind === 'logout' && !expected) {
+      return;
+    }
     const beforeStore = connection.status.storeId;
     const signal = this.begin();
     this.invitation = null;
@@ -623,26 +635,8 @@ export class Client {
         if (this.connection !== connection || connection.status.storeId !== beforeStore) {
           return;
         }
-        let marker: string | null;
-        try {
-          marker = localStorage.getItem(sessionKey);
-        } catch {
-          this.storageBlocked();
-          return;
-        }
-        if (this.generation !== beforeGeneration || marker !== beforeGeneration) {
-          if (!expected) {
-            return;
-          }
-          const live = await hub.getSession(AbortSignal.timeout(10_000));
-          if (
-            this.connection !== connection ||
-            connection.status.storeId !== beforeStore ||
-            !sameSession(live, expected)
-          ) {
-            this.current(this.active.signal);
-            return;
-          }
+        if (this.session === null) {
+          this.session = expected;
         }
       } else {
         if (
@@ -891,7 +885,10 @@ export class Client {
     const keepRemoval =
       this.pending?.kind === 'removal' &&
       this.pending.resource === 'tokens' &&
-      selection.kind === 'account';
+      (selection.kind === 'account' ||
+        (selection.kind === 'space' &&
+          selection.id !== undefined &&
+          selection.id === this.pending.spaceId));
     const carry = keepRemoval
       ? null
       : this.pending?.kind === 'settled' &&
@@ -1037,9 +1034,19 @@ export class Client {
       return;
     }
     const signal = this.begin({ ...view, busy: true, notice: null, secret: null });
+    const tokenSpaceId =
+      action.kind === 'remove' && action.resource === 'tokens'
+        ? view.pane.kind === 'space'
+          ? view.pane.space.id
+          : view.pane.kind === 'account'
+            ? view.pane.tokens.find((item) => item.id === action.id)?.spaceId
+            : undefined
+        : undefined;
     this.pending =
       action.kind === 'remove'
-        ? { kind: 'removal', resource: action.resource, id: action.id }
+        ? tokenSpaceId !== undefined
+          ? { kind: 'removal', resource: action.resource, id: action.id, spaceId: tokenSpaceId }
+          : { kind: 'removal', resource: action.resource, id: action.id }
         : ['invitation', 'automation', 'token'].includes(action.kind)
           ? { kind: 'uncertain', what: 'issue' }
           : { kind: 'uncertain', what: 'write' };

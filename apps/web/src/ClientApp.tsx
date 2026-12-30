@@ -6,6 +6,8 @@ import {
   useRef,
   useState,
   useSyncExternalStore,
+  type FormEvent,
+  type MouseEvent,
 } from 'react';
 import {
   Alert,
@@ -86,29 +88,33 @@ function Access({
       }
     }
   }, [view]);
+  const onClickCapture = (event: MouseEvent) => {
+    const target = event.target instanceof Element ? event.target : null;
+    restoreFocus.current =
+      Boolean(target?.closest('button[data-dismiss]')) ||
+      (event.detail === 0 &&
+        target?.closest(
+          'button[data-remove], nav button, button[data-refresh], button[data-signout], button[data-retry]',
+        ) === document.activeElement)
+        ? 'control'
+        : 'none';
+  };
+  const onSubmitCapture = (event: FormEvent) => {
+    restoreFocus.current = event.target instanceof HTMLFormElement ? 'form' : 'none';
+  };
   const signOut = (
-    <Button variant="secondary" size="s" onClick={() => client.changeCookie({ kind: 'logout' })}>
+    <Button
+      variant="secondary"
+      size="s"
+      data-signout=""
+      onClick={() => client.changeCookie({ kind: 'logout' })}
+    >
       Sign out
     </Button>
   );
   if (view.kind === 'dashboard') {
     return (
-      <div
-        className="signed-in"
-        onClickCapture={(event) => {
-          const target = event.target instanceof Element ? event.target : null;
-          restoreFocus.current =
-            Boolean(target?.closest('button[data-dismiss]')) ||
-            (event.detail === 0 &&
-              target?.closest('button[data-remove], nav button, button[data-refresh]') ===
-                document.activeElement)
-              ? 'control'
-              : 'none';
-        }}
-        onSubmitCapture={(event) => {
-          restoreFocus.current = event.target instanceof HTMLFormElement ? 'form' : 'none';
-        }}
-      >
+      <div className="signed-in" onClickCapture={onClickCapture} onSubmitCapture={onSubmitCapture}>
         <header className="heading">
           <Wordmark />
           <div className="actions">
@@ -122,7 +128,7 @@ function Access({
     );
   }
   return (
-    <div className="entry-area">
+    <div className="entry-area" onClickCapture={onClickCapture} onSubmitCapture={onSubmitCapture}>
       <Wordmark />
       {view.kind === 'waiting' && <Spinner size="s" tone="accent" aria-label="Checking access" />}
       {view.kind === 'problem' && (
@@ -131,7 +137,7 @@ function Access({
             <AlertTitle>{view.message}</AlertTitle>
             {view.retry && (
               <AlertActions>
-                <Button size="s" onClick={() => client.refresh()}>
+                <Button size="s" data-retry="" onClick={() => client.refresh()}>
                   Retry
                 </Button>
                 {view.canSignOut && signOut}
