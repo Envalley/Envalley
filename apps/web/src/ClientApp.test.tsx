@@ -3,6 +3,7 @@ import userEvent from '@testing-library/user-event';
 import { afterEach, expect, it, vi } from 'vitest';
 import example from '../../../fixtures/status.json';
 import { ClientApp } from './ClientApp.js';
+import type { HubStatus } from './api.js';
 
 afterEach(() => {
   cleanup();
@@ -23,6 +24,13 @@ function expectError() {
   expect(text).not.toContain('private detail');
 }
 
+function expectIds(pair: HubStatus) {
+  const value = (label: string) =>
+    screen.getByText(label).closest('dt')?.nextElementSibling?.textContent;
+  expect(value('Store ID')).toBe(pair.storeId);
+  expect(value('Run ID')).toBe(pair.runId);
+}
+
 it('announces loading and then both IDs from the response without polling', async () => {
   vi.useFakeTimers();
   const pending = Promise.withResolvers<Response>();
@@ -40,8 +48,7 @@ it('announces loading and then both IDs from the response without polling', asyn
   await act(() => vi.advanceTimersByTimeAsync(30_000));
   expect(screen.getByRole('status')).toBe(region);
   expect(region.textContent).toContain('Connected');
-  expect(screen.getByText(example.storeId)).toBeDefined();
-  expect(screen.getByText(example.runId)).toBeDefined();
+  expectIds(example);
   expect(request).toHaveBeenCalledTimes(1);
 });
 
@@ -72,7 +79,7 @@ it('recovers from a network failure with one new request', async () => {
   expectError();
   await user.click(retry);
   await screen.findByText('Connected');
-  expect(screen.getByText(example.runId)).toBeDefined();
+  expectIds(example);
   expect(request).toHaveBeenCalledTimes(2);
 });
 
@@ -87,8 +94,7 @@ it('keeps a completed response when rendering crosses the deadline', async () =>
     await vi.advanceTimersByTimeAsync(1);
   });
   expect(screen.getByRole('status').textContent).toContain('Connected');
-  expect(screen.getByText(example.storeId)).toBeDefined();
-  expect(screen.getByText(example.runId)).toBeDefined();
+  expectIds(example);
 });
 
 it('times out at five seconds, accepts keyboard retry and ignores a late answer', async () => {
@@ -126,8 +132,7 @@ it('times out at five seconds, accepts keyboard retry and ignores a late answer'
   });
   expect(screen.getByRole('status')).toBe(region);
   expect(region.textContent).toContain('Connected');
-  expect(screen.getByText(fresh.storeId)).toBeDefined();
-  expect(screen.getByText(fresh.runId)).toBeDefined();
+  expectIds(fresh);
   expect(screen.queryByText(example.runId)).toBeNull();
 });
 
