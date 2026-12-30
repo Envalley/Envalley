@@ -60,6 +60,12 @@ address appears. Use a known free loopback port and poll the API directly.
 Check that GET works, both SIGINT and SIGTERM allow a clean exit on their
 respective runs, and the next Hub can reopen the store.
 
+With the same full pipe on stdout and stderr, run `init` on a new path.
+Expect exit 0 within two seconds and a store that opens successfully.
+While its owner is idle, run a second `serve` with `PORT=0` and both outputs
+on the full pipe. Expect exit 1 within two seconds, with unchanged IDs from
+the owner. Keep the reader open without draining the pipe until each exit.
+
 In a disposable container, bind the complete test directory at two paths.
 Start the Hub on the first path and verify that the second reports a busy
 store. Also bind just its `hub.sqlite3` into a separate empty directory.

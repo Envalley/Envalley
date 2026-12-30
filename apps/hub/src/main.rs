@@ -6,6 +6,9 @@ use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::Path,
     process::ExitCode,
+    sync::mpsc,
+    thread,
+    time::Duration,
 };
 
 use anyhow::{Context, Result, bail};
@@ -22,9 +25,28 @@ async fn main() -> ExitCode {
     match run().await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            let _ = writeln!(io::stderr(), "envalley-hub: {error:#}");
+            report_result(io::stderr(), format!("envalley-hub: {error:#}"));
             ExitCode::FAILURE
         }
+    }
+}
+
+// A stalled pipe reader must not hold up the HTTP runtime or keep the CLI alive.
+fn write_in_background(
+    mut output: impl Write + Send + 'static,
+    line: String,
+) -> io::Result<mpsc::Receiver<()>> {
+    let (sent, done) = mpsc::channel();
+    thread::Builder::new().spawn(move || {
+        let _ = writeln!(output, "{line}");
+        let _ = sent.send(());
+    })?;
+    Ok(done)
+}
+
+fn report_result(output: impl Write + Send + 'static, line: String) {
+    if let Ok(done) = write_in_background(output, line) {
+        let _ = done.recv_timeout(Duration::from_millis(250));
     }
 }
 
@@ -40,7 +62,7 @@ async fn run() -> Result<()> {
     match action.to_str() {
         Some("init") => {
             Store::init(dir).with_context(|| format!("Cannot initialize {}", dir.display()))?;
-            let _ = writeln!(io::stdout(), "Initialized {}", dir.display());
+            report_result(io::stdout(), format!("Initialized {}", dir.display()));
             Ok(())
         }
         Some("serve") => {
@@ -83,11 +105,7 @@ async fn serve(addr: SocketAddr, routes: Router, store: Store) -> Result<()> {
         .await
         .with_context(|| format!("Cannot bind {addr}. Check HOST and PORT"))?;
     let address = listener.local_addr()?;
-    // A stalled log reader must not block HTTP or signal handling on the runtime thread.
-    std::thread::Builder::new()
-        .spawn(move || {
-            let _ = writeln!(io::stdout(), "Listening on http://{address}");
-        })
+    write_in_background(io::stdout(), format!("Listening on http://{address}"))
         .context("Cannot start listener notification")?;
     axum::serve(listener, routes)
         .with_graceful_shutdown(async move {

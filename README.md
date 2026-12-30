@@ -26,6 +26,8 @@ Open [http://127.0.0.1:8080/](http://127.0.0.1:8080/) and compare both IDs with
 `HOST` (an IP address) or `PORT` (decimal 0–65535, with 0 for an available port).
 Keep the listener on loopback. The status endpoint has no authentication or TLS.
 Stop with Ctrl+C or SIGTERM. Wait for exit before starting another instance.
+Check the exit code of `init` and failed launches. A stalled output pipe
+can prevent the last message from reaching its reader.
 
 `init` creates a new private directory (mode 0700 before any additional umask
 restrictions), commits one store ID and exits. `serve` requires the existing

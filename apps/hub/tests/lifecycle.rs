@@ -3,7 +3,7 @@ mod support;
 use std::{
     collections::HashSet,
     fs::{self, Permissions},
-    io::Read,
+    io::{self, Read},
     net::TcpListener,
     os::unix::{
         fs::{MetadataExt, PermissionsExt, symlink},
@@ -14,7 +14,10 @@ use std::{
 };
 
 use rusqlite::{Connection, OpenFlags, types::Value};
-use rustix::process::Signal;
+use rustix::{
+    fs::{OFlags, fcntl_getfl, fcntl_setfl},
+    process::Signal,
+};
 use support::{Process, status};
 use tempfile::tempdir;
 
@@ -25,7 +28,10 @@ fn hub() -> Command {
 }
 
 fn fail(cmd: &mut Command, reason: &str) {
-    let mut process = Process::spawn(cmd.stderr(Stdio::piped()));
+    assert_failure(Process::spawn(cmd.stderr(Stdio::piped())), reason);
+}
+
+fn assert_failure(mut process: Process, reason: &str) {
     let code = process.wait();
     let mut error = String::new();
     process
@@ -76,8 +82,13 @@ fn init_has_one_winner_and_never_replaces_a_directory() {
     let dir = root.path().join("store");
     let mut first = Process::spawn(hub().arg("init").arg(&dir).stderr(Stdio::piped()));
     let mut second = Process::spawn(hub().arg("init").arg(&dir).stderr(Stdio::piped()));
-    let codes = [first.wait().code(), second.wait().code()];
-    assert!(matches!(codes, [Some(0), Some(1)] | [Some(1), Some(0)]));
+    let loser = if first.wait().success() {
+        second
+    } else {
+        assert!(second.wait().success());
+        first
+    };
+    assert_failure(loser, "Cannot create data directory");
     assert_eq!(fs::metadata(&dir).unwrap().mode() & 0o777, 0o700);
     let id = read_id(&dir);
     fail(hub().arg("init").arg(&dir), "Cannot create data directory");
@@ -98,6 +109,38 @@ fn init_has_one_winner_and_never_replaces_a_directory() {
     assert!(empty.read_dir().unwrap().next().is_none());
     init(&root.path().join("another"));
     assert_ne!(id, read_id(&root.path().join("another")));
+}
+
+#[test]
+fn a_full_output_pipe_cannot_hold_up_init_or_a_competing_server() {
+    let root = tempdir().unwrap();
+    let dir = root.path().join("store");
+    let (_reader, mut writer) = io::pipe().unwrap();
+    let flags = fcntl_getfl(&writer).unwrap();
+    fcntl_setfl(&writer, flags | OFlags::NONBLOCK).unwrap();
+    let error = io::copy(&mut io::repeat(0), &mut writer).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+    fcntl_setfl(&writer, flags).unwrap();
+
+    let run = |action: &str| {
+        Process::spawn_with_stdout(
+            hub()
+                .arg(action)
+                .arg(&dir)
+                .stderr(writer.try_clone().unwrap()),
+            writer.try_clone().unwrap(),
+        )
+        .wait()
+        .code()
+    };
+    assert_eq!(run("init"), Some(0));
+    let mut owner = serve(&dir);
+    let addr = owner.address();
+    let pair = status(addr);
+    assert_eq!(run("serve"), Some(1));
+    assert_eq!(status(addr), pair);
+    owner.signal(Signal::TERM);
+    assert!(owner.wait().success());
 }
 
 #[test]

@@ -19,20 +19,25 @@ pub struct Process {
 
 impl Process {
     pub fn spawn(command: &mut Command) -> Self {
+        Self::spawn_with_stdout(command, Stdio::piped())
+    }
+
+    pub fn spawn_with_stdout(command: &mut Command, output: impl Into<Stdio>) -> Self {
         let mut child = command
             .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
+            .stdout(output)
             .spawn()
             .unwrap();
-        let pipe = child.stdout.take().unwrap();
         let (sender, stdout) = mpsc::channel();
-        thread::spawn(move || {
-            for line in BufReader::new(pipe).lines() {
-                if sender.send(line.unwrap()).is_err() {
-                    break;
+        if let Some(pipe) = child.stdout.take() {
+            thread::spawn(move || {
+                for line in BufReader::new(pipe).lines() {
+                    if sender.send(line.unwrap()).is_err() {
+                        break;
+                    }
                 }
-            }
-        });
+            });
+        }
         Self { child, stdout }
     }
 
