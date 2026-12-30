@@ -309,6 +309,21 @@ fn reject_unchanged(dir: &Path, reason: &str, data: &[&str]) {
 }
 
 #[test]
+fn initialized_metadata_rejects_another_key() {
+    let root = tempdir().unwrap();
+    let dir = root.path().join("store");
+    init(&dir);
+    let id = read_id(&dir);
+    let db = Connection::open(dir.join("hub.sqlite3")).unwrap();
+    let error = db.execute("UPDATE hub_metadata SET id=2", []).unwrap_err();
+    assert_eq!(
+        error.sqlite_error().unwrap().extended_code.get(),
+        rusqlite::ffi::SQLITE_CONSTRAINT_CHECK
+    );
+    assert_eq!(read_id(&dir), id);
+}
+
+#[test]
 fn unsuitable_sqlite_data_never_triggers_repairs() {
     for (change, reason) in [
         ("PRAGMA journal_mode=DELETE", "Expected WAL"),
@@ -393,10 +408,14 @@ fn foreign_database_keeps_its_schema_journal_mode_and_row() {
     Connection::open(&path)
         .unwrap()
         .execute_batch(
-            "PRAGMA journal_mode=DELETE;
+            "PRAGMA journal_mode=WAL;
              CREATE TABLE example(value TEXT);
              INSERT INTO example VALUES ('leave me here')",
         )
         .unwrap();
-    reject_unchanged(root.path(), "Expected WAL", &["SELECT * FROM example"]);
+    reject_unchanged(
+        root.path(),
+        "Unexpected hub_metadata schema",
+        &["SELECT * FROM example"],
+    );
 }
