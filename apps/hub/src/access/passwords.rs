@@ -7,7 +7,6 @@ use std::{
 
 use rusqlite::{OptionalExtension, Row, params};
 use serde_json::json;
-use unicode_normalization::UnicodeNormalization;
 
 use super::{
     Access, Owner, Revoke,
@@ -67,6 +66,21 @@ impl Limits {
         queue.push_back(now);
         Ok(())
     }
+
+    // Called in the same owner command that added this attempt. A busy
+    // worker pool must leave the caller's minute slot available for retry.
+    fn release(&mut self, work: &Work) {
+        match work {
+            Work::Login(..) | Work::Accept(..) => {
+                self.attempts.pop_back();
+            }
+            Work::Change { account, .. } => {
+                if let Some(queue) = self.changes.get_mut(&account.version.actor) {
+                    queue.pop_back();
+                }
+            }
+        }
+    }
 }
 
 struct AccountVersion {
@@ -118,8 +132,7 @@ enum Verified {
 impl Work {
     fn compute(self) -> Result<Verified> {
         match self {
-            Self::Login(known, raw) => {
-                let password: String = raw.nfc().collect();
+            Self::Login(known, password) => {
                 let Some(account) = known else {
                     // Unknown and known logins use one identical Argon2 work factor.
                     security::hash(&password)?;
@@ -135,7 +148,7 @@ impl Work {
                 current,
                 new,
             } => {
-                if !security::verify(&current.nfc().collect::<String>(), &account.phc)? {
+                if !security::verify(&current, &account.phc)? {
                     return Err(Error::new(403, "invalid_password"));
                 }
                 Ok(Verified::Change(account.version, security::hash(&new)?))
@@ -154,22 +167,20 @@ impl Access {
         command: Command,
         mut event: Event,
     ) -> Result<Response> {
-        let (credentials, event, work) = self
+        let computations = self.computations.clone();
+        let (credentials, event, work, permit) = self
             .call(false, move |owner| {
-                match owner.prepare(&credentials, command, &mut event) {
-                    Ok(work) => Ok((credentials, event, work)),
-                    Err(error) => Err(owner.deny(event, error)),
-                }
+                let work = match owner.prepare(&credentials, command, &mut event) {
+                    Ok(work) => work,
+                    Err(error) => return Err(owner.deny(event, error)),
+                };
+                let Ok(permit) = computations.try_acquire_owned() else {
+                    owner.limits.release(&work);
+                    return Err(owner.deny(event, Error::limited(1)));
+                };
+                Ok((credentials, event, work, permit))
             })
             .await?;
-        let Ok(permit) = self.computations.clone().try_acquire_owned() else {
-            return self
-                .call(
-                    false,
-                    move |owner| Err(owner.deny(event, Error::limited(1))),
-                )
-                .await;
-        };
         #[cfg(test)]
         let pause = self.pauses.lock().unwrap().pop_front();
         let verified = tokio::task::spawn_blocking(move || {
@@ -225,6 +236,7 @@ impl Owner {
             Command::SignIn(input) => {
                 self.logged_out(credentials, event)?;
                 let login = security::login(&input.login).ok_or(BAD_REQUEST)?;
+                let password = security::password_input(&input.password).ok_or(BAD_REQUEST)?;
                 self.limits.attempt(now.boot, Some(&login))?;
                 let known = self
                     .db
@@ -236,13 +248,15 @@ impl Owner {
                         account,
                     )
                     .optional()?;
-                Ok(Work::Login(known, input.password))
+                Ok(Work::Login(known, password))
             }
             Command::ChangePassword(input) => {
                 let user = self.authenticate(credentials, event, false)?;
                 if user.method != Method::Session {
                     return Err(FORBIDDEN);
                 }
+                let current =
+                    security::password_input(&input.current_password).ok_or(BAD_REQUEST)?;
                 self.limits.change(now.boot, &user.actor)?;
                 let account = self.db.query_one(
                     "SELECT actor_id, login, revision, phc FROM accounts WHERE actor_id=?",
@@ -253,7 +267,7 @@ impl Owner {
                     .ok_or(BAD_REQUEST)?;
                 Ok(Work::Change {
                     account,
-                    current: input.current_password,
+                    current,
                     new,
                 })
             }

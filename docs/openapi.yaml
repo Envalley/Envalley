@@ -117,9 +117,9 @@ paths:
       summary: Sign in with a local account
       description: |
         Sign out of any active session first or receive 409 conflict.
-        An unknown login and an incorrect password both give 401
-        invalid_credentials. Sessions last up to 12 hours without renewal
-        and end when the Hub restarts.
+        For input in the documented format, an unknown login and an
+        incorrect password both give 401 invalid_credentials. Sessions
+        last up to 12 hours without renewal and end when the Hub restarts.
       security: []
       parameters:
         - { $ref: '#/components/parameters/Origin' }
@@ -1082,7 +1082,7 @@ components:
       type: string
       format: password
       writeOnly: true
-      pattern: '^[^\u0000\r\n]+$'
+      pattern: '^[^\u0000\r\n]+(?![\s\S])'
       description: |
         Use 15 to 256 Unicode scalar values after NFC normalization.
         Case and spaces are preserved. A new password cannot match the

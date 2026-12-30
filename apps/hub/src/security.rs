@@ -85,14 +85,17 @@ pub fn login(raw: &str) -> Option<String> {
     .then(|| raw.to_ascii_lowercase())
 }
 
+pub fn password_input(raw: &str) -> Option<String> {
+    const MAX: usize = 256;
+    let value: String = raw.nfc().take(MAX + 1).collect();
+    ((15..=MAX).contains(&value.chars().count()) && !value.contains(['\r', '\n', '\0']))
+        .then_some(value)
+}
+
 pub fn password(login: &str, raw: &str) -> Option<String> {
-    let value: String = raw.nfc().collect();
+    let value = password_input(raw)?;
     let first = value.chars().next()?;
-    ((15..=256).contains(&value.chars().count())
-        && !value.contains(['\r', '\n', '\0'])
-        && !value.eq_ignore_ascii_case(login)
-        && value.chars().any(|c| c != first))
-    .then_some(value)
+    (!value.eq_ignore_ascii_case(login) && value.chars().any(|c| c != first)).then_some(value)
 }
 
 fn argon() -> Argon2<'static> {
@@ -172,6 +175,7 @@ mod tests {
             assert!(password(admin, raw).is_none());
         }
         assert!(password(admin, &"🙂a".repeat(128)).is_some());
+        assert!(password_input(&"e\u{301}".repeat(256)).is_some());
         assert_eq!(
             password(admin, " 123456789012e\u{301} ").as_deref(),
             Some(" 123456789012é ")

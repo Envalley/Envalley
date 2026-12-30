@@ -28,6 +28,61 @@ pub(super) fn check_network_wait(elapsed: Duration) {
     }
 }
 
+async fn large_response() -> Body {
+    Body::from(vec![0; 16 * 1024 * 1024])
+}
+
+#[tokio::test]
+async fn stalled_response_releases_the_connection_while_serving() {
+    use rustix::net::sockopt::{set_tcp_user_timeout, tcp_user_timeout};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpStream,
+        time::timeout,
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("store");
+    Store::init(&dir, "admin", &crate::security::secret()).unwrap();
+    let hub = Hub::start(Store::open(&dir).unwrap(), "http://localhost:9000").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let control = rustix::io::dup(&listener).unwrap();
+    let (stop, closed) = tokio::sync::oneshot::channel();
+    let routes = router(&hub).route("/large", get(large_response));
+    let task = tokio::spawn(super::serve(listener, routes, hub, async {
+        closed.await.unwrap()
+    }));
+    // The first exchange proves that the accept loop has started.
+    let mut health = TcpStream::connect(address).await.unwrap();
+    health
+        .write_all(b"GET /api/status HTTP/1.1\r\nHost: localhost:9000\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut response = Vec::new();
+    health.read_to_end(&mut response).await.unwrap();
+    assert!(response.starts_with(b"HTTP/1.1 200"));
+    assert_eq!(tcp_user_timeout(&control).unwrap(), 30_000);
+    // Shorten the actual listener setting before opening the stalled reader.
+    set_tcp_user_timeout(&control, 400).unwrap();
+    drop(control);
+    let mut client = TcpStream::connect(address).await.unwrap();
+    client
+        .write_all(b"GET /large HTTP/1.1\r\nHost: localhost:9000\r\n\r\n")
+        .await
+        .unwrap();
+    client.read_exact(&mut [0; 16]).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    // A surviving connection would still need five seconds to drain.
+    stop.send(()).unwrap();
+    timeout(Duration::from_secs(2), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    drop(client);
+}
+
 async fn server() {
     let mut term = signal(SignalKind::terminate()).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -45,10 +100,7 @@ async fn server() {
                 "finished"
             }),
         )
-        .route(
-            "/large",
-            get(|| async { Body::from(vec![0; 16 * 1024 * 1024]) }),
-        )
+        .route("/large", get(large_response))
         .layer(axum::middleware::from_fn(
             |req: Request, next: axum::middleware::Next| async move {
                 if req.uri().path() == "/api/session" {

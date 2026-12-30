@@ -158,23 +158,24 @@ Observe both endpoints close within five seconds. Already accepted bytes
 can still arrive. Release a pending opening only after readmission and verify
 it fails. Confirm the other person, spaces and automation keep transferring.
 
-For an independent audit check, stop the test Hub. Use a read-only SQLite
-connection to the complete store. Compare membership IDs, initiators,
-affected actors and event order with the observed outcomes. `inspect` only
-shows the most recent 100 events. For earlier decisions, select just the
-fields needed for comparison.
+For an independent audit check of the browser and HTTP scenarios, stop that
+Hub and open its complete store through a read-only SQLite connection.
+Compare membership IDs, initiators, affected actors and event order with the
+observed outcomes. `inspect` shows the most recent 100 events. Select the
+fields needed for comparison when checking earlier decisions.
 
 ```sql
 SELECT sequence, action, initiator, subject_id, credential_kind, credential_id,
-       space_id, target_id, grant_id, attempt_id, result, reason, suppressed
+       space_id, target_id, grant_id, result, reason, suppressed
 FROM access_events
-WHERE action IN ('remove_member', 'pending', 'open', 'stop', 'close', 'confirmed')
+WHERE action IN ('add_member', 'remove_member', 'revoke_token', 'revoke_automation')
 ORDER BY sequence;
 ```
 
-Match an excluded membership to channel events by `grant_id`, and phases by
-`attempt_id`. The real browser scenarios exercise HTTP. Only the paired-stream
-tests create channel events. A local close alone produces no peer confirmation.
+The paired-stream test checks its own temporary database before removing it.
+It matches an excluded membership to channel events by `grant_id` and
+matches phases by `attempt_id`. It also checks that a local close alone
+produces no peer confirmation.
 
 To exercise a storage failure, use a small dedicated test filesystem for
 one disposable store. Establish two browser sessions. Fill only that filesystem

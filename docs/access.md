@@ -102,6 +102,10 @@ The browser schedules a fresh check using the difference between `expiresAt`
 and `Date`, even when the client clock differs. Turning back the Hub clock
 cannot extend a session past 12 hours of elapsed time.
 
+The Hub uses Linux TCP user timeouts to release sockets with unacknowledged
+writes or a closed receive window. An accepted database operation can finish
+after its client disconnects. Check the current state before retrying.
+
 For example, after signing in, use `GET /api/admin/spaces/{spaceId}/access`
 to read the current revision. If it is 4, the body for
 `POST /api/admin/spaces/{spaceId}/members` for an existing account can be

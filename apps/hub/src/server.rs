@@ -44,6 +44,9 @@ pub async fn serve(
     hub: Hub,
     stop: impl Future<Output = ()>,
 ) -> Result<()> {
+    // Accepted sockets inherit the Linux limit on unacknowledged or
+    // zero-window writes. An idle database decision has no such deadline.
+    rustix::net::sockopt::set_tcp_user_timeout(&listener, 30_000)?;
     let (closing, _) = watch::channel(());
     let mut connections = JoinSet::new();
     let mut retry_at = None;

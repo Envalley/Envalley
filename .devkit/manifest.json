@@ -2,7 +2,7 @@
   "schemaVersion": 2,
   "version": "0.6.0",
   "releaseIdentity": "1e3a61daf9a5a1527dd049d9f04f84a42ec22aaba783b66d16cbc95af285914c",
-  "generation": "8af700ce-d128-4d38-a551-3bac05183846",
+  "generation": "0781668e-b256-4d44-a5ac-319a7d200ee9",
   "packageMode": "registry",
   "managed": {
     ".devkit/compose.apps.yaml": {
@@ -117,10 +117,10 @@
     "version": 1,
     "lock": "5f978a4b9c186bf9a39ea1f794af25a1f369faf67d203f69fc87c23874e71f61",
     "inputs": {
-      "digest": "694847ada9dd804dca6d1e29c883056d92b63f92075d72d4799b292c81fe77a3",
+      "digest": "3a305da102ef7a0d70904f4f715d9035820a6f766efc40356014fa2543e4230a",
       "policy": "e7ab68842a4f57bea751a1f95169d856e53c565626c706a4f77ee11a26de14ce",
       "members": {
-        "apps/hub": "f6325be022dc2b93a926c504579def7c4d5c7747206a0635bc70bdad6f142536"
+        "apps/hub": "2a4611527d2ee1f51001aa7e0c93680318fa00059b9add94dadc1dadb224c28d"
       },
       "locals": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
     }

@@ -263,6 +263,15 @@ async fn membership_and_tokens_are_bound_to_the_exact_space_and_grant_across_res
     // The failed stale requests left no third membership or token.
     {
         let db = store.read_only();
+        let denied: i64 = db
+            .query_one(
+                "SELECT count(*) FROM access_events WHERE action='read_space' AND result='denied'
+            AND credential_id=?1 AND target_id=?2 AND space_id=?2 AND grant_id IS NULL",
+                [id(&first_token), &second],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(denied, 1);
         for (table, old, current) in [
             (
                 "memberships",

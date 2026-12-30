@@ -149,7 +149,7 @@ struct Slow {
     endpoint: DuplexStream,
     prefix: usize,
     paused: Option<oneshot::Sender<()>>,
-    ready: oneshot::Receiver<()>,
+    ready: Option<oneshot::Receiver<()>>,
 }
 
 impl AsyncRead for Slow {
@@ -179,8 +179,11 @@ impl AsyncWrite for Slow {
         if let Some(paused) = self.paused.take() {
             let _ = paused.send(());
         }
-        if Pin::new(&mut self.ready).poll(cx).is_pending() {
-            return Poll::Pending;
+        if let Some(ready) = &mut self.ready {
+            if Pin::new(ready).poll(cx).is_pending() {
+                return Poll::Pending;
+            }
+            self.ready = None;
         }
         Pin::new(&mut self.endpoint).poll_write(cx, data)
     }
@@ -208,7 +211,7 @@ async fn slow(
         endpoint: b,
         prefix,
         paused: Some(paused),
-        ready,
+        ready: Some(ready),
     };
     let active = opening
         .activate(&hub.access, target.clone(), [Box::new(a), Box::new(slow)])
@@ -302,7 +305,7 @@ async fn exclusion_under_backpressure_stops_exact_grants_before_acknowledgement(
     for control in &mut controls {
         control.exchange().await;
     }
-    for user in [&a, &b] {
+    for user in [&a, &b, &t1] {
         assert!(matches!(
             hub.access
                 .pending(
@@ -404,12 +407,28 @@ async fn exclusion_under_backpressure_stops_exact_grants_before_acknowledgement(
     let db = store.read_only();
     let admin_id = admin_id.as_str().unwrap();
     let actor = actor.as_str().unwrap();
-    for target in [&primary, &secondary] {
-        assert!(db.prepare(
-            "SELECT 1 FROM access_events WHERE action='pending' AND result='denied'
-             AND reason='not_found' AND initiator=? AND space_id=? AND target_id=? AND grant_id IS NULL"
-        ).unwrap().exists(params![actor, target.space, target.id]).unwrap());
+    // A wrong parent and an out-of-scope token are separate denials. Both
+    // must identify the actual target without borrowing the token's grant.
+    for (who, kind, expected) in [
+        (actor, "token", 2),
+        (actor, "session", 1),
+        (admin_id, "session", 1),
+    ] {
+        let denied: i64 = db
+            .query_one(
+                "SELECT count(*) FROM access_events WHERE action='pending' AND result='denied'
+             AND reason='not_found' AND initiator=? AND credential_kind=?
+             AND space_id=? AND target_id=? AND grant_id IS NULL",
+                params![who, kind, secondary.space, secondary.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(denied, expected);
     }
+    assert!(db.prepare(
+        "SELECT 1 FROM access_events WHERE action='pending' AND result='denied'
+         AND reason='not_found' AND initiator=? AND space_id=? AND target_id=? AND grant_id IS NULL"
+    ).unwrap().exists(params![actor, primary.space, primary.id]).unwrap());
     assert!(
         db.prepare(
             "SELECT 1 FROM access_events WHERE action='remove_member' AND initiator=?
@@ -673,14 +692,16 @@ async fn opening_timeout_covers_both_undelivered_replies() {
             .await,
         Ok(1)
     );
+    let resume = pause(&hub).await;
     time.advance(30, 30);
     let registration = registering.await;
     assert!(matches!(registration, Err(NOT_FOUND)));
+    resume.send(()).unwrap();
 
     let ticket = pending(&hub, &user, &target).await.unwrap();
     let release = pause(&hub).await;
     let (ends, peers) = endpoints();
-    let opening = enqueue(ticket.activate(&hub.access, target, ends));
+    let opening = enqueue(ticket.activate(&hub.access, target.clone(), ends));
     release.send(()).unwrap();
     assert_eq!(
         hub.access
@@ -692,6 +713,89 @@ async fn opening_timeout_covers_both_undelivered_replies() {
     // Cleanup must work even when the opener is never scheduled again.
     expect_eof(peers).await;
     assert!(matches!(opening.await, Err(NOT_FOUND)));
+
+    // Delivery must also check the deadline before the next cleanup sweep.
+    let ticket = pending(&hub, &user, &target).await.unwrap();
+    let release = pause(&hub).await;
+    let (ends, peers) = endpoints();
+    let opening = enqueue(ticket.activate(&hub.access, target, ends));
+    release.send(()).unwrap();
+    let resume = pause(&hub).await;
+    time.advance(30, 30);
+    assert!(matches!(opening.await, Err(NOT_FOUND)));
+    expect_eof(peers).await;
+    resume.send(()).unwrap();
+    hub.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn cancellation_owns_both_ends_before_poll_and_during_the_opening_decision() {
+    let store = Installation::new();
+    let hub = store.start();
+    let user = Client::new(&hub).login("admin", &store.password).await;
+    let team = user.team("Team").await;
+    let target = object(&hub, &team).await;
+
+    let ticket = pending(&hub, &user, &target).await.unwrap();
+    let (ends, peers) = endpoints();
+    let release = pause(&hub).await;
+    disconnect(ticket.activate(&hub.access, target.clone(), ends));
+    expect_eof(peers).await;
+    release.send(()).unwrap();
+
+    let ticket = pending(&hub, &user, &target).await.unwrap();
+    let (ready, point) = oneshot::channel();
+    let (release, resume) = std::sync::mpsc::channel();
+    hub.access
+        .call(false, move |owner| {
+            owner.opening_pause = Some(Pause { ready, resume });
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let (ends, peers) = endpoints();
+    let opening = enqueue(ticket.activate(&hub.access, target.clone(), ends));
+    timeout(DEADLINE, point).await.unwrap().unwrap();
+    drop(opening);
+    expect_eof(peers).await;
+    release.send(()).unwrap();
+
+    let ticket = pending(&hub, &user, &target).await.unwrap();
+    let (ends, peers) = endpoints();
+    let not_polled = ticket.activate(&hub.access, target, ends);
+    hub.stop();
+    expect_eof(peers).await;
+    drop(not_polled);
+    hub.shutdown().await.unwrap();
+    let db = store.read_only();
+    assert!(
+        !db.prepare("SELECT 1 FROM access_events WHERE action='open' AND result='allowed'")
+            .unwrap()
+            .exists([])
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn a_simultaneous_opening_timeout_still_expires_the_whole_session() {
+    let store = Installation::new();
+    let (hub, time) = store.timed();
+    let user = Client::new(&hub).login("admin", &store.password).await;
+    let team = user.team("Team").await;
+    let target = object(&hub, &team).await;
+    let (channel, release) = slow(&hub, &user, &target, 0).await;
+    let ticket = pending(&hub, &user, &target).await.unwrap();
+    let resume = pause(&hub).await;
+    time.advance(43200, 30);
+    let (ends, peers) = endpoints();
+    let opening = ticket.activate(&hub.access, target, ends);
+    time.advance(-43200, 0);
+    release.send(()).unwrap();
+    channel.closed().await;
+    expect_eof(peers).await;
+    resume.send(()).unwrap();
+    assert!(matches!(opening.await, Err(NOT_FOUND)));
+    user.call("GET", "/session", Value::Null, 401).await;
     hub.shutdown().await.unwrap();
 }
 
@@ -1088,7 +1192,7 @@ async fn queued_open_owns_no_transport_after_a_priority_logout() {
         Pause { ready, resume }.wait();
         Ok(())
     }));
-    disconnect(pending.activate(&hub.access, target, ends));
+    let opening = enqueue(pending.activate(&hub.access, target, ends));
     disconnect(client.delete("/session"));
     release.send(()).unwrap();
     timeout(DEADLINE, point).await.unwrap().unwrap();
@@ -1097,6 +1201,7 @@ async fn queued_open_owns_no_transport_after_a_priority_logout() {
     ).unwrap().exists([attempt]).unwrap());
     expect_eof(peers).await;
     proceed.send(()).unwrap();
+    assert!(matches!(opening.await, Err(NOT_FOUND)));
     hub.shutdown().await.unwrap();
 }
 
@@ -1155,4 +1260,82 @@ async fn mass_expiry_closes_every_channel_before_writing_any_events() {
         )
         .unwrap();
     assert_eq!(count, 4);
+}
+
+#[tokio::test]
+async fn uncertain_commit_stops_the_owner_and_leaves_one_durable_outcome() {
+    let store = Installation::new();
+    let dir = store.root.path().join("data");
+    let hub = store.start();
+    let visitor = Client::new(&hub);
+    let user = visitor.login("admin", &store.password).await;
+    let team = user.team("Team").await;
+    let target = object(&hub, &team).await;
+    let space = user.get(&format!("/spaces/{team}")).await;
+    let token = user.issue(&space, "CLI").await;
+    let bearer = visitor.bearer(field(&token, "token"));
+    let live = link(&hub, &user, &target).await;
+    let revoked = link(&hub, &bearer, &target).await;
+    let access = hub.access.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = crate::serve(listener, router(&hub), hub, std::future::pending());
+    tokio::pin!(server);
+    tokio::select! {
+        result = &mut server => panic!("Server stopped before the test: {result:?}"),
+        result = tokio::task::spawn_blocking(move || crate::support::status(addr)) => {
+            assert!(result.unwrap()["runId"].is_string());
+        }
+    }
+
+    access
+        .call(false, |owner| {
+            owner.lose_commit_result = true;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let (ready, ready_rx) = oneshot::channel();
+    let (release, resume) = std::sync::mpsc::channel();
+    disconnect(access.call(false, move |_| {
+        Pause { ready, resume }.wait();
+        Ok(())
+    }));
+    timeout(DEADLINE, ready_rx).await.unwrap().unwrap();
+    let token_path = format!("/me/tokens/{}", id(&token));
+    let deletion = enqueue(user.call("DELETE", &token_path, Value::Null, 503));
+    let denied = enqueue(access.call(false, |_| Ok("unexpected command")));
+    release.send(()).unwrap();
+    assert_eq!(deletion.await["error"], "unavailable");
+    assert_eq!(denied.await, Err(UNAVAILABLE));
+    revoked.closed().await;
+    live.closed().await;
+    assert!(timeout(DEADLINE, server).await.unwrap().is_err());
+    assert!(tokio::net::TcpStream::connect(addr).await.is_err());
+    let reopened = Store::open(&dir).unwrap();
+    let result: (i64, i64) = reopened
+        .db
+        .query_one(
+            "SELECT revoked_at IS NOT NULL,
+            (SELECT count(*) FROM access_events WHERE action='revoke_token'
+             AND result='allowed' AND target_id=tokens.id)
+         FROM tokens WHERE id=?",
+            [id(&token)],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(result, (1, 1));
+    drop(reopened);
+    let hub = store.start();
+    let visitor = Client::new(&hub);
+    visitor
+        .bearer(field(&token, "token"))
+        .call("GET", "/me", Value::Null, 401)
+        .await;
+    visitor
+        .login("admin", &store.password)
+        .await
+        .get(&format!("/spaces/{team}"))
+        .await;
+    hub.shutdown().await.unwrap();
 }

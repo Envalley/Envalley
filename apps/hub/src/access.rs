@@ -65,6 +65,8 @@ struct Owner {
     failed: bool,
     #[cfg(test)]
     opening_pause: Option<tests::Pause>,
+    #[cfg(test)]
+    lose_commit_result: bool,
 }
 
 impl Owner {
@@ -88,6 +90,8 @@ impl Owner {
             failed: false,
             #[cfg(test)]
             opening_pause: None,
+            #[cfg(test)]
+            lose_commit_result: false,
         }
     }
 
@@ -152,7 +156,10 @@ impl Owner {
             if changed {
                 crate::pause_at("Before commit");
             }
-            if tx.commit().is_err() {
+            let committed = tx.commit().is_ok();
+            #[cfg(test)]
+            let committed = committed && !(changed && self.lose_commit_result);
+            if !committed {
                 audit_failure();
                 uncertain = changed;
                 return Err(UNAVAILABLE);

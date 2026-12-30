@@ -95,11 +95,10 @@ impl Gate {
     }
 
     fn check(&self, state: &mut State, now: Time) -> bool {
+        let session_ended = self.expiry.as_ref().is_some_and(|e| e.expired(now));
         if self.owner.has_changed().unwrap_or(true) {
             self.stop_locked(state, "shutdown");
-        } else if (matches!(state, State::Pending(_)) && now.boot >= self.until)
-            || self.expiry.as_ref().is_some_and(|e| e.expired(now))
-        {
+        } else if session_ended || (matches!(state, State::Pending(_)) && now.boot >= self.until) {
             self.stop_locked(state, "expired");
         }
         !matches!(state, State::Stopped(_))
@@ -260,13 +259,13 @@ impl Registry {
         Ok(())
     }
 
-    fn contains(&self, ticket: &Ticket) -> bool {
+    fn contains(&self, attempt: &str, gate: &Arc<Gate>) -> bool {
         self.0
             .lock()
             .unwrap()
             .entries
-            .get(&ticket.attempt)
-            .is_some_and(|gate| Arc::ptr_eq(gate, &ticket.gate))
+            .get(attempt)
+            .is_some_and(|registered| Arc::ptr_eq(registered, gate))
     }
 
     pub fn revoke(&self, revocation: &Revoke, reason: &'static str) {
@@ -361,11 +360,12 @@ impl Owner {
             }
         };
         let target = lookup(&self.db, object)?
-            .filter(|t| t.space == space && t.id == object)
+            .filter(|t| t.id == object)
             .ok_or(NOT_FOUND)?;
-        event.space = Some(target.space.clone());
-        event.target = Some(target.id.clone());
-        event.grant = None;
+        event.locate(&target.space, &target.id);
+        if target.space != space {
+            return Err(NOT_FOUND);
+        }
         let grant = user.grant(&self.db, &target.space)?;
         event.grant = Some(grant.clone());
         Ok((
@@ -438,58 +438,71 @@ impl Pending {
         let _ = signal.wait_for(|&stopped| stopped).await;
     }
 
-    pub async fn activate(self, access: &Access, observed: Target, ends: Ends) -> Result<Active> {
+    pub fn activate(
+        self,
+        access: &Access,
+        observed: Target,
+        ends: Ends,
+    ) -> impl Future<Output = Result<Active>> + use<'_> {
         let Self {
             ticket,
             proof,
             lookup,
         } = self;
+        // Take ownership at the call site, before the future is polled.
         ticket.gate.attach(ends);
-        let ticket = access
-            .call(false, move |owner| {
-                let gate = &ticket.gate;
-                let before = &gate.binding;
-                let mut event = before.event("open", &ticket.attempt);
-                let decision = (|| {
-                    if !owner.channels.contains(&ticket) || observed != before.target {
-                        return Err(NOT_FOUND);
-                    }
-                    let (after, _) =
-                        owner.binding(&mut event, &proof, &observed.space, &observed.id, lookup)?;
-                    if after.user != before.user
-                        || after.grant != before.grant
-                        || after.history != before.history
-                        || after.target != before.target
-                    {
-                        return Err(NOT_FOUND);
-                    }
+        let attempt = ticket.attempt.clone();
+        let gate = ticket.gate.clone();
+        async move {
+            // The caller retains the ticket while waiting. Dropping this
+            // future closes both ends even if the decision is still queued.
+            access
+                .call(false, move |owner| {
+                    let before = &gate.binding;
+                    let mut event = before.event("open", &attempt);
+                    let decision = (|| {
+                        if !owner.channels.contains(&attempt, &gate) || observed != before.target {
+                            return Err(NOT_FOUND);
+                        }
+                        let (after, _) = owner.binding(
+                            &mut event,
+                            &proof,
+                            &observed.space,
+                            &observed.id,
+                            lookup,
+                        )?;
+                        if after.user != before.user
+                            || after.grant != before.grant
+                            || after.history != before.history
+                            || after.target != before.target
+                        {
+                            return Err(NOT_FOUND);
+                        }
 
-                    // Roll back the grant if the opening deadline passes during
-                    // the insert. No relay handle exists until the commit succeeds.
-                    let tx = owner.db.unchecked_transaction()?;
-                    owner.record(&event)?;
-                    #[cfg(test)]
-                    if let Some(pause) = owner.opening_pause.take() {
-                        pause.wait();
-                    }
-                    gate.check_opening()?;
-                    Ok(tx.commit())
-                })();
-                let committed = decision.map_err(|error| owner.deny(event, error))?;
-                // A failed commit cannot justify a second, opposite event.
-                committed.map_err(|_| {
-                    audit_failure();
-                    UNAVAILABLE
-                })?;
-
-                Ok(ticket)
-            })
-            .await?;
-        // The owner granted the opening. Keep both ends subject to the
-        // opening timeout until the adapter actually receives the reply.
-        // Expiry after commit is a stop, never a second decision.
-        ticket.gate.activate()?;
-        Ok(Active(ticket))
+                        // Roll back the grant if the opening deadline passes during
+                        // the insert. No relay handle exists until the commit succeeds.
+                        let tx = owner.db.unchecked_transaction()?;
+                        owner.record(&event)?;
+                        #[cfg(test)]
+                        if let Some(pause) = owner.opening_pause.take() {
+                            pause.wait();
+                        }
+                        gate.check_opening()?;
+                        Ok(tx.commit())
+                    })();
+                    let committed = decision.map_err(|error| owner.deny(event, error))?;
+                    // A failed commit cannot justify a second, opposite event.
+                    committed.map_err(|_| {
+                        audit_failure();
+                        UNAVAILABLE
+                    })
+                })
+                .await?;
+            // Delivery still has to meet the deadline. After commit,
+            // expiry is a stop and never produces a second decision.
+            ticket.gate.activate()?;
+            Ok(Active(ticket))
+        }
     }
 }
 

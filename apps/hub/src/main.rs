@@ -57,8 +57,9 @@ async fn run() -> Result<ExitCode> {
     match (action, args.len()) {
         ("init", 2) => {
             let (login, password) = input::init().await?;
-            Store::init(dir, &login, &password)
-                .with_context(|| format!("Cannot initialize {path}"))?;
+            Store::init(dir, &login, &password).with_context(|| {
+                format!("Cannot initialize {path}. If the directory exists, preserve it and run inspect before retrying")
+            })?;
             report_result(
                 io::stdout(),
                 format!("Initialized {path}. Run envalley-hub serve {path}"),

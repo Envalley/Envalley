@@ -23,9 +23,7 @@ pub struct Store {
 impl Store {
     pub fn init(dir: &Path, login: &str, password: &str) -> Result<()> {
         let (login, password) = credentials(login, password)?;
-        let local = Installation::create(dir).context(
-            "If a new directory was created, keep it intact and inspect it before proceeding",
-        )?;
+        let local = Installation::create(dir)?;
         let phc = security::hash(&password)?;
         local.check_database_files()?;
         let mut db = connect(&local.database, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
@@ -145,14 +143,15 @@ impl Store {
             }
         };
         let state = validation::consistent(&db, &local.record);
-        let records = recorded_access(&db);
-        let consistent = state.is_ok() && records.is_ok();
+        let mut records = String::new();
+        let complete = recorded_access(&db, &mut records).is_ok();
+        let consistent = state.is_ok() && complete;
         match state {
-            Ok(()) if records.is_ok() => writeln!(output, "Consistent installation")?,
-            Ok(()) => writeln!(output, "inspection only: cannot read access records")?,
+            Ok(()) if complete => writeln!(output, "Consistent installation")?,
+            Ok(()) => writeln!(output, "inspection only: incomplete access records")?,
             Err(error) => writeln!(output, "inspection only: {error}")?,
         }
-        if let Ok(records) = records {
+        if !records.is_empty() {
             writeln!(output, "Recorded database state for comparison:")?;
             output.push_str(records.trim_end());
         }
@@ -173,8 +172,7 @@ fn credentials(login: &str, password: &str) -> Result<(String, String)> {
 fn commit(tx: Transaction<'_>) -> Result<()> {
     #[cfg(test)]
     crate::pause_at("Before commit");
-    tx.commit()
-        .context("Cannot confirm commit. Run inspect before retrying")?;
+    tx.commit().context("Cannot confirm commit")?;
     #[cfg(test)]
     crate::pause_at("Committed");
     Ok(())
@@ -239,8 +237,7 @@ fn check_wal_full(db: &Connection) -> Result<()> {
     Ok(())
 }
 
-fn recorded_access(db: &Connection) -> Result<String> {
-    let mut output = String::new();
+fn recorded_access(db: &Connection, output: &mut String) -> Result<()> {
     for (label, sql) in [
         ("Administrator", "SELECT admin_actor_id FROM hub_metadata"),
         (
@@ -280,8 +277,7 @@ fn recorded_access(db: &Connection) -> Result<String> {
             output.push('\n');
         }
     }
-    output.push_str(&audit::inspect(db)?);
-    Ok(output)
+    audit::inspect(db, output)
 }
 
 #[cfg(test)]

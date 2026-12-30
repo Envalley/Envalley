@@ -4,7 +4,7 @@ use std::{
     collections::HashSet,
     fs::{self, DirBuilder, File, Permissions},
     io::{self, Read, Write},
-    net::{TcpListener, TcpStream},
+    net::{Ipv4Addr, SocketAddr, TcpListener},
     os::unix::{
         fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink},
         process::ExitStatusExt,
@@ -197,7 +197,7 @@ fn init_has_one_winner_and_never_replaces_a_directory() {
                 hub().arg("init").arg(path).stderr(Stdio::piped()),
                 &credentials("Other"),
             ),
-            "Cannot create data directory",
+            "run inspect before retrying",
         )
     };
     reject_init(&dir);
@@ -218,6 +218,29 @@ fn init_has_one_winner_and_never_replaces_a_directory() {
     assert!(empty.read_dir().unwrap().next().is_none());
     init(&root.path().join("another"));
     assert_ne!(id, read_id(&root.path().join("another")));
+}
+
+// The child cannot print its assigned port while stdout is blocked. Match
+// only its own listening socket, without reserving and releasing a test port.
+fn child_listener(pid: u32) -> Option<SocketAddr> {
+    let process = PathBuf::from(format!("/proc/{pid}"));
+    let descriptors: HashSet<_> = fs::read_dir(process.join("fd"))
+        .unwrap()
+        .flatten()
+        .filter_map(|entry| fs::read_link(entry.path()).ok())
+        .collect();
+    let sockets = fs::read_to_string(process.join("net/tcp")).unwrap();
+    for row in sockets.lines().skip(1) {
+        let fields: Vec<_> = row.split_ascii_whitespace().collect();
+        if fields[3] == "0A" && descriptors.contains(Path::new(&format!("socket:[{}]", fields[9])))
+        {
+            let (host, port) = fields[1].split_once(':').unwrap();
+            let address = Ipv4Addr::from(u32::from_str_radix(host, 16).unwrap().to_ne_bytes());
+            assert_eq!(address, Ipv4Addr::LOCALHOST);
+            return Some((address, u16::from_str_radix(port, 16).unwrap()).into());
+        }
+    }
+    None
 }
 
 #[test]
@@ -247,24 +270,20 @@ fn a_full_output_pipe_cannot_hold_up_init_serving_or_shutdown() {
     owner.signal(Signal::TERM);
     assert!(owner.wait().success());
     for stop in [Signal::INT, Signal::TERM] {
-        let address = TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap();
         let mut server = Process::spawn_with_io(
-            hub()
-                .arg("serve")
-                .arg(&dir)
-                .env("PORT", address.port().to_string()),
+            hub().arg("serve").arg(&dir),
             Stdio::null(),
             writer.try_clone().unwrap(),
         );
         let start = Instant::now();
-        while TcpStream::connect(address).is_err() {
+        let address = loop {
             assert!(server.child.try_wait().unwrap().is_none());
+            if let Some(address) = child_listener(server.child.id()) {
+                break address;
+            }
             assert!(start.elapsed() < Duration::from_secs(2));
             std::thread::sleep(Duration::from_millis(5));
-        }
+        };
         let current = status(address);
         assert_eq!(current["storeId"], pair["storeId"]);
         assert_ne!(current["runId"], pair["runId"]);

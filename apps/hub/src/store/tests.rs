@@ -220,6 +220,31 @@ fn reset_is_atomic_with_revocations_and_operator_event() {
 }
 
 #[test]
+fn inspection_preserves_grants_and_other_events_when_one_date_is_invalid() {
+    let root = tempdir().unwrap();
+    let dir = root.path().join("store");
+    Store::init(&dir, "admin", ORIGINAL).unwrap();
+    Store::reset_password(&dir, "admin", REPLACEMENT).unwrap();
+    let db = Connection::open(dir.join(DATABASE)).unwrap();
+    let changed = db
+        .execute(
+            "UPDATE access_events SET created_at=? WHERE action='initialize'",
+            [i64::MAX],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    drop(db);
+    let before = fs::read(dir.join(DATABASE)).unwrap();
+    let (consistent, text) = Store::inspect(&dir).unwrap();
+    assert!(!consistent);
+    assert!(text.contains("inspection only: incomplete access records"));
+    assert!(text.contains("Administrator") && text.contains("Membership"));
+    assert_eq!(text.matches("Event ").count(), 2);
+    assert!(text.contains("Event unknown") && text.contains("action=reset_password"));
+    assert!(before == fs::read(dir.join(DATABASE)).unwrap());
+}
+
+#[test]
 fn inspect_shows_only_fixed_labels_ids_and_the_latest_hundred_events() {
     let root = tempdir().unwrap();
     let dir = root.path().join("store");

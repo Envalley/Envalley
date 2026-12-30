@@ -14,6 +14,49 @@ async fn limited(client: &Client, method: &str, path: &str, data: Value, seconds
 }
 
 #[tokio::test]
+async fn malformed_passwords_are_rejected_before_taking_a_worker_slot() {
+    let name = "a".repeat(15);
+    let store = Installation::with_login(&name);
+    let hub = store.start();
+    let visitor = Client::new(&hub);
+    let user = visitor.login(&name, &store.password).await;
+    let busy = hub.access.computations.try_acquire_many(2).unwrap();
+    let new = secret();
+    for raw in [
+        "",
+        "1234567890123e\u{301}",
+        &"é".repeat(257),
+        "123456789012345\0",
+        "123456789012345\r",
+        "123456789012345\n",
+    ] {
+        for account in [name.as_str(), "unknown"] {
+            let error = visitor
+                .call("POST", "/session", login(account, raw), 400)
+                .await;
+            assert!(error["error"] == "invalid_request");
+        }
+        let error = user
+            .call("PUT", "/me/password", change(raw, &new), 400)
+            .await;
+        assert!(error["error"] == "invalid_request");
+    }
+    drop(busy);
+    // The creation rules for repetition and login equality do not change
+    // the response to a well-formed but incorrect password.
+    let error = visitor
+        .call("POST", "/session", login(&name, &name), 401)
+        .await;
+    assert!(error["error"] == "invalid_credentials");
+    let error = user
+        .call("PUT", "/me/password", change(&name, &new), 403)
+        .await;
+    assert!(error["error"] == "invalid_password");
+    user.get("/session").await;
+    hub.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn session_date_and_deadline_follow_the_same_clock_after_rollback() {
     let store = Installation::new();
     let (hub, time) = store.timed();
@@ -231,12 +274,24 @@ async fn admission_limits_use_sliding_windows_and_restart_cleanly() {
     let visitor = Client::new(&hub);
     let user = visitor.login("Admin", &store.password).await;
     time.advance(30, 30);
-    for _ in 0..9 {
+    for _ in 0..8 {
         visitor
             .call("POST", "/session", login("aDMiN", &secret()), 401)
             .await;
     }
-    time.advance(29, 29);
+    // A worker refusal must leave the last free slot available. Once the
+    // retry runs, a full window takes precedence over worker pressure.
+    let busy = hub.access.computations.try_acquire_many(2).unwrap();
+    limited(&visitor, "POST", "/session", login("admin", &secret()), 1).await;
+    drop(busy);
+    visitor
+        .call("POST", "/session", login("admin", &secret()), 401)
+        .await;
+    time.advance(1, 1);
+    let busy = hub.access.computations.try_acquire_many(2).unwrap();
+    limited(&visitor, "POST", "/session", login("admin", &secret()), 29).await;
+    drop(busy);
+    time.advance(28, 28);
     limited(
         &visitor,
         "POST",
@@ -248,16 +303,29 @@ async fn admission_limits_use_sliding_windows_and_restart_cleanly() {
     time.advance(2, 2);
     visitor.login("ADMIN", &store.password).await;
     limited(&visitor, "POST", "/session", login("Admin", &secret()), 29).await;
-    for _ in 0..10 {
+    for _ in 0..9 {
         user.call("PUT", "/me/password", change(&secret(), &secret()), 403)
             .await;
     }
+    let busy = hub.access.computations.try_acquire_many(2).unwrap();
+    limited(
+        &user,
+        "PUT",
+        "/me/password",
+        change(&secret(), &secret()),
+        1,
+    )
+    .await;
+    drop(busy);
+    time.advance(1, 1);
+    user.call("PUT", "/me/password", change(&secret(), &secret()), 403)
+        .await;
     limited(
         &user,
         "PUT",
         "/me/password",
         change(&store.password, &secret()),
-        60,
+        59,
     )
     .await;
     time.advance(60, 60);
@@ -270,7 +338,7 @@ async fn admission_limits_use_sliding_windows_and_restart_cleanly() {
             .call("POST", "/invitations/accept", invalid(), 400)
             .await;
     }
-    for i in 0..10 {
+    for i in 0..9 {
         visitor
             .call(
                 "POST",
@@ -280,13 +348,22 @@ async fn admission_limits_use_sliding_windows_and_restart_cleanly() {
             )
             .await;
     }
-    limited(&visitor, "POST", "/invitations/accept", invalid(), 60).await;
+    let team = user.team("Team").await;
+    let invite = user.invite(&team, "member", 1).await;
+    let payload = json!({"token":invite_code(&invite),"password":secret()});
+    let busy = hub.access.computations.try_acquire_many(2).unwrap();
+    limited(&visitor, "POST", "/invitations/accept", payload.clone(), 1).await;
+    limited(&visitor, "POST", "/session", login("unknown", &secret()), 1).await;
+    drop(busy);
+    time.advance(1, 1);
+    visitor.create("/invitations/accept", payload).await;
+    limited(&visitor, "POST", "/invitations/accept", invalid(), 59).await;
     limited(
         &visitor,
         "POST",
         "/session",
         login("admin", &store.password),
-        60,
+        59,
     )
     .await;
     hub.shutdown().await.unwrap();

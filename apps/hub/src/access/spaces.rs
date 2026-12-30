@@ -82,15 +82,17 @@ pub(super) fn read(
     space_id: &str,
     event: &mut Event,
 ) -> Result<Response> {
+    let mut value = db
+        .query_row(
+            "SELECT id,kind,name FROM spaces WHERE id=?",
+            [space_id],
+            space,
+        )
+        .optional()?
+        .ok_or(NOT_FOUND)?;
+    event.locate(space_id, space_id);
     let grant = user.grant(db, space_id)?;
-    event.space = Some(space_id.to_owned());
     event.grant = Some(grant.clone());
-    event.target = Some(space_id.to_owned());
-    let mut value = db.query_one(
-        "SELECT id,kind,name FROM spaces WHERE id=?",
-        [space_id],
-        space,
-    )?;
     if user.method == Method::Session {
         value["membershipId"] = grant.into();
     }

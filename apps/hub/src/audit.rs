@@ -36,6 +36,14 @@ impl Event {
         }
     }
 
+    // A verified target takes precedence over the credential's own scope.
+    // Only a grant checked against that target can be attributed to it.
+    pub fn locate(&mut self, space: &str, target: &str) {
+        self.space = Some(space.to_owned());
+        self.target = Some(target.to_owned());
+        self.grant = None;
+    }
+
     pub fn write(&self, db: &Connection, history: &str, now: i64) -> Result<()> {
         self.insert(db, history, now, 0)
     }
@@ -147,17 +155,20 @@ impl Denials {
     }
 }
 
-pub fn inspect(db: &Connection) -> anyhow::Result<String> {
+pub fn inspect(db: &Connection, output: &mut String) -> anyhow::Result<()> {
     let mut query = db.prepare(
         "SELECT created_at, id, history_id, initiator, credential_kind, credential_id,
                 action, space_id, target_id, subject_id, attempt_id, grant_id, result, reason, suppressed
          FROM (SELECT * FROM access_events ORDER BY sequence DESC LIMIT 100)
          ORDER BY sequence",
     )?;
-    let mut output = String::new();
+    let mut complete = true;
     let mut rows = query.query([])?;
     while let Some(row) = rows.next()? {
-        let at = timestamp(row.get(0)?)?;
+        let at = timestamp(row.get(0)?).unwrap_or_else(|_| {
+            complete = false;
+            "unknown".into()
+        });
         write!(output, "Event {at}")?;
         for (index, label) in row.as_ref().column_names().enumerate().skip(1) {
             if label == "suppressed" {
@@ -183,7 +194,8 @@ pub fn inspect(db: &Connection) -> anyhow::Result<String> {
         }
         writeln!(output, " suppressed={}", row.get::<_, i64>("suppressed")?)?;
     }
-    Ok(output)
+    anyhow::ensure!(complete, "Cannot display every event timestamp");
+    Ok(())
 }
 
 // Inspection can run against an inconsistent store. Never interpolate
