@@ -135,8 +135,8 @@ async fn start(addr: SocketAddr, store: Store) -> Result<()> {
     let routes = router(&hub);
     serve(listener, routes, hub, async move {
         tokio::select! {
-            _=interrupt.recv()=>{},
-            _=terminate.recv()=>{},
+            _ = interrupt.recv() => {},
+            _ = terminate.recv() => {},
         }
     })
     .await

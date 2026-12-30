@@ -112,11 +112,13 @@ async fn hidden(mut tty: &File, initializing: bool) -> Result<(String, String, S
         _ = hangup.recv() => {},
         _ = quit.recv() => {},
         pair = async {
-            let login=if initializing {
-                let login=prompt(tty,"Administrator login (hidden): ").await?;
+            let login = if initializing {
+                let login = prompt(tty, "Administrator login (hidden): ").await?;
                 tty.write_all(b"\n")?;
                 login
-            } else {String::new()};
+            } else {
+                String::new()
+            };
             let password = prompt(tty, "New password: ").await?;
             let confirmation = prompt(tty, "\nConfirm password: ").await?;
             Ok((login, password, confirmation))

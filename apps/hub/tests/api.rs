@@ -56,7 +56,9 @@ async fn request(
             .headers
             .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN)
     );
-    if expected == StatusCode::METHOD_NOT_ALLOWED && matches!(path, "/api/status" | "/") {
+    if expected == StatusCode::METHOD_NOT_ALLOWED
+        && (path == "/api/status" || !path.starts_with("/api/"))
+    {
         assert_eq!(parts.headers[header::ALLOW], "GET, HEAD");
     }
     (
@@ -162,6 +164,12 @@ async fn embedded_page_and_assets_match_the_web_build_byte_for_byte() {
     for (url, mime) in files {
         let (headers, bytes) = request(&hub, "GET", &format!("{url}?v=1"), StatusCode::OK).await;
         assert_eq!(headers[header::CONTENT_TYPE], mime);
+        assert_eq!(
+            headers[header::CONTENT_SECURITY_POLICY],
+            "frame-ancestors 'none'"
+        );
+        assert_eq!(headers[header::REFERRER_POLICY], "no-referrer");
+        assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
         let (path, cache) = if url == "/" {
             ("index.html", "no-store")
         } else {

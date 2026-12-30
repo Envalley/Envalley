@@ -1,4 +1,4 @@
-use std::{future::Future, time::Duration};
+use std::{future::Future, io::ErrorKind, time::Duration};
 
 use anyhow::Result;
 use axum::Router;
@@ -7,9 +7,29 @@ use hyper_util::{
     rt::{TokioIo, TokioTimer},
     service::TowerToHyperService,
 };
-use tokio::{net::TcpListener, sync::watch, task::JoinSet, time::timeout};
+use tokio::{
+    net::{TcpListener, TcpStream},
+    sync::watch,
+    task::JoinSet,
+    time::timeout,
+};
 
 use crate::Hub;
+
+async fn handle_connection(stream: TcpStream, routes: Router, mut closing: watch::Receiver<()>) {
+    let service = TowerToHyperService::new(routes);
+    let connection = http1::Builder::new()
+        .timer(TokioTimer::new())
+        .serve_connection(TokioIo::new(stream), service);
+    tokio::pin!(connection);
+    tokio::select! {
+        _ = &mut connection => {}
+        _ = closing.changed() => {
+            connection.as_mut().graceful_shutdown();
+            let _ = connection.await;
+        }
+    }
+}
 
 // Retain the connection tasks themselves. Dropping an accept-loop future
 // would leave stalled reads and blocked response writes alive.
@@ -27,29 +47,19 @@ pub async fn serve(
             biased;
             _ = hub.owner_lost() => break Err(anyhow::anyhow!("Access worker stopped")),
             _ = &mut stop => break Ok(()),
-            Some(result)=connections.join_next()=>{
-                if result.is_err() {break Err(anyhow::anyhow!("HTTP connection task failed"));}
+            Some(result) = connections.join_next() => {
+                if result.is_err() {
+                    break Err(anyhow::anyhow!("HTTP connection task failed"));
+                }
             }
-            accepted=listener.accept()=>{
-                let (stream,_)=match accepted{
-                    Ok(pair)=>pair,
-                    Err(error) if matches!(error.kind(),std::io::ErrorKind::ConnectionAborted|std::io::ErrorKind::ConnectionReset|std::io::ErrorKind::Interrupted)=>continue,
-                    Err(error)=>break Err(error.into()),
-                };
-                let service=TowerToHyperService::new(routes.clone());
-                let mut shutdown=closing.subscribe();
-                connections.spawn(async move {
-                    let connection=http1::Builder::new().timer(TokioTimer::new())
-                        .serve_connection(TokioIo::new(stream), service);
-                    tokio::pin!(connection);
-                    tokio::select! {
-                        _=&mut connection=>{},
-                        _=shutdown.changed()=>{
-                            connection.as_mut().graceful_shutdown();
-                            let _=connection.await;
-                        }
-                    }
-                });
+            accepted = listener.accept() => match accepted {
+                Ok((stream, _)) => {
+                    connections.spawn(handle_connection(stream, routes.clone(), closing.subscribe()));
+                }
+                Err(error) if matches!(error.kind(),
+                    ErrorKind::ConnectionAborted | ErrorKind::ConnectionReset | ErrorKind::Interrupted
+                ) => continue,
+                Err(error) => break Err(error.into()),
             }
         }
     };

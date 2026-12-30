@@ -3,7 +3,7 @@ use rustix::process::Signal;
 use std::{
     env,
     io::{Read, Write},
-    net::TcpStream,
+    net::{SocketAddr, TcpStream},
     path::Path,
     process::Command,
     sync::Arc,
@@ -54,14 +54,58 @@ async fn server() {
     super::serve(listener, routes, hub, async move {
         term.recv().await;
         println!("Stopping");
-        std::thread::spawn(move || {
-            if std::io::stdin().read_exact(&mut [0]).is_ok() {
-                release.notify_one();
-            }
-        });
+        if env::var("HUB_DRAIN_TEST").as_deref() == Ok("slow") {
+            std::thread::spawn(move || {
+                if std::io::stdin().read_exact(&mut [0]).is_ok() {
+                    release.notify_one();
+                }
+            });
+        }
     })
     .await
     .unwrap();
+}
+
+// Submit a change on another socket and leave the owner at its commit barrier.
+fn create_team(address: SocketAddr, password: &str) -> TcpStream {
+    let post = |path: &str, headers: &str, data: &str| {
+        let mut socket = TcpStream::connect_timeout(&address, Duration::from_secs(2)).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        write!(
+            socket,
+            "POST /api/{path} HTTP/1.1\r\n\
+            Host: localhost:9000\r\nOrigin: http://localhost:9000\r\n\
+            X-Envalley-Request: 1\r\nConnection: close\r\n\
+            Content-Type: application/json\r\nContent-Length: {}\r\n{headers}\r\n{data}",
+            data.len()
+        )
+        .unwrap();
+        socket
+    };
+    let body = serde_json::json!({"login":"admin","password":password});
+    let mut reply = String::new();
+    post("session", "", &body.to_string())
+        .read_to_string(&mut reply)
+        .unwrap();
+    assert!(reply.starts_with("HTTP/1.1 200"));
+    let (headers, body) = reply.split_once("\r\n\r\n").unwrap();
+    let cookie = headers
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("set-cookie: ")?
+                .split_once(';')
+                .map(|(value, _)| value)
+        })
+        .unwrap();
+    let session: serde_json::Value = serde_json::from_str(body).unwrap();
+    let csrf = session["csrfToken"].as_str().unwrap();
+    post(
+        "admin/spaces",
+        &format!("Cookie: {cookie}\r\nX-CSRF-Token: {csrf}\r\n"),
+        r#"{"name":"Drain"}"#,
+    )
 }
 
 #[tokio::test]
@@ -76,10 +120,18 @@ async fn termination_drains_ready_responses_and_cuts_off_stalled_connections() {
         let dir_path = root.path().join(mode);
         std::fs::create_dir(&dir_path).unwrap();
         let data = dir_path.join("store");
-        Store::init(&data, "admin", &crate::security::secret()).unwrap();
-        let mut process=Process::spawn(
-            Command::new(env::current_exe().unwrap()).args(["--exact","server::tests::termination_drains_ready_responses_and_cuts_off_stalled_connections","--nocapture"])
-            .env("HUB_DRAIN_TEST","1").current_dir(&dir_path));
+        let password = crate::security::secret();
+        Store::init(&data, "admin", &password).unwrap();
+        let mut command = Command::new(env::current_exe().unwrap());
+        command.args([
+            "--exact",
+            "server::tests::termination_drains_ready_responses_and_cuts_off_stalled_connections",
+            "--nocapture",
+        ]).env("HUB_DRAIN_TEST", mode).current_dir(&dir_path);
+        if mode == "read" {
+            command.env("HUB_STORE_PAUSE", "Before commit");
+        }
+        let mut process = Process::spawn(&mut command);
         let address = process.address();
         let status = support::status(address);
         let mut socket = match mode {
@@ -100,6 +152,11 @@ async fn termination_drains_ready_responses_and_cuts_off_stalled_connections() {
                 socket
             }
         };
+        if mode == "read" {
+            let change = create_team(address, &password);
+            process.after("Before commit");
+            drop(change);
+        }
         let started = Instant::now();
         process.signal(Signal::TERM);
         process.after("Stopping");
@@ -110,7 +167,7 @@ async fn termination_drains_ready_responses_and_cuts_off_stalled_connections() {
                 .to_string()
                 .contains("already in use")
         );
-        if mode == "slow" {
+        if matches!(mode, "slow" | "read") {
             process
                 .child
                 .stdin
@@ -118,6 +175,8 @@ async fn termination_drains_ready_responses_and_cuts_off_stalled_connections() {
                 .unwrap()
                 .write_all(&[1])
                 .unwrap();
+        }
+        if mode == "slow" {
             let mut answer = String::new();
             socket.read_to_string(&mut answer).unwrap();
             assert!(answer.ends_with("finished"));
@@ -133,5 +192,17 @@ async fn termination_drains_ready_responses_and_cuts_off_stalled_connections() {
         assert!((Duration::from_secs(5)..Duration::from_secs(10)).contains(&elapsed));
         let reopened = Store::open(&data).unwrap();
         assert_eq!(status["storeId"], reopened.status.store_id);
+        if mode == "read" {
+            let count: u32 = reopened
+                .db
+                .query_one(
+                    "SELECT count(*) FROM spaces s JOIN access_events e ON e.space_id=s.id
+                   WHERE s.name='Drain' AND e.action='create_team' AND e.result='allowed'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 1);
+        }
     }
 }
