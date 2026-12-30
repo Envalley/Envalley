@@ -341,19 +341,19 @@ async fn exclusion_under_backpressure_stops_exact_grants_before_acknowledgement(
     let ack = start.elapsed();
     assert!(opening.is_stopped());
     assert!(live.source.write_all(b"after").await.is_err());
-    let _ = resume.send(());
-    let _ = release.send(());
-    let mut accepted = [0; 3];
-    partial.peer.read_exact(&mut accepted).await.unwrap();
-    assert_eq!(&accepted, b"mar");
     let attempts = [
         live.attempt.clone(),
         held.attempt.clone(),
         partial.attempt.clone(),
         pending_id,
     ];
+    // Both stalled streams must close independently of resuming their sinks.
     held.closed().await;
+    let mut accepted = [0; 3];
+    partial.peer.read_exact(&mut accepted).await.unwrap();
+    assert_eq!(&accepted, b"mar");
     partial.closed().await;
+    assert!(resume.is_closed() && release.is_closed());
     let observed = live.closed().await;
     let closed = start.elapsed();
     println!(
@@ -1445,5 +1445,136 @@ async fn short_ready_writes_yield_to_other_work_within_one_chunk() {
         assert_eq!(bytes.load(Ordering::Relaxed), 4096);
     });
     timeout(DEADLINE, task).await.unwrap().unwrap();
+    hub.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn continuous_forward_stream_does_not_starve_reverse_direction() {
+    let store = Installation::new();
+    let hub = store.start();
+    let user = Client::new(&hub).login("admin", &store.password).await;
+    let team = user.team("Team").await;
+    let target = object(&hub, &team).await;
+    let ticket = pending(&hub, &user, &target).await.unwrap();
+    let (end0, mut peer0) = duplex(256 * 1024);
+    let (end1, mut peer1) = duplex(256 * 1024);
+    peer0.write_all(&vec![b'f'; 128 * 1024]).await.unwrap();
+    peer1.write_all(b"reverse-ok").await.unwrap();
+    let relay = ticket
+        .activate(&hub.access, target, [Box::new(end0), Box::new(end1)])
+        .await
+        .unwrap();
+    let run = tokio::spawn(relay.run());
+    let mut got = [0u8; 10];
+    timeout(DEADLINE, peer0.read_exact(&mut got))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&got, b"reverse-ok");
+    drop((peer0, peer1));
+    let (result, _) = timeout(DEADLINE, run).await.unwrap().unwrap();
+    let _ = result;
+    hub.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn pending_audit_failure_and_rejected_activate_leave_no_phantom_events_or_open_ends() {
+    let store = Installation::new();
+    let hub = store.start();
+    let user = Client::new(&hub).login("admin", &store.password).await;
+    let team = user.team("Team").await;
+    let target = object(&hub, &team).await;
+
+    // 1. Transient audit failure on pending must not register or emit stop/close.
+    hub.access
+        .call(false, |owner| {
+            owner.db.execute_batch(
+                "CREATE TEMP TRIGGER block_pending BEFORE INSERT ON access_events
+                 BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        pending(&hub, &user, &target).await,
+        Err(UNAVAILABLE)
+    ));
+    hub.access
+        .call(false, |owner| {
+            owner.db.execute_batch("DROP TRIGGER block_pending;")?;
+            assert_eq!(owner.channels.len(), 0);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    user.get("/me").await;
+    let phantom: i64 = hub
+        .access
+        .call(false, |owner| {
+            Ok(owner.db.query_one(
+                "SELECT count(*) FROM access_events WHERE action IN ('stop', 'close')",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(phantom, 0);
+
+    // 2. Lost commit ack on pending writes only the committed allow, no contradictory deny or stop/close.
+    let before: i64 = hub
+        .access
+        .call(false, |owner| {
+            owner.lose_commit_result = true;
+            Ok(owner
+                .db
+                .query_one("SELECT max(sequence) FROM access_events", [], |r| r.get(0))?)
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        pending(&hub, &user, &target).await,
+        Err(UNAVAILABLE)
+    ));
+    hub.access
+        .call(false, move |owner| {
+            owner.lose_commit_result = false;
+            assert_eq!(owner.channels.len(), 0);
+            let mut stmt = owner.db.prepare(
+                "SELECT action, result FROM access_events WHERE sequence > ? ORDER BY sequence",
+            )?;
+            let rows = stmt
+                .query_map([before], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            assert_eq!(rows, [("pending".to_owned(), "allowed".to_owned())]);
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    // 3. Rejected activate closes attached ends and frees the slot before the opener polls its reply.
+    let ticket = pending(&hub, &user, &target).await.unwrap();
+    let (ends, peers) = endpoints();
+    let wrong = Target {
+        version: target.version + 1,
+        ..target.clone()
+    };
+    let resume = pause(&hub).await;
+    let opening = enqueue(ticket.activate(&hub.access, wrong, ends));
+    resume.send(()).unwrap();
+    // Force a subsequent owner turn so activate and cleanup both complete
+    // while the opener has not polled `opening` yet.
+    hub.access
+        .call(false, |owner| {
+            assert_eq!(owner.channels.len(), 0);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    expect_eof(peers).await;
+    assert!(matches!(opening.await, Err(NOT_FOUND)));
     hub.shutdown().await.unwrap();
 }

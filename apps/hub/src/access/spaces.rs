@@ -83,11 +83,8 @@ pub(super) fn read(
     event: &mut Event,
 ) -> Result<Response> {
     let mut value = db
-        .query_row(
-            "SELECT id,kind,name FROM spaces WHERE id=?",
-            [space_id],
-            space,
-        )
+        .prepare_cached("SELECT id,kind,name FROM spaces WHERE id=?")?
+        .query_row([space_id], space)
         .optional()?
         .ok_or(NOT_FOUND)?;
     event.locate(space_id, space_id);

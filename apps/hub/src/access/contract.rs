@@ -38,6 +38,7 @@ pub const FORBIDDEN: Error = Error::new(403, "forbidden");
 pub const STALE_SESSION: Error = Error::new(403, "stale_session");
 pub const NOT_FOUND: Error = Error::new(404, "not_found");
 pub const CONFLICT: Error = Error::new(409, "conflict");
+pub const SESSION_ACTIVE: Error = Error::new(409, "session_active");
 pub const UNAVAILABLE: Error = Error::new(503, "unavailable");
 
 impl From<rusqlite::Error> for Error {

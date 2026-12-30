@@ -1,5 +1,10 @@
 // Compare complete labels as read aloud, including the scope of each action.
-const accessibleName = (text: string) => text.replace(/ {2,}/g, ' ');
+const accessibleName = (text: string) =>
+  text
+    .normalize('NFC')
+    .replace(/\p{Cf}+/gu, '')
+    .replace(/\p{White_Space}+/gu, ' ')
+    .trim();
 
 export function distinctLabels<T extends { id: string }>(
   items: T[],
@@ -10,6 +15,9 @@ export function distinctLabels<T extends { id: string }>(
   const names = new Map<string, (typeof rows)[number]>();
   for (const row of rows) {
     const key = accessibleName(row.label);
+    if (key === '') {
+      row.duplicate = true;
+    }
     const previous = names.get(key);
     if (previous) {
       previous.duplicate = true;

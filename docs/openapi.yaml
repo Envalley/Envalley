@@ -116,7 +116,7 @@ paths:
       operationId: signIn
       summary: Sign in with a local account
       description: |
-        Sign out of any active session first or receive 409 conflict.
+        Sign out of any active session first or receive 409 session_active.
         For input in the documented format, an unknown login and an
         incorrect password both give 401 invalid_credentials. Sessions
         last up to 12 hours without renewal and end when the Hub restarts.
@@ -178,7 +178,7 @@ paths:
       operationId: acceptInvitation
       summary: Create an account from a single-use invitation
       description: |
-        Sign out first or receive 409 conflict. Submit the invitation
+        Sign out first or receive 409 session_active. Submit the invitation
         token from the URL fragment with a new password. Invalid, used,
         cancelled and expired invitations give 400 invalid_invitation.
         Omit Authorization. With no cookie, an invalid or revoked bearer
@@ -1029,9 +1029,10 @@ components:
           schema: { $ref: '#/components/schemas/Error' }
     Conflict:
       description: |
-        A duplicate name or active session gives conflict. Access changes can
-        give stale_access, already_member, account_exists, login_reserved or
-        key_unavailable. Refresh before acting again.
+        A duplicate name gives conflict and an active session on a guest write
+        gives session_active. Access changes can give stale_access,
+        already_member, account_exists, login_reserved or key_unavailable.
+        Refresh before acting again.
       headers:
         Cache-Control: { $ref: '#/components/headers/NoStore' }
       content:
@@ -1129,6 +1130,7 @@ components:
             - not_found
             - method_not_allowed
             - conflict
+            - session_active
             - stale_access
             - already_member
             - account_exists
@@ -1225,7 +1227,8 @@ components:
         items:
           type: array
           oneOf:
-            - maxItems: 1
+            - minItems: 1
+              maxItems: 1
               items: { $ref: '#/components/schemas/Space' }
             - minItems: 1
               items: { $ref: '#/components/schemas/MemberSpace' }

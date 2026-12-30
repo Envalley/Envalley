@@ -44,10 +44,15 @@ const changed = warning('Your session changed. Check the account before continui
 const switched = warning(
   'This address now serves a different Hub. Check the Store ID before continuing.',
 );
-const removalResult = (active: boolean) =>
+const removalResult = (resource: Removal['resource'], active: boolean) =>
   active
     ? warning('That access is still active. Review it before trying again.')
-    : success('That access is no longer active.');
+    : resource === 'invitations'
+      ? warning('That invitation is no longer pending. Check Members to see if it was accepted.')
+      : success('That access is no longer active.');
+const invitationGone = warning(
+  'This invitation is no longer pending. Check Members to see if it was accepted.',
+);
 const unavailable = 'Could not verify access. Check your connection and try again.';
 const uncertain = 'The change could not be confirmed. Check the current list before trying again.';
 const lostSecret =
@@ -92,6 +97,8 @@ function explain(error: unknown, fallback: string): Notice {
         return danger('This SSH public key is already registered.');
       case 'conflict':
         return danger('That name is already in use.');
+      case 'session_active':
+        return changed;
       case 'forbidden':
         return danger('Access denied. Open the public address printed by your Hub.');
       case 'not_found':
@@ -118,6 +125,11 @@ export function takeInvitation() {
   return hash.slice('#invite='.length);
 }
 
+type Pending =
+  | { kind: 'uncertain'; what: 'password' | 'accept' | 'issue' | 'write' | 'removal' }
+  | { kind: 'removal'; resource: Removal['resource']; id: string; observed?: Notice }
+  | { kind: 'settled'; notice: Notice; scope: 'session' | 'list' };
+
 // One client per window. The signal identifies the current local selection.
 // The storage marker invalidates that selection across windows, even before
 // the storage event arrives. Only a fresh server snapshot establishes identity.
@@ -127,15 +139,14 @@ export class Client {
   private connection: { status: hub.HubStatus; publish: (status: hub.HubStatus) => void } | null =
     null;
   private generation: string | null = null;
+  private storeSwitched = false;
   private active = new AbortController();
   // A login reply suffices to sign out. Only a verified GET may open a dashboard.
   private session: hub.LiveSession | (hub.Session & { runId: string }) | null = null;
   private selection: Selection = { kind: 'space' };
-  // Only the evidence needed to reconcile a lost reply. Never retain the
-  // original form, a secret, or an instruction to replay a write.
-  private pending:
-    'password' | 'accept' | 'issue' | 'removal' | (Removal & { result?: Notice }) | Notice | null =
-    null;
+  // Only the evidence needed to reconcile a lost reply or carry a confirmed
+  // result across a refresh. Never retain a form, secret or replay instruction.
+  private pending: Pending | null = null;
   private expiry?: number;
   private checkingExpiry = false;
   private hideSecret?: number;
@@ -164,41 +175,58 @@ export class Client {
   }
 
   private pendingRemoval() {
-    const pending = this.pending;
-    return pending && typeof pending === 'object' && 'resource' in pending ? pending : null;
+    return this.pending?.kind === 'removal' ? this.pending : null;
+  }
+
+  private clearObserved() {
+    if (this.pending?.kind === 'removal') {
+      this.pending = { kind: 'removal', resource: this.pending.resource, id: this.pending.id };
+    }
   }
 
   private recoveryMessage() {
-    switch (this.pending) {
+    const pending = this.pending;
+    if (!pending) {
+      return unavailable;
+    }
+    if (pending.kind === 'settled') {
+      return pending.scope === 'list'
+        ? pending.notice.text + ' Could not refresh the list. Retry to see current access.'
+        : pending.notice.text + ' ' + unavailable;
+    }
+    if (pending.kind === 'removal') {
+      return pending.observed
+        ? pending.observed.text + ' Could not refresh the list. Retry to see current access.'
+        : uncertain;
+    }
+    switch (pending.what) {
       case 'password':
         return lostPassword;
       case 'accept':
         return lostInvitation;
       case 'issue':
         return lostSecret;
+      case 'write':
+        return uncertain;
       case 'removal':
         return 'The removal could not be confirmed. Check the current list after signing in.';
-      default: {
-        const result =
-          this.pending && ('resource' in this.pending ? this.pending.result : this.pending);
-        return result
-          ? result.text + ' Could not refresh the list. Retry to see current access.'
-          : uncertain;
-      }
     }
   }
 
   private reconcile(notice: Notice | null, active?: boolean) {
-    if (!this.pending) {
+    const pending = this.pending;
+    if (!pending) {
       return notice;
     }
-    const pending = this.pending;
     const message = this.recoveryMessage();
     this.pending = null;
-    if (typeof pending === 'object' && 'text' in pending) {
-      return pending;
+    if (pending.kind === 'settled') {
+      return pending.notice;
     }
-    return active === undefined ? warning(message) : removalResult(active);
+    if (pending.kind === 'removal' && active !== undefined) {
+      return removalResult(pending.resource, active);
+    }
+    return warning(message);
   }
 
   private problem(message: string, retry = true) {
@@ -206,8 +234,11 @@ export class Client {
     this.checkingExpiry = false;
     if (!retry) {
       this.resetContext();
+      this.storeSwitched = false;
     } else if (this.pending) {
       message = this.recoveryMessage();
+    } else if (this.storeSwitched) {
+      message = switched.text + ' ' + unavailable;
     }
     this.begin({ kind: 'problem', message, retry, canSignOut: !!this.session });
   }
@@ -228,8 +259,21 @@ export class Client {
       this.storageBlocked();
       return false;
     }
-    this.recheck({ notice: changed });
+    this.recheck({ notice: this.generation === null ? null : changed });
     return false;
+  }
+
+  private sameContext(
+    connection: NonNullable<Client['connection']>,
+    storeId: string,
+    generation: string | null,
+  ) {
+    return (
+      this.connection === connection &&
+      connection.status.storeId === storeId &&
+      this.generation === generation &&
+      this.current(this.active.signal)
+    );
   }
 
   connect(status: hub.HubStatus, publish: (status: hub.HubStatus) => void) {
@@ -267,6 +311,7 @@ export class Client {
       window.clearTimeout(this.hideSecret);
       this.active.abort();
       this.resetContext();
+      this.storeSwitched = false;
       this.connection = null;
       this.view = { kind: 'waiting' };
     };
@@ -305,6 +350,7 @@ export class Client {
       return true;
     }
     this.resetContext();
+    this.storeSwitched = true;
     const session = await hub.getSession(signal);
     if (this.current(signal)) {
       this.install(session, switched);
@@ -335,6 +381,7 @@ export class Client {
     initial?: boolean;
   } = {}) {
     const signal = this.begin();
+    this.clearObserved();
     try {
       if (!navigator.locks || !crypto.randomUUID) {
         this.problem('Use a browser with Web Locks on HTTPS or localhost.', false);
@@ -348,12 +395,15 @@ export class Client {
       if (invitation !== undefined) {
         this.invitation = invitation;
       }
+      if (document.hidden) {
+        if (this.generation === null) {
+          this.generation = marker;
+        }
+        return;
+      }
       this.generation = marker;
     } catch {
       this.storageBlocked();
-      return;
-    }
-    if (document.hidden) {
       return;
     }
     this.locked(signal, async () => {
@@ -376,6 +426,10 @@ export class Client {
 
   private install(session: hub.LiveSession | null, notice: Notice | null, login = '') {
     window.clearTimeout(this.expiry);
+    if (this.storeSwitched) {
+      this.storeSwitched = false;
+      notice = switched;
+    }
     if (!notice && !session && this.session && 'runId' in this.session) {
       notice =
         this.connection?.status.runId !== this.session.runId
@@ -390,7 +444,7 @@ export class Client {
       if (session) {
         this.pending = null;
       } else if (this.pendingRemoval()) {
-        this.pending = 'removal';
+        this.pending = { kind: 'uncertain', what: 'removal' };
       }
     }
     if (!session || replaced) {
@@ -487,18 +541,14 @@ export class Client {
       const { storeId, runId } = connection.status;
       let issued: hub.Session | null = null;
       let notice: Notice | null = null;
+      let storeChecked = false;
       try {
         if (action.kind === 'login') {
           fallback = 'Could not confirm sign-in. Check your session and try again.';
           issued = await hub.signIn(action.login, action.password, storeId);
           // Hiding the view cannot cancel Set-Cookie. Preserve sign-out
           // under this lock, even if a new view is waiting to verify it.
-          if (
-            this.connection === connection &&
-            connection.status.storeId === storeId &&
-            this.generation === generation &&
-            this.current(this.active.signal)
-          ) {
+          if (this.sameContext(connection, storeId, generation)) {
             this.session = { ...issued, runId };
           }
         } else if (expected) {
@@ -508,9 +558,13 @@ export class Client {
             notice = success('Signed out.');
           } else {
             fallback = lostPassword;
-            this.pending = 'password';
+            this.pending = { kind: 'uncertain', what: 'password' };
             await hub.changePassword(expected, action.currentPassword, action.newPassword);
             notice = success('Password changed. Sign in again.');
+          }
+          if (this.sameContext(connection, storeId, generation)) {
+            this.session = null;
+            this.pending = { kind: 'settled', notice, scope: 'session' };
           }
           if (this.current(signal)) {
             this.pending = null;
@@ -519,20 +573,31 @@ export class Client {
           return;
         }
       } catch (error) {
-        const rejected = error instanceof hub.HubError && error.status < 500;
-        if (rejected && action.kind === 'password' && this.pending === 'password') {
-          this.pending = null;
-        }
-        if (!this.current(signal)) {
-          return;
-        }
-        notice = hub.stale(error) && action.kind !== 'login' ? changed : explain(error, fallback);
-        if (rejected) {
+        if (error instanceof hub.HubError && error.status < 500) {
+          if (action.kind === 'password' && this.pending?.kind === 'uncertain') {
+            this.pending = null;
+          }
+          if (!this.current(signal)) {
+            return;
+          }
+          const sessionStale = hub.stale(error) && action.kind !== 'login';
+          notice = sessionStale ? changed : explain(error, fallback);
           fallback = notice.text + ' ' + unavailable;
           if (action.kind === 'login' && error.code === 'forbidden') {
             this.recheck({ notice });
             return;
           }
+          if (sessionStale) {
+            if (!(await this.checkStore(signal)) || !this.current(signal)) {
+              return;
+            }
+            storeChecked = true;
+          }
+        } else {
+          if (!this.current(signal)) {
+            return;
+          }
+          notice = explain(error, fallback);
         }
       }
       if (!this.current(signal)) {
@@ -542,12 +607,14 @@ export class Client {
       if (!this.current(signal)) {
         return;
       }
-      if (after && !sameSession(after, issued ?? expected)) {
-        notice = changed;
-      } else if (issued && !after) {
+      const expectedAfter = issued ?? expected;
+      if (!storeChecked && !sameSession(after, expectedAfter)) {
         if (!(await this.checkStore(signal)) || !this.current(signal)) {
           return;
         }
+      }
+      if (after && !sameSession(after, expectedAfter)) {
+        notice = changed;
       }
       if (action.kind === 'logout' && !after) {
         notice = success('There is no active session.');
@@ -579,7 +646,7 @@ export class Client {
 
   private submitInvitation(token: string, password: string, storeId: string, signal: AbortSignal) {
     this.invitation = null;
-    this.pending = 'accept';
+    this.pending = { kind: 'uncertain', what: 'accept' };
     hub
       .accept(token, password, storeId, signal)
       .then(({ login }) => {
@@ -599,7 +666,7 @@ export class Client {
         }
         if (error instanceof hub.HubError && error.status < 500) {
           this.pending = null;
-          if (error.status === 409) {
+          if (error.code === 'session_active') {
             this.recheck({ notice: changed });
             return;
           }
@@ -636,6 +703,7 @@ export class Client {
   }
 
   private readPage(session: hub.LiveSession, notice: Notice | null) {
+    this.clearObserved();
     const selection = this.selection;
     const view = this.view;
     // Keep the focused team button mounted, without exposing the previous
@@ -661,9 +729,12 @@ export class Client {
     if (error instanceof IncompleteAccount) {
       const removal = this.pendingRemoval();
       if (removal?.resource === error.resource) {
-        // A later Retry can observe a removal that was still in progress.
-        const result = removalResult(error.items.some((item) => item.id === removal.id));
-        this.pending = { ...removal, result };
+        // A later Retry clears this snapshot before rechecking current access.
+        const observed = removalResult(
+          removal.resource,
+          error.items.some((item) => item.id === removal.id),
+        );
+        this.pending = { ...removal, observed };
       }
       error = error.cause;
     }
@@ -671,7 +742,7 @@ export class Client {
       // Recheck before delivering recovery advice to this same session or a
       // signed-out view. Never carry a resource ID across an auth failure.
       if (this.pendingRemoval()) {
-        this.pending = 'removal';
+        this.pending = { kind: 'uncertain', what: 'removal' };
       } else if (!this.pending) {
         this.resetContext();
       }
@@ -740,10 +811,10 @@ export class Client {
     const signal = this.begin({ ...view, busy: true, notice: null, secret: null });
     this.pending =
       action.kind === 'remove'
-        ? { resource: action.resource, id: action.id }
+        ? { kind: 'removal', resource: action.resource, id: action.id }
         : ['invitation', 'automation', 'token'].includes(action.kind)
-          ? 'issue'
-          : null;
+          ? { kind: 'uncertain', what: 'issue' }
+          : { kind: 'uncertain', what: 'write' };
     this.update(signal, view.session, view.pane, action).catch((error: unknown) =>
       this.failed(signal, error, uncertain),
     );
@@ -763,16 +834,23 @@ export class Client {
         this.pending = null;
         throw error;
       }
-      if (error instanceof hub.HubError && error.status < 500 && this.pending === 'issue') {
-        this.pending = null;
+      if (error instanceof hub.HubError && error.status < 500) {
+        const rejected =
+          action.kind === 'remove' &&
+          action.resource === 'invitations' &&
+          error.code === 'not_found'
+            ? invitationGone
+            : explain(error, unavailable);
+        this.pending = { kind: 'settled', notice: rejected, scope: 'list' };
+      } else {
+        notice = explain(error, this.recoveryMessage());
       }
-      notice = explain(error, this.recoveryMessage());
     }
     if (!this.current(signal)) {
       return;
     }
     if (result?.kind === 'done') {
-      this.pending = success(result.message);
+      this.pending = { kind: 'settled', notice: success(result.message), scope: 'list' };
       if (result.teamId) {
         this.selection = { kind: 'manage', id: result.teamId };
       }
@@ -790,6 +868,9 @@ export class Client {
             return;
           }
           if (!user || !sameSession(user, session)) {
+            if (!(await this.checkStore(signal)) || !this.current(signal)) {
+              return;
+            }
             this.install(user, changed);
             return;
           }

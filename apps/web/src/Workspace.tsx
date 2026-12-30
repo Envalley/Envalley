@@ -23,11 +23,15 @@ import type { Disclosure, Pane } from './access.js';
 
 function Reveal({ client, secret }: { client: Client; secret: Disclosure }) {
   const title = useRef<HTMLHeadingElement>(null);
-  useLayoutEffect(() => title.current?.focus(), []);
+  useLayoutEffect(() => {
+    if (document.activeElement === document.body) {
+      title.current?.focus();
+    }
+  }, []);
   return (
     <Card status="warning">
       <CardHeader>
-        <CardTitle ref={title} tabIndex={-1} as="h2">
+        <CardTitle ref={title} tabIndex={-1} as="h2" role="status">
           {secret.title}
         </CardTitle>
         <Text size="body-s">
@@ -47,7 +51,7 @@ function Reveal({ client, secret }: { client: Client; secret: Disclosure }) {
         <code className="secret">{secret.value}</code>
         <div className="actions">
           <CopyButton text={secret.value} label="Copy" writeText={() => client.copy(secret)} />
-          <Button variant="ghost" onClick={() => client.dismiss()}>
+          <Button variant="ghost" data-dismiss="" onClick={() => client.dismiss()}>
             Dismiss
           </Button>
         </div>
@@ -169,10 +173,12 @@ export function Workspace({
   client,
   view,
   feedback,
+  heading,
 }: {
   client: Client;
   view: Dashboard;
   feedback: Ref<HTMLDivElement>;
+  heading: Ref<HTMLHeadingElement>;
 }) {
   const { session, spaces, pane, secret, busy } = view;
   const choices = distinctLabels(spaces, spaceLabel);
@@ -222,7 +228,7 @@ export function Workspace({
       <div className="stack content">
         <div className="heading">
           <div className="actions">
-            <Title as="h1" size="heading-l">
+            <Title ref={heading} tabIndex={-1} as="h1" size="heading-l">
               <bdi>{paneTitle(pane)}</bdi>
             </Title>
             {pane.kind === 'space' && (

@@ -1,4 +1,4 @@
-use std::{env, fs, os::unix::process::ExitStatusExt, process::Command};
+use std::{env, fs, os::unix::fs::MetadataExt, os::unix::process::ExitStatusExt, process::Command};
 
 use rustix::process::Signal;
 use tempfile::tempdir;
@@ -9,6 +9,14 @@ use crate::support;
 
 const ORIGINAL: &str = "A synthetic first password";
 const REPLACEMENT: &str = "A synthetic replacement password";
+
+pub(super) fn check_init_transaction(tx: &Transaction<'_>) -> Result<()> {
+    let sync: u32 = tx.pragma_query_value(None, "synchronous", |r| r.get(0))?;
+    let fk: u32 = tx.pragma_query_value(None, "foreign_keys", |r| r.get(0))?;
+    let mode: String = tx.query_one("PRAGMA journal_mode", [], |r| r.get(0))?;
+    assert_eq!((sync, fk, mode.as_str()), (2, 1, "wal"));
+    Ok(())
+}
 
 #[test]
 fn actual_sqlite_settings_and_write_availability() {
@@ -112,18 +120,33 @@ fn incomplete_installations_never_open_or_repair_themselves() {
         let anchor = dir.join("installation.json");
         let main = dir.join(DATABASE);
         let before = fs::read(&main).ok();
+        let original = File::open(&main).ok();
+        let identity = original.as_ref().map(|file| {
+            let meta = file.metadata().unwrap();
+            (meta.dev(), meta.ino())
+        });
+        let unchanged = || {
+            assert!(fs::read(&main).ok() == before);
+            if let Some(expected) = identity {
+                let meta = fs::metadata(&main).unwrap();
+                assert_eq!((meta.dev(), meta.ino()), expected);
+            }
+        };
         assert!(Store::open(&dir).is_err());
+        unchanged();
         assert!(Store::reset_password(&dir, "admin", REPLACEMENT).is_err());
+        unchanged();
         assert!(Store::init(&dir, "other", REPLACEMENT).is_err());
+        unchanged();
         if stage == "Created anchor" {
             assert!(Store::inspect(&dir).is_err());
             assert!(fs::read(anchor).unwrap().is_empty());
             assert!(!main.exists());
         } else {
             assert!(!Store::inspect(&dir).unwrap().0);
+            unchanged();
             assert_uninitialized(&main);
         }
-        assert!(fs::read(&main).ok() == before);
     }
 }
 
@@ -302,7 +325,90 @@ fn inspection_preserves_grants_and_other_events_when_a_field_is_invalid() {
         assert!(text.contains(marker) && text.contains("action=reset_password"));
         assert!(!text.contains("invalid-id") && !text.contains("reason=sign_in"));
         assert!(before == fs::read(dir.join(DATABASE)).unwrap());
+        assert!(Store::open(&dir).is_err());
     }
+    // A foreign history_id in a later event must fail both open and inspect.
+    let db = Connection::open(dir.join(DATABASE)).unwrap();
+    let foreign = security::id();
+    db.execute(
+        "UPDATE access_events SET created_at=0,id=?,reason='ok' WHERE action='initialize'",
+        params![security::id()],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE access_events SET history_id=? WHERE action='reset_password'",
+        params![foreign],
+    )
+    .unwrap();
+    drop(db);
+    let (consistent, text) = Store::inspect(&dir).unwrap();
+    assert!(!consistent && text.contains(&foreign));
+    assert!(Store::open(&dir).is_err());
+}
+
+#[test]
+fn nul_padded_grant_id_is_rejected_and_marked_incomplete() {
+    let root = tempdir().unwrap();
+    let dir = root.path().join("store");
+    Store::init(&dir, "admin", ORIGINAL).unwrap();
+    let db = Connection::open(dir.join(DATABASE)).unwrap();
+    let bad = format!("{}\0extra", security::id());
+    db.execute_batch("PRAGMA ignore_check_constraints = ON;")
+        .unwrap();
+    db.execute(
+        "INSERT INTO ssh_keys SELECT ?, actor_id, 'ssh-ed25519 AAAA', 'SHA256:test', 0, NULL FROM accounts",
+        params![bad],
+    )
+    .unwrap();
+    drop(db);
+    let (consistent, text) = Store::inspect(&dir).unwrap();
+    assert!(!consistent);
+    assert!(text.contains("SSH registration id=unknown"));
+    assert!(Store::open(&dir).is_err());
+}
+
+#[test]
+fn read_only_checks_never_create_sidecars_or_accept_unexpected_wal() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempdir().unwrap();
+    let dir = root.path().join("store");
+    Store::init(&dir, "admin", ORIGINAL).unwrap();
+    let main = dir.join(DATABASE);
+    let wal = dir.join("hub.sqlite3-wal");
+    let shm = dir.join("hub.sqlite3-shm");
+    assert!(!wal.exists() && !shm.exists());
+
+    // 0400 -> inspect -> 0600 -> open must not leave 0400 sidecars behind.
+    fs::set_permissions(&main, fs::Permissions::from_mode(0o400)).unwrap();
+    assert!(Store::inspect(&dir).unwrap().0);
+    assert!(!wal.exists() && !shm.exists());
+    assert!(Store::open(&dir).is_err());
+    assert!(!wal.exists() && !shm.exists());
+    fs::set_permissions(&main, fs::Permissions::from_mode(0o600)).unwrap();
+    drop(Store::open(&dir).unwrap());
+
+    // Rollback-mode DB with a nonempty unexpected WAL must fail both open and inspect.
+    Connection::open(&main)
+        .unwrap()
+        .execute_batch("PRAGMA journal_mode = DELETE;")
+        .unwrap();
+    fs::write(&wal, b"unexpected-wal-bytes").unwrap();
+    fs::set_permissions(&wal, fs::Permissions::from_mode(0o600)).unwrap();
+    let before_db = fs::read(&main).unwrap();
+    let before_wal = fs::read(&wal).unwrap();
+    let (consistent, text) = Store::inspect(&dir).unwrap();
+    assert!(!consistent && text.contains("unexpected WAL"));
+    assert!(Store::open(&dir).is_err());
+    assert_eq!(fs::read(&main).unwrap(), before_db);
+    assert_eq!(fs::read(&wal).unwrap(), before_wal);
+
+    // 0-byte DB with a nonempty WAL must not unlink the WAL.
+    fs::write(&main, b"").unwrap();
+    let (consistent, text) = Store::inspect(&dir).unwrap();
+    assert!(!consistent && text.contains("unexpected WAL"));
+    assert!(Store::open(&dir).is_err());
+    assert_eq!(fs::read(&wal).unwrap(), before_wal);
 }
 
 #[test]

@@ -43,6 +43,7 @@ function Access({ client }: { client: Client }) {
   const view = useSyncExternalStore(client.subscribe, client.snapshot);
   const restoreFocus = useRef(false);
   const feedback = useRef<HTMLDivElement>(null);
+  const heading = useRef<HTMLHeadingElement>(null);
   useLayoutEffect(() => {
     if (!restoreFocus.current || (view.kind === 'dashboard' && view.busy)) {
       return;
@@ -51,7 +52,7 @@ function Access({ client }: { client: Client }) {
     // Disabling or removing a focused button can leave focus on the body.
     // Respect any new focus chosen while the request was in flight.
     if (document.activeElement === document.body) {
-      feedback.current?.focus();
+      (feedback.current ?? heading.current)?.focus();
     }
   }, [view]);
   const signOut = (
@@ -67,8 +68,9 @@ function Access({ client }: { client: Client }) {
           restoreFocus.current =
             event.detail === 0 &&
             event.target instanceof Element &&
-            event.target.closest('button[data-remove], button[data-space]') ===
-              document.activeElement;
+            event.target.closest(
+              'button[data-remove], button[data-space], button[data-dismiss]',
+            ) === document.activeElement;
         }}
       >
         <header className="heading">
@@ -79,7 +81,7 @@ function Access({ client }: { client: Client }) {
             {signOut}
           </div>
         </header>
-        <Workspace client={client} view={view} feedback={feedback} />
+        <Workspace client={client} view={view} feedback={feedback} heading={heading} />
       </div>
     );
   }

@@ -121,11 +121,11 @@ impl Owner {
 
     fn check_installation(&self) -> Result<()> {
         // The lock pins the checked local record for the life of this owner.
-        if self.db.query_one(
-            "SELECT history_id=? FROM hub_metadata WHERE id=1",
-            [&self.history],
-            |row| row.get::<_, bool>(0),
-        )? {
+        if self
+            .db
+            .prepare_cached("SELECT history_id=? FROM hub_metadata WHERE id=1")?
+            .query_one([&self.history], |row| row.get::<_, bool>(0))?
+        {
             Ok(())
         } else {
             Err(UNAVAILABLE)

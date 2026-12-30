@@ -146,10 +146,12 @@ impl Hub {
 
     pub async fn shutdown(mut self) -> anyhow::Result<()> {
         self.stop();
-        self.join()?;
-        self.directory
+        let joined = self.join();
+        let unlocked = self
+            .directory
             .unlock()
-            .context("Cannot release the store lock")
+            .context("Cannot release the store lock");
+        joined.and(unlocked)
     }
 
     fn join(&mut self) -> anyhow::Result<()> {
@@ -167,6 +169,7 @@ impl Drop for Hub {
         if self.handle.is_some() {
             self.stop();
             let _ = self.join();
+            let _ = self.directory.unlock();
         }
     }
 }

@@ -272,14 +272,17 @@ async fn csrf_binds_private_reads_and_changes_to_one_session_even_for_the_same_a
             assert!(method == "HEAD" || error["error"] == "stale_session");
         }
     }
-    first
-        .call(
-            "POST",
-            "/session",
-            json!({"login":"admin","password":store.password}),
-            409,
-        )
-        .await;
+    assert!(
+        first
+            .call(
+                "POST",
+                "/session",
+                json!({"login":"admin","password":store.password}),
+                409,
+            )
+            .await["error"]
+            == "session_active"
+    );
     first.get("/me/tokens").await;
     let logout = first.request("DELETE", "/session", Value::Null);
     let (headers, _) = first.send(logout, 204).await;

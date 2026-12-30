@@ -72,13 +72,12 @@ impl Identity {
                 Err(NOT_FOUND)
             };
         }
-        db.query_row(
+        db.prepare_cached(
             "SELECT m.id FROM memberships m JOIN spaces s ON s.id=m.space_id
              WHERE m.space_id=? AND m.actor_id=? AND m.revoked_at IS NULL
              AND (s.kind='shared' OR s.owner_id=m.actor_id)",
-            params![space, self.actor],
-            |row| row.get(0),
-        )
+        )?
+        .query_row(params![space, self.actor], |row| row.get(0))
         .optional()?
         .ok_or(NOT_FOUND)
     }

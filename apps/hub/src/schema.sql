@@ -1,24 +1,24 @@
 CREATE TABLE actors (
-    id TEXT PRIMARY KEY CHECK(length(id) = 32 AND id NOT GLOB '*[^0-9a-f]*'),
+    id TEXT PRIMARY KEY CHECK(length(id) = 32 AND octet_length(id) = 32 AND id NOT GLOB '*[^0-9a-f]*'),
     kind TEXT NOT NULL CHECK(kind IN ('human', 'automation'))
 ) STRICT;
 
 CREATE TABLE accounts (
     actor_id TEXT PRIMARY KEY REFERENCES actors(id),
-    login TEXT NOT NULL UNIQUE CHECK(length(login) BETWEEN 1 AND 64 AND login GLOB '[a-z0-9]*' AND login NOT GLOB '*[^a-z0-9._-]*'),
+    login TEXT NOT NULL UNIQUE CHECK(length(login) BETWEEN 1 AND 64 AND octet_length(login) = length(login) AND login GLOB '[a-z0-9]*' AND login NOT GLOB '*[^a-z0-9._-]*'),
     phc TEXT NOT NULL,
     revision INTEGER NOT NULL DEFAULT 1 CHECK(revision > 0)
 ) STRICT;
 
 CREATE TABLE hub_metadata (
     id INTEGER PRIMARY KEY CHECK(id = 1),
-    store_id TEXT NOT NULL CHECK(length(store_id) = 32 AND store_id NOT GLOB '*[^0-9a-f]*'),
-    history_id TEXT NOT NULL CHECK(length(history_id) = 32 AND history_id NOT GLOB '*[^0-9a-f]*'),
+    store_id TEXT NOT NULL CHECK(length(store_id) = 32 AND octet_length(store_id) = 32 AND store_id NOT GLOB '*[^0-9a-f]*'),
+    history_id TEXT NOT NULL CHECK(length(history_id) = 32 AND octet_length(history_id) = 32 AND history_id NOT GLOB '*[^0-9a-f]*'),
     admin_actor_id TEXT NOT NULL REFERENCES accounts(actor_id)
 ) STRICT;
 
 CREATE TABLE spaces (
-    id TEXT PRIMARY KEY CHECK(length(id) = 32 AND id NOT GLOB '*[^0-9a-f]*'),
+    id TEXT PRIMARY KEY CHECK(length(id) = 32 AND octet_length(id) = 32 AND id NOT GLOB '*[^0-9a-f]*'),
     kind TEXT NOT NULL,
     name TEXT NOT NULL CHECK(length(name) BETWEEN 1 AND 80),
     owner_id TEXT UNIQUE REFERENCES accounts(actor_id),
@@ -29,7 +29,7 @@ CREATE TABLE spaces (
 CREATE UNIQUE INDEX team_names ON spaces(name) WHERE kind = 'shared';
 
 CREATE TABLE memberships (
-    id TEXT PRIMARY KEY CHECK(length(id) = 32 AND id NOT GLOB '*[^0-9a-f]*'),
+    id TEXT PRIMARY KEY CHECK(length(id) = 32 AND octet_length(id) = 32 AND id NOT GLOB '*[^0-9a-f]*'),
     space_id TEXT NOT NULL REFERENCES spaces(id),
     actor_id TEXT NOT NULL REFERENCES accounts(actor_id),
     granted_at INTEGER NOT NULL,
@@ -40,9 +40,9 @@ CREATE UNIQUE INDEX active_members ON memberships(space_id, actor_id) WHERE revo
 CREATE INDEX member_spaces ON memberships(actor_id) WHERE revoked_at IS NULL;
 
 CREATE TABLE invitations (
-    id TEXT PRIMARY KEY CHECK(length(id) = 32 AND id NOT GLOB '*[^0-9a-f]*'),
+    id TEXT PRIMARY KEY CHECK(length(id) = 32 AND octet_length(id) = 32 AND id NOT GLOB '*[^0-9a-f]*'),
     space_id TEXT NOT NULL REFERENCES spaces(id),
-    login TEXT NOT NULL CHECK(length(login) BETWEEN 1 AND 64 AND login GLOB '[a-z0-9]*' AND login NOT GLOB '*[^a-z0-9._-]*'),
+    login TEXT NOT NULL CHECK(length(login) BETWEEN 1 AND 64 AND octet_length(login) = length(login) AND login GLOB '[a-z0-9]*' AND login NOT GLOB '*[^a-z0-9._-]*'),
     issuer_id TEXT NOT NULL REFERENCES accounts(actor_id),
     digest BLOB NOT NULL UNIQUE CHECK(length(digest) = 32),
     created_at INTEGER NOT NULL,
@@ -50,10 +50,10 @@ CREATE TABLE invitations (
     outcome TEXT CHECK(outcome IN ('accepted', 'cancelled', 'expired'))
 ) STRICT;
 CREATE UNIQUE INDEX reserved_logins ON invitations(login) WHERE outcome IS NULL;
-CREATE INDEX open_invitations ON invitations(space_id) WHERE outcome IS NULL;
+CREATE INDEX open_invitations ON invitations(space_id, expires_at) WHERE outcome IS NULL;
 
 CREATE TABLE tokens (
-    id TEXT PRIMARY KEY CHECK(length(id) = 32 AND id NOT GLOB '*[^0-9a-f]*'),
+    id TEXT PRIMARY KEY CHECK(length(id) = 32 AND octet_length(id) = 32 AND id NOT GLOB '*[^0-9a-f]*'),
     actor_id TEXT NOT NULL,
     space_id TEXT NOT NULL,
     membership_id TEXT NOT NULL,
@@ -66,7 +66,7 @@ CREATE TABLE tokens (
 CREATE UNIQUE INDEX token_names ON tokens(actor_id, space_id, name) WHERE revoked_at IS NULL;
 
 CREATE TABLE automations (
-    id TEXT PRIMARY KEY CHECK(length(id) = 32 AND id NOT GLOB '*[^0-9a-f]*'),
+    id TEXT PRIMARY KEY CHECK(length(id) = 32 AND octet_length(id) = 32 AND id NOT GLOB '*[^0-9a-f]*'),
     actor_id TEXT NOT NULL UNIQUE REFERENCES actors(id),
     space_id TEXT NOT NULL REFERENCES spaces(id),
     name TEXT NOT NULL CHECK(length(name) BETWEEN 1 AND 80),
@@ -77,7 +77,7 @@ CREATE TABLE automations (
 CREATE UNIQUE INDEX automation_names ON automations(space_id, name) WHERE revoked_at IS NULL;
 
 CREATE TABLE ssh_keys (
-    id TEXT PRIMARY KEY CHECK(length(id) = 32 AND id NOT GLOB '*[^0-9a-f]*'),
+    id TEXT PRIMARY KEY CHECK(length(id) = 32 AND octet_length(id) = 32 AND id NOT GLOB '*[^0-9a-f]*'),
     actor_id TEXT NOT NULL REFERENCES accounts(actor_id),
     public_key TEXT NOT NULL,
     fingerprint TEXT NOT NULL,

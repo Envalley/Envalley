@@ -49,13 +49,15 @@ impl Store {
             params![local.record.store_id, local.record.history_id, admin],
         )?;
         audit::local(&tx, &local.record.history_id, "initialize", &admin, now)?;
+        #[cfg(test)]
+        tests::check_init_transaction(&tx)?;
         local.owner.sync_all()?;
         commit(tx)?;
 
         #[cfg(test)]
         tests::before_init_readback(&db)?;
         validation::schema(&db)?;
-        validation::consistent(&db, &local.record)?;
+        validation::consistent(&db, &local.record, uses_wal(&db)?)?;
         close(db, local.owner)
     }
 
@@ -68,9 +70,10 @@ impl Store {
 
         // A writable connection could checkpoint even without a single write
         // from the Hub. Validate the complete WAL view before opening one.
-        let check = read_current(&local)?;
-        validation::consistent(&check, &local.record)?;
-        check.close().map_err(|(_, e)| e)?;
+        let (check, wal_header, remove_shm) = read_current(&local)?;
+        let validated = validation::consistent(&check, &local.record, wal_header);
+        close_read_only(check, &local, remove_shm)?;
+        validated?;
 
         let mut db = connect(&local.database, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         check_wal_full(&db)?;
@@ -146,16 +149,19 @@ impl Store {
             "Installation {} history {}\n",
             local.record.store_id, local.record.history_id
         );
-        let db = match read_current(&local) {
-            Ok(db) => db,
+        let (db, wal_header, remove_shm) = match read_current(&local) {
+            Ok(opened) => opened,
             Err(error) => {
                 write!(output, "inspection only: {error}")?;
+                let _ = local.owner.unlock();
                 return Ok((false, output));
             }
         };
-        let state = validation::consistent(&db, &local.record);
+        let state = validation::consistent(&db, &local.record, wal_header);
         let mut records = String::new();
-        let complete = recorded_access(&db, &mut records).is_ok();
+        let complete = recorded_access(&db, &local.record.history_id, &mut records).is_ok();
+        close_read_only(db, &local, remove_shm)?;
+        let _ = local.owner.unlock();
         let consistent = state.is_ok() && complete;
         match state {
             Ok(()) if complete => writeln!(output, "Consistent installation")?,
@@ -197,23 +203,54 @@ fn close(db: Connection, owner: File) -> Result<()> {
     owner.unlock().context("Cannot release the store lock")
 }
 
-fn read_current(local: &Installation) -> Result<Connection> {
-    local.check_database_files()?;
-    let db = connect(&local.database, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .context("Cannot open hub.sqlite3 for inspection")?;
-    // A readable rollback-mode database still has information for the
-    // operator. Never report that view if it would ignore a nonempty WAL.
-    if !uses_wal(&db)? {
-        let wal = local.database.with_file_name("hub.sqlite3-wal");
-        ensure!(
-            !wal.try_exists()? || wal.metadata()?.len() == 0,
-            "Cannot verify hub.sqlite3 with an unexpected WAL"
-        );
+fn close_read_only(db: Connection, local: &Installation, remove_shm: bool) -> Result<()> {
+    let closed = db
+        .close()
+        .map_err(|(_, e)| e)
+        .context("Cannot close hub.sqlite3");
+    if remove_shm {
+        local.remove_shm();
     }
-    validation::schema(&db)
-        .ok()
-        .context("Unexpected database schema. Use a fresh directory for a new installation")?;
-    Ok(db)
+    closed
+}
+
+fn read_current(local: &Installation) -> Result<(Connection, bool, bool)> {
+    let files = local.inspect_database_files()?;
+    // A rollback-mode or 0-byte database must never be opened with a nonempty
+    // WAL: SQLite would either unlink the WAL or silently switch to WAL mode.
+    ensure!(
+        !files.wal_nonempty || files.wal_header,
+        "Cannot verify hub.sqlite3 with an unexpected WAL"
+    );
+    ensure!(files.sqlite_header, "Cannot read hub.sqlite3 and its WAL");
+    let (db, remove_shm) = if !files.wal_nonempty && !files.journal_nonempty {
+        // Under our exclusive directory lock, immutable=1 prevents SQLite from
+        // creating stray or 0400 -wal/-shm sidecars during read-only checks.
+        let mut uri = url::Url::from_file_path(&local.database)
+            .map_err(|()| anyhow::anyhow!("Cannot build URI for hub.sqlite3"))?;
+        uri.set_query(Some("immutable=1"));
+        (
+            connect(
+                Path::new(uri.as_str()),
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+            )
+            .context("Cannot open hub.sqlite3 for inspection")?,
+            false,
+        )
+    } else {
+        let db = connect(&local.database, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .context("Cannot open hub.sqlite3 for inspection")?;
+        if let Err(error) = uses_wal(&db) {
+            let _ = close_read_only(db, local, !files.shm_exists);
+            return Err(error);
+        }
+        (db, !files.shm_exists)
+    };
+    if validation::schema(&db).is_err() {
+        let _ = close_read_only(db, local, remove_shm);
+        anyhow::bail!("Unexpected database schema. Use a fresh directory for a new installation");
+    }
+    Ok((db, files.wal_header, remove_shm))
 }
 
 fn connect(path: &Path, mode: OpenFlags) -> Result<Connection> {
@@ -248,7 +285,8 @@ fn check_wal_full(db: &Connection) -> Result<()> {
     Ok(())
 }
 
-fn recorded_access(db: &Connection, output: &mut String) -> Result<()> {
+fn recorded_access(db: &Connection, expected_history: &str, output: &mut String) -> Result<()> {
+    let mut complete = true;
     for (label, sql) in [
         ("Administrator", "SELECT admin_actor_id FROM hub_metadata"),
         (
@@ -278,17 +316,20 @@ fn recorded_access(db: &Connection, output: &mut String) -> Result<()> {
             output.push_str(label);
             for (index, field) in row.as_ref().column_names().enumerate() {
                 let value: String = row.get(index)?;
-                let id = if security::valid_id(&value) {
-                    &value
-                } else {
-                    "unknown"
-                };
-                write!(output, " {field}={id}")?;
+                let valid = security::valid_id(&value);
+                complete &= valid;
+                write!(
+                    output,
+                    " {field}={}",
+                    if valid { &value } else { "unknown" }
+                )?;
             }
             output.push('\n');
         }
     }
-    audit::inspect(db, output)
+    let audit_result = audit::inspect(db, expected_history, output);
+    ensure!(complete, "Cannot display every access identifier");
+    audit_result
 }
 
 #[cfg(test)]

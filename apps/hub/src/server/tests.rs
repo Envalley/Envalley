@@ -89,6 +89,49 @@ async fn stalled_response_releases_the_connection_while_serving() {
     drop(client);
 }
 
+#[tokio::test]
+async fn connection_task_panic_during_shutdown_drain_fails_serve() {
+    use tokio::{io::AsyncWriteExt, net::TcpStream, time::timeout};
+
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("store");
+    Store::init(&dir, "admin", &crate::security::secret()).unwrap();
+    let hub = Hub::start(Store::open(&dir).unwrap(), "http://localhost:9000").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let entered_route = entered.clone();
+    let release_route = release.clone();
+    let (stop, closed) = tokio::sync::oneshot::channel();
+    async fn boom(entered: Arc<Notify>, release: Arc<Notify>) -> &'static str {
+        entered.notify_one();
+        release.notified().await;
+        panic!("synthetic drain panic");
+    }
+    let routes = router(&hub).route("/boom", get(move || boom(entered_route, release_route)));
+    let task = tokio::spawn(super::serve(listener, routes, hub, async move {
+        let _ = closed.await;
+    }));
+    let mut client = TcpStream::connect(address).await.unwrap();
+    client
+        .write_all(b"GET /boom HTTP/1.1\r\nHost: localhost:9000\r\n\r\n")
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(2), entered.notified())
+        .await
+        .unwrap();
+    stop.send(()).unwrap();
+    tokio::task::yield_now().await;
+    release.notify_one();
+    let result = timeout(Duration::from_secs(2), task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(result.is_err());
+    assert!(Store::open(&dir).is_ok());
+}
+
 async fn server() {
     let mut term = signal(SignalKind::terminate()).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

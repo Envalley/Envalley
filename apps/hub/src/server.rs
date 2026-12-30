@@ -99,13 +99,21 @@ async fn serve_with_limit(
     #[cfg(test)]
     let started = Instant::now();
     drop(closing);
-    if result.is_err()
-        || timeout(Duration::from_secs(5), async {
-            while connections.join_next().await.is_some() {}
+    let mut result = result;
+    if result.is_ok() {
+        let drained = timeout(Duration::from_secs(5), async {
+            while let Some(joined) = connections.join_next().await {
+                if joined.is_err() {
+                    result = Err(anyhow::anyhow!("HTTP connection task failed"));
+                    break;
+                }
+            }
         })
-        .await
-        .is_err()
-    {
+        .await;
+        if drained.is_err() || result.is_err() {
+            connections.shutdown().await;
+        }
+    } else {
         connections.shutdown().await;
     }
     #[cfg(test)]

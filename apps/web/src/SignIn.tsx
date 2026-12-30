@@ -17,7 +17,10 @@ import {
 import type { Client, Notice } from './client.js';
 
 const passwordFormat =
-  'Use 15–256 characters after Unicode normalization (NFC). No line breaks or null characters.';
+  'Use 15–256 Unicode scalar values after NFC normalization (compound characters may count more than once). Spaces are allowed; no line breaks or null characters.';
+const newPasswordFormat =
+  passwordFormat +
+  ' Your password must differ from your login even if you change the capitalization, and cannot repeat one character.';
 
 export function Message({ notice }: { notice: Notice | null }) {
   return (
@@ -32,7 +35,7 @@ export function Message({ notice }: { notice: Notice | null }) {
 export function LoginField({ member = false, initial = '' }) {
   const [invalid, setInvalid] = useState(false);
   const guidance =
-    'Use 1–64 characters. Start with a letter or digit. Letters, digits, periods, underscores and hyphens are allowed.';
+    'Use 1–64 ASCII characters: start with A–Z, a–z or 0–9. Periods, underscores and hyphens are allowed after the first character.';
   return (
     <FormField
       label={member ? 'Member login' : 'Login'}
@@ -71,10 +74,12 @@ export function PasswordForm({ client, login }: { client: Client; login?: string
         } else if (
           length < 15 ||
           length > 256 ||
-          new Set(password).size === 1 ||
+          new Set([...password]).size === 1 ||
           password.toLowerCase() === login
         ) {
-          setError('Use 15–256 characters. Avoid your login and repeated copies of one character.');
+          setError(
+            'Use 15–256 Unicode scalar values after NFC normalization. Avoid your login and repeated copies of one character.',
+          );
         } else if (login) {
           client.changeCookie({
             kind: 'password',
@@ -94,10 +99,7 @@ export function PasswordForm({ client, login }: { client: Client; login?: string
           </FormField>
         </>
       )}
-      <FormField
-        label="New password"
-        description="Use 15–256 characters. Spaces are allowed. Your password must differ from your login even if you change the capitalization."
-      >
+      <FormField label="New password" description={newPasswordFormat}>
         <Input required type="password" name="password" autoComplete="new-password" />
       </FormField>
       <FormField label="Confirm new password">

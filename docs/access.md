@@ -48,10 +48,10 @@ replacement explicitly. A name can be reused after revocation.
 
 ### Independent API client
 
-For a local test, create a personal token, save this example as a Python 3
-script and run it from an interactive terminal. Paste the token at the hidden
-prompt. The script prints only the actor kind, actor ID and space ID. For
-network use, replace the connection with
+For a local test, select a shared space, create a personal token in it, save
+this example as a Python 3 script and run it from an interactive terminal.
+Paste the token at the hidden prompt. The script prints only the actor kind,
+actor ID and space ID. For network use, replace the connection with
 `http.client.HTTPSConnection("hub.example.test", timeout=5)` using your trusted
 host. Keep certificate verification enabled.
 
@@ -80,9 +80,9 @@ finally:
     conn.close()
 ```
 
-Compare the two IDs with the Web page. Try again with an automation token.
-The space ID stays the same and the actor changes. After revocation the
-same request returns `401`. These tokens only support reads of `/api/me`,
+Compare the two IDs with the Web page. Try again with an automation token from
+the same shared space. The space ID stays the same and the actor changes. After
+revocation the same request returns `401`. These tokens only support reads of `/api/me`,
 `/api/spaces` and `/api/spaces/{spaceId}`. Requests for another space return
 `404`. Use the bearer token alone. Sending it alongside this installation's
 session cookie gives `400`.

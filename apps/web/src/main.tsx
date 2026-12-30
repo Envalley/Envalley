@@ -5,7 +5,12 @@ import { Client, takeInvitation } from './client.js';
 import './style.css';
 
 const client = new Client(takeInvitation());
-window.addEventListener('hashchange', () => client.openInvitation(takeInvitation()));
+window.addEventListener('hashchange', () => {
+  const token = takeInvitation();
+  if (token !== null) {
+    client.openInvitation(token);
+  }
+});
 
 const element = document.getElementById('root');
 if (!element) {

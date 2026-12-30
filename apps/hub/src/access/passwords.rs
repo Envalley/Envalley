@@ -67,13 +67,15 @@ impl Limits {
         Ok(())
     }
 
+    fn pop_attempt(&mut self) {
+        self.attempts.pop_back();
+    }
+
     // Called in the same owner command that added this attempt. A busy
     // worker pool must leave the caller's minute slot available for retry.
     fn release(&mut self, work: &Work) {
         match work {
-            Work::Login(..) | Work::Accept(..) => {
-                self.attempts.pop_back();
-            }
+            Work::Login(..) | Work::Accept(..) => self.pop_attempt(),
             Work::Change { account, .. } => {
                 if let Some(queue) = self.changes.get_mut(&account.version.actor) {
                     queue.pop_back();
@@ -213,7 +215,7 @@ impl Owner {
                     .and_then(|h| self.session(h, self.clock.read()))
                 {
                     active.identity.identify(event);
-                    return Err(CONFLICT);
+                    return Err(SESSION_ACTIVE);
                 }
                 Ok(())
             }
@@ -257,7 +259,6 @@ impl Owner {
                 }
                 let current =
                     security::password_input(&input.current_password).ok_or(BAD_REQUEST)?;
-                self.limits.change(now.boot, &user.actor)?;
                 let account = self.db.query_one(
                     "SELECT actor_id, login, revision, phc FROM accounts WHERE actor_id=?",
                     [&user.actor],
@@ -265,6 +266,7 @@ impl Owner {
                 )?;
                 let new = security::password(&account.version.login, &input.new_password)
                     .ok_or(BAD_REQUEST)?;
+                self.limits.change(now.boot, &user.actor)?;
                 Ok(Work::Change {
                     account,
                     current,
@@ -273,6 +275,7 @@ impl Owner {
             }
             Command::Accept(input) => {
                 self.logged_out(credentials, event)?;
+                security::password_input(&input.password).ok_or(BAD_REQUEST)?;
                 self.limits.attempt(now.boot, None)?;
                 let digest = Purpose::Invitation
                     .digest(&input.token)
@@ -298,7 +301,10 @@ impl Owner {
                 event.space = Some(invite.space.clone());
                 event.method = Some("invitation");
                 event.credential = Some(invite.id.clone());
-                let new = security::password(&invite.login, &input.password).ok_or(BAD_REQUEST)?;
+                let Some(new) = security::password(&invite.login, &input.password) else {
+                    self.limits.pop_attempt();
+                    return Err(BAD_REQUEST);
+                };
                 Ok(Work::Accept(invite, new))
             }
             _ => Err(BAD_REQUEST),
@@ -314,8 +320,7 @@ impl Owner {
         match proof {
             Verified::Login(version) => self.sign_in(credentials, event, version),
             Verified::Change(version, hash) => {
-                let mut revoked = None;
-                let response = self.transact(event, |owner, event| {
+                let actor = self.transact(event, |owner, event| {
                     let user = owner.authenticate(&credentials, event, false)?;
                     if user.actor != version.actor || user.method != Method::Session {
                         return Err(UNAUTHENTICATED);
@@ -330,13 +335,10 @@ impl Owner {
                     }
                     event.subject = Some(user.actor.clone());
                     owner.channels.revoke(Revoke::Sessions(&user.actor));
-                    revoked = Some(user.actor);
-                    Ok(Response::SignedOut)
-                });
-                if let Some(actor) = revoked {
-                    self.sessions.retain(|_, s| s.identity.actor != actor);
-                }
-                response
+                    Ok(user.actor)
+                })?;
+                self.sessions.retain(|_, s| s.identity.actor != actor);
+                Ok(Response::SignedOut)
             }
             Verified::Accept(invite, hash) => self.transact(event, |owner, event| {
                 owner.logged_out(&credentials, event)?;

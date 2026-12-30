@@ -54,7 +54,7 @@ async fn invitations_reserve_one_login_and_can_be_canceled_or_used_only_once() {
         assert!(visitor.call("POST", accept, data, 400).await["error"] == "invalid_invitation");
     }
     let body = json!({"token":code,"password":password});
-    admin.call("POST", accept, body.clone(), 409).await;
+    assert!(admin.call("POST", accept, body.clone(), 409).await["error"] == "session_active");
     visitor
         .call(
             "POST",

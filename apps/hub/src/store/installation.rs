@@ -7,7 +7,7 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use rustix::{
-    fs::{Mode, OFlags, ResolveFlags, open, openat2},
+    fs::{AtFlags, Mode, OFlags, ResolveFlags, open, openat2, unlinkat},
     io::Errno,
     process::geteuid,
 };
@@ -24,6 +24,14 @@ pub(super) struct Record {
     pub store_id: String,
     pub history_id: String,
     pub mode: String,
+}
+
+pub(super) struct DatabaseFiles {
+    pub sqlite_header: bool,
+    pub wal_header: bool,
+    pub wal_nonempty: bool,
+    pub journal_nonempty: bool,
+    pub shm_exists: bool,
 }
 
 pub(super) struct Installation {
@@ -95,6 +103,44 @@ impl Installation {
         }
         Ok(())
     }
+
+    pub fn inspect_database_files(&self) -> Result<DatabaseFiles> {
+        self.check_database_files()?;
+        let wal_nonempty = check_existing(&self.owner, "hub.sqlite3-wal")?.is_some_and(|n| n > 0);
+        let journal_nonempty =
+            check_existing(&self.owner, "hub.sqlite3-journal")?.is_some_and(|n| n > 0);
+        let shm_exists = check_existing(&self.owner, "hub.sqlite3-shm")?.is_some();
+        let file = File::from(
+            openat2(
+                &self.owner,
+                DATABASE,
+                OFlags::RDONLY
+                    | OFlags::CLOEXEC
+                    | OFlags::NONBLOCK
+                    | OFlags::NOCTTY
+                    | OFlags::NOFOLLOW,
+                Mode::empty(),
+                ResolveFlags::NO_XDEV | ResolveFlags::NO_SYMLINKS,
+            )
+            .context("Cannot open hub.sqlite3 for inspection")?,
+        );
+        check_file(&file, DATABASE)?;
+        let mut header = Vec::with_capacity(100);
+        file.take(100).read_to_end(&mut header)?;
+        let sqlite_header = header.len() == 100 && &header[..16] == b"SQLite format 3\0";
+        let wal_header = sqlite_header && header[18..20] == [2, 2];
+        Ok(DatabaseFiles {
+            sqlite_header,
+            wal_header,
+            wal_nonempty,
+            journal_nonempty,
+            shm_exists,
+        })
+    }
+
+    pub fn remove_shm(&self) {
+        let _ = unlinkat(&self.owner, "hub.sqlite3-shm", AtFlags::empty());
+    }
 }
 
 fn directory(dir: &Path) -> Result<(PathBuf, File)> {
@@ -129,7 +175,7 @@ fn lock_directory(owner: &File) -> Result<()> {
     }
 }
 
-fn check_existing(owner: &File, name: &str) -> Result<()> {
+fn check_existing(owner: &File, name: &str) -> Result<Option<u64>> {
     // O_PATH avoids opening FIFOs or devices for I/O. A bind-mounted file
     // could alias another installation even if it has exactly one link.
     let file = match openat2(
@@ -139,14 +185,14 @@ fn check_existing(owner: &File, name: &str) -> Result<()> {
         Mode::empty(),
         ResolveFlags::NO_XDEV,
     ) {
-        Err(Errno::NOENT) if name != DATABASE && name != ANCHOR => return Ok(()),
+        Err(Errno::NOENT) if name != DATABASE && name != ANCHOR => return Ok(None),
         Err(Errno::NOENT) => bail!("Cannot find {name}. Check the original installation directory"),
         Err(Errno::XDEV) => bail!("{name} has a separate mount. Mount the whole store directory"),
         result => {
             File::from(result.with_context(|| format!("Cannot inspect {name} with openat2"))?)
         }
     };
-    check_file(&file, name)
+    Ok(Some(check_file(&file, name)?))
 }
 
 fn create_file(owner: &File, name: &str) -> Result<File> {
@@ -164,7 +210,7 @@ fn create_file(owner: &File, name: &str) -> Result<File> {
     Ok(file)
 }
 
-fn check_file(file: &File, name: &str) -> Result<()> {
+fn check_file(file: &File, name: &str) -> Result<u64> {
     let meta = file.metadata()?;
     ensure!(
         meta.is_file() && meta.nlink() == 1,
@@ -175,7 +221,7 @@ fn check_file(file: &File, name: &str) -> Result<()> {
         meta.uid() == geteuid().as_raw() && (mode == 0o600 || (name != ANCHOR && mode == 0o400)),
         "{name} must be owned by this user with mode 0600"
     );
-    Ok(())
+    Ok(meta.len())
 }
 
 fn read_record(owner: &File) -> Result<Record> {

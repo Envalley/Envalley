@@ -544,3 +544,144 @@ async fn lost_audit_commit_acknowledgement_never_records_a_second_decision() {
     user.get("/session").await;
     hub.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn invalid_new_passwords_do_not_consume_rate_limit_quota() {
+    let store = Installation::new();
+    let (hub, time) = store.timed();
+    let visitor = Client::new(&hub);
+    let admin = visitor.login("admin", &store.password).await;
+    let team = admin.team("Team").await;
+    let invite = admin.invite(&team, "member", 1).await;
+    let code = invite_code(&invite);
+
+    // Exhaust 9 of 10 password-change attempts, then send bad new passwords.
+    for _ in 0..9 {
+        admin
+            .call("PUT", "/me/password", change(&secret(), &secret()), 403)
+            .await;
+    }
+    for bad in ["short", "admin", &"a".repeat(20)] {
+        assert!(
+            admin
+                .call("PUT", "/me/password", change(&store.password, bad), 400)
+                .await["error"]
+                == "invalid_request"
+        );
+    }
+    // The 10th valid attempt still fits in the minute window.
+    admin
+        .call("PUT", "/me/password", change(&secret(), &secret()), 403)
+        .await;
+    limited(
+        &admin,
+        "PUT",
+        "/me/password",
+        change(&secret(), &secret()),
+        60,
+    )
+    .await;
+
+    // Exhaust 59 of 60 global login/accept attempts (using distinct logins).
+    time.advance(61, 61);
+    for i in 0..59 {
+        visitor
+            .call("POST", "/session", login(&format!("u{i}"), &secret()), 401)
+            .await;
+    }
+    for bad in ["short", "member", &"b".repeat(20)] {
+        assert!(
+            visitor
+                .call(
+                    "POST",
+                    "/invitations/accept",
+                    json!({"token": code, "password": bad}),
+                    400,
+                )
+                .await["error"]
+                == "invalid_request"
+        );
+    }
+    // The 60th slot is still free for the corrected acceptance.
+    visitor
+        .create(
+            "/invitations/accept",
+            json!({"token": code, "password": secret()}),
+        )
+        .await;
+    limited(
+        &visitor,
+        "POST",
+        "/session",
+        login("after60", &secret()),
+        60,
+    )
+    .await;
+    hub.shutdown().await.unwrap();
+}
+
+#[test]
+fn expiry_remaining_tracks_both_clocks_and_sticks_at_zero() {
+    use super::super::clock::{Clock, Expiry, LIFETIME, Time};
+
+    let state = Arc::new(std::sync::Mutex::new(Time {
+        utc: 1_700_000_000,
+        boot: Duration::from_secs(100),
+    }));
+    let clock = Clock {
+        controlled: Some(state.clone()),
+    };
+    let expiry = Expiry::new(&clock);
+    assert_eq!(expiry.remaining(), LIFETIME - 1);
+    {
+        let mut t = state.lock().unwrap();
+        t.utc += 300;
+        t.boot += Duration::from_secs(300);
+    }
+    assert_eq!(expiry.remaining(), LIFETIME - 301);
+    // Turning wall clock back cannot extend past elapsed CLOCK_BOOTTIME.
+    state.lock().unwrap().utc -= 10_000;
+    assert_eq!(expiry.remaining(), LIFETIME - 300);
+    // Reaching CLOCK_BOOTTIME expires permanently even if clocks step back.
+    state.lock().unwrap().boot += Duration::from_secs(LIFETIME - 300);
+    assert_eq!(expiry.remaining(), 0);
+    state.lock().unwrap().boot -= Duration::from_secs(500);
+    assert_eq!(expiry.remaining(), 0);
+}
+
+#[tokio::test]
+async fn failed_audit_rollback_of_password_change_keeps_sessions_alive() {
+    let store = Installation::new();
+    let hub = store.start();
+    let visitor = Client::new(&hub);
+    let first = visitor.login("admin", &store.password).await;
+    let second = visitor.login("admin", &store.password).await;
+    hub.access
+        .call(false, |owner| {
+            owner.db.execute_batch(
+                "CREATE TEMP TRIGGER block_audit BEFORE INSERT ON access_events
+                 BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    first
+        .call(
+            "PUT",
+            "/me/password",
+            change(&store.password, &secret()),
+            503,
+        )
+        .await;
+    hub.access
+        .call(false, |owner| {
+            owner.db.execute_batch("DROP TRIGGER block_audit;")?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    first.get("/session").await;
+    second.get("/session").await;
+    hub.shutdown().await.unwrap();
+}

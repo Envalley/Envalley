@@ -2,7 +2,7 @@ use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, params};
 
 use super::{SCHEMA, installation::Record};
-use crate::security;
+use crate::{audit, security};
 
 // Compare SQLite's own representation, including indexes, checks, foreign
 // keys and strictness. A version number or a list of column names would miss
@@ -63,8 +63,8 @@ pub(super) fn metadata(db: &Connection, record: &Record) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn consistent(db: &Connection, record: &Record) -> Result<()> {
-    ensure!(super::uses_wal(db)?, "Expected WAL mode in hub.sqlite3");
+pub(super) fn consistent(db: &Connection, record: &Record, wal_header: bool) -> Result<()> {
+    ensure!(wal_header, "Expected WAL mode in hub.sqlite3");
     metadata(db, record)?;
     ensure!(
         !db.prepare("PRAGMA main.foreign_key_check")?.exists([])?,
@@ -73,27 +73,41 @@ pub(super) fn consistent(db: &Connection, record: &Record) -> Result<()> {
     let check: String = db.query_one("PRAGMA main.quick_check(1)", [], |r| r.get(0))?;
     ensure!(check == "ok", "Database integrity check failed");
 
-    // Relationships that cannot be expressed as a single foreign key.
+    // Relationships and exact byte-length ID invariants that cannot be bypassed
+    // even by SQLite's NUL-terminated length()/GLOB or ignore_check_constraints.
     let mut invalid = db.prepare(
         "SELECT 1 FROM actors x
            LEFT JOIN accounts a ON a.actor_id = x.id
            LEFT JOIN automations b ON b.actor_id = x.id
            LEFT JOIN spaces s ON s.owner_id = x.id
            LEFT JOIN memberships m ON m.space_id = s.id AND m.actor_id = x.id AND m.revoked_at IS NULL
-          WHERE (x.kind = 'human' AND (a.actor_id IS NULL OR b.id IS NOT NULL OR m.id IS NULL))
+          WHERE octet_length(x.id) != 32
+             OR (x.kind = 'human' AND (a.actor_id IS NULL OR b.id IS NOT NULL OR m.id IS NULL))
              OR (x.kind = 'automation' AND (a.actor_id IS NOT NULL OR b.id IS NULL))
          UNION ALL
+         SELECT 1 FROM spaces WHERE octet_length(id) != 32
+         UNION ALL
          SELECT 1 FROM memberships m JOIN spaces s ON s.id = m.space_id
-          WHERE s.kind = 'personal' AND (s.owner_id != m.actor_id OR m.revoked_at IS NOT NULL)
+          WHERE octet_length(m.id) != 32
+             OR (s.kind = 'personal' AND (s.owner_id != m.actor_id OR m.revoked_at IS NOT NULL))
          UNION ALL
          SELECT 1 FROM tokens t JOIN memberships m ON m.id = t.membership_id
-          WHERE t.revoked_at IS NULL AND m.revoked_at IS NOT NULL
+          WHERE octet_length(t.id) != 32 OR (t.revoked_at IS NULL AND m.revoked_at IS NOT NULL)
          UNION ALL
-         SELECT 1 FROM automations b JOIN spaces s ON s.id = b.space_id WHERE s.kind != 'shared'
+         SELECT 1 FROM ssh_keys WHERE octet_length(id) != 32
+         UNION ALL
+         SELECT 1 FROM automations b JOIN spaces s ON s.id = b.space_id
+          WHERE octet_length(b.id) != 32 OR s.kind != 'shared'
          UNION ALL
          SELECT 1 FROM invitations i JOIN spaces s ON s.id = i.space_id
-          WHERE s.kind != 'shared' OR i.issuer_id != (SELECT admin_actor_id FROM hub_metadata)",
+          WHERE octet_length(i.id) != 32
+             OR s.kind != 'shared'
+             OR i.issuer_id != (SELECT admin_actor_id FROM hub_metadata)",
     )?;
     ensure!(!invalid.exists([])?, "Inconsistent access records");
+    ensure!(
+        audit::valid_events(db, &record.history_id)?,
+        "incomplete access records"
+    );
     Ok(())
 }

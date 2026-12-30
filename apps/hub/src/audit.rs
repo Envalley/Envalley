@@ -155,7 +155,65 @@ impl Denials {
     }
 }
 
-pub fn inspect(db: &Connection, output: &mut String) -> anyhow::Result<()> {
+fn known_field(label: &str, value: &str, expected_history: &str) -> (bool, bool) {
+    match label {
+        "history_id" => {
+            let safe = valid_id(value);
+            (safe, safe && value == expected_history)
+        }
+        "initiator" => {
+            let ok = valid_id(value) || matches!(value, "anonymous" | "local_operator");
+            (ok, ok)
+        }
+        "credential_kind" => {
+            let ok = CREDENTIALS.contains(&value);
+            (ok, ok)
+        }
+        "action" => {
+            let ok = ACTIONS.contains(&value);
+            (ok, ok)
+        }
+        "result" => {
+            let ok = matches!(value, "allowed" | "denied");
+            (ok, ok)
+        }
+        "reason" => {
+            let ok = REASONS.contains(&value);
+            (ok, ok)
+        }
+        _ => {
+            let ok = valid_id(value);
+            (ok, ok)
+        }
+    }
+}
+
+pub fn valid_events(db: &Connection, expected_history: &str) -> anyhow::Result<bool> {
+    let mut query = db.prepare(
+        "SELECT created_at, id, history_id, initiator, credential_kind, credential_id,
+                action, space_id, target_id, subject_id, attempt_id, grant_id, result, reason, suppressed
+         FROM access_events",
+    )?;
+    let mut rows = query.query([])?;
+    while let Some(row) = rows.next()? {
+        if timestamp(row.get(0)?).is_err() || row.get::<_, i64>("suppressed")? < 0 {
+            return Ok(false);
+        }
+        for (index, label) in row.as_ref().column_names().enumerate().skip(1) {
+            if label == "suppressed" {
+                continue;
+            }
+            if let Some(value) = row.get::<_, Option<String>>(index)?
+                && !known_field(label, &value, expected_history).1
+            {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+pub fn inspect(db: &Connection, expected_history: &str, output: &mut String) -> anyhow::Result<()> {
     let mut query = db.prepare(
         "SELECT created_at, id, history_id, initiator, credential_kind, credential_id,
                 action, space_id, target_id, subject_id, attempt_id, grant_id, result, reason, suppressed
@@ -177,22 +235,9 @@ pub fn inspect(db: &Connection, output: &mut String) -> anyhow::Result<()> {
             let Some(value) = row.get::<_, Option<String>>(index)? else {
                 continue;
             };
-            let known = match label {
-                "initiator" => {
-                    valid_id(&value) || matches!(value.as_str(), "anonymous" | "local_operator")
-                }
-                "credential_kind" => CREDENTIALS.contains(&value.as_str()),
-                "action" => ACTIONS.contains(&value.as_str()),
-                "result" => matches!(value.as_str(), "allowed" | "denied"),
-                "reason" => REASONS.contains(&value.as_str()),
-                _ => valid_id(&value),
-            };
+            let (safe, known) = known_field(label, &value, expected_history);
             complete &= known;
-            write!(
-                output,
-                " {label}={}",
-                if known { &value } else { "unknown" }
-            )?;
+            write!(output, " {label}={}", if safe { &value } else { "unknown" })?;
         }
         writeln!(output, " suppressed={}", row.get::<_, i64>("suppressed")?)?;
     }
@@ -255,6 +300,7 @@ const REASONS: &[&str] = &[
     "invalid_invitation",
     "invalid_password",
     "conflict",
+    "session_active",
     "key_unavailable",
     "stale_access",
     "account_exists",

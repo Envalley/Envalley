@@ -48,6 +48,28 @@ const password = 'example for browser tests';
 const stop: (() => void)[] = [];
 let held = false;
 
+function header(init: RequestInit | undefined, name: string) {
+  return (init?.headers as Record<string, string> | undefined)?.[name];
+}
+
+function safeView(view: ReturnType<Client['snapshot']>) {
+  if (view.kind !== 'dashboard') {
+    return view;
+  }
+  return {
+    kind: view.kind,
+    session: {
+      actorId: view.session.actorId,
+      login: view.session.login,
+      isAdmin: view.session.isAdmin,
+    },
+    pane: view.pane,
+    notice: view.notice,
+    hasSecret: view.secret !== null,
+    busy: view.busy,
+  };
+}
+
 beforeEach(() => {
   let tail = Promise.resolve();
   Object.defineProperty(navigator, 'locks', {
@@ -185,9 +207,10 @@ it('confirms the secure cookie before loading Personal and sends the current CSR
     'Content-Type': 'application/json',
   });
   expect(login?.headers).not.toHaveProperty('X-CSRF-Token');
+  expect(login?.body === JSON.stringify({ login: admin.login, password })).toBe(true);
   const read = calls.find((call) => call.route === 'GET /spaces/' + personal.id)?.init;
-  expect(read).toMatchObject({
-    headers: { 'X-CSRF-Token': admin.csrfToken },
+  expect(header(read, 'X-CSRF-Token') === admin.csrfToken).toBe(true);
+  expect({ cache: read?.cache, redirect: read?.redirect }).toEqual({
     cache: 'no-store',
     redirect: 'error',
   });
@@ -222,13 +245,11 @@ it('allows immediate sign-out when login succeeded but the cookie check failed',
   const boundary = calls.length;
   click('Sign out');
   await screen.findByLabelText('Login');
-  expect(calls.slice(boundary)).toMatchObject([
-    {
-      route: 'DELETE /session',
-      locked: true,
-      init: { headers: { 'X-CSRF-Token': admin.csrfToken } },
-    },
+  const signOutCalls = calls.slice(boundary);
+  expect(signOutCalls.map(({ route, locked }) => ({ route, locked }))).toEqual([
+    { route: 'DELETE /session', locked: true },
   ]);
+  expect(header(signOutCalls[0]?.init, 'X-CSRF-Token') === admin.csrfToken).toBe(true);
 });
 
 it.each(['sign-in', 'acceptance'])(
@@ -337,13 +358,15 @@ it('clears private data on a failed read and signs out with no preflight read', 
   const prior = calls.length;
   click('Sign out');
   await screen.findByLabelText('Login');
-  expect(calls.slice(prior)).toMatchObject([
-    {
-      route: 'DELETE /session',
-      locked: true,
-      init: { headers: { 'X-CSRF-Token': admin.csrfToken, 'X-Envalley-Request': '1' } },
-    },
-  ]);
+  const signOutCalls = calls.slice(prior);
+  expect(
+    signOutCalls.map(({ route, locked, init }) => ({
+      route,
+      locked,
+      request: header(init, 'X-Envalley-Request'),
+    })),
+  ).toEqual([{ route: 'DELETE /session', locked: true, request: '1' }]);
+  expect(header(signOutCalls[0]?.init, 'X-CSRF-Token') === admin.csrfToken).toBe(true);
 });
 
 it('does not confirm a lost sign-out when the following read fails', async () => {
@@ -387,11 +410,16 @@ it('keeps a password change uncertain after a lost response and a 401', async ()
   click('Change password');
   await screen.findAllByText(/password change could not be confirmed/);
   expect(button('Sign in')).toBeDefined();
-  expect(calls.slice(-3).map((item) => item.route)).toEqual([
+  expect(calls.slice(-4).map((item) => item.route)).toEqual([
     'GET /session',
     'PUT /me/password',
     'GET /session',
+    'GET /status',
   ]);
+  const putBody = calls.find(({ route }) => route === 'PUT /me/password')?.init.body;
+  expect(
+    putBody === JSON.stringify({ currentPassword: password, newPassword: password + '2' }),
+  ).toBe(true);
 });
 it('retains the password recovery instructions through a successful session read and a later 401', async () => {
   let lost = false;
@@ -524,7 +552,7 @@ it('does not send a queued login across a generation change', async () => {
   first.changeCookie({ kind: 'login', login: 'north', password });
   second.changeCookie({ kind: 'login', login: 'south', password });
   await vi.waitFor(() => expect(second.snapshot().kind).toBe('dashboard'));
-  expect(second.snapshot()).toMatchObject({ session: { login: 'north' } });
+  expect(safeView(second.snapshot())).toMatchObject({ session: { login: 'north' } });
   expect(calls.filter(({ route }) => route === 'POST /session')).toHaveLength(1);
 });
 
@@ -540,7 +568,10 @@ it('never changes a password after the same actor has a new session', async () =
   changed = true;
   client.changeCookie({ kind: 'password', currentPassword: password, newPassword: password + '2' });
   await vi.waitFor(() =>
-    expect(client.snapshot()).toMatchObject({ kind: 'dashboard', notice: { tone: 'warning' } }),
+    expect(safeView(client.snapshot())).toMatchObject({
+      kind: 'dashboard',
+      notice: { tone: 'warning' },
+    }),
   );
   expect(calls.some(({ route }) => route === 'PUT /me/password')).toBe(false);
 });
@@ -1480,7 +1511,8 @@ it.each([-60_000, 60_000])(
     await vi.advanceTimersByTimeAsync(0);
     client.change({ kind: 'token', name: token.name });
     await vi.advanceTimersByTimeAsync(0);
-    expect(client.snapshot()).toMatchObject({ kind: 'dashboard', secret: { value: secret } });
+    const view = client.snapshot();
+    expect(view.kind === 'dashboard' && view.secret?.value === secret).toBe(true);
     await vi.advanceTimersByTimeAsync(4000);
     expect(client.snapshot().kind).toBe('waiting');
     expect(calls.filter(({ route }) => route === 'GET /session')).toHaveLength(3);
@@ -1525,11 +1557,15 @@ it.each(['session', 'invitation'])(
     if (view.kind !== 'dashboard' || !view.secret) {
       throw new Error('Expected a verified invitation');
     }
-    expect(view.secret.value).toBe(inviteUrl);
+    expect(view.secret.value === inviteUrl).toBe(true);
     vi.setSystemTime(serverStart - 60_000 + 5000);
     await expect(client.copy(view.secret)).rejects.toThrow(/expired/);
     expect(copy).not.toHaveBeenCalled();
-    expect(client.snapshot()).not.toMatchObject({ secret: { value: inviteUrl } });
+    const after = client.snapshot();
+    expect(after.kind).toBe(expires === 'session' ? 'waiting' : 'dashboard');
+    if (after.kind === 'dashboard') {
+      expect(after.secret).toBeNull();
+    }
   },
 );
 
@@ -1587,9 +1623,9 @@ it('does not disclose a link whose time elapsed during final session verificatio
   await vi.advanceTimersByTimeAsync(5100);
   pending.resolve(snapshot(session, new Date(serverStart)));
   await vi.advanceTimersByTimeAsync(0);
-  expect(client.snapshot()).toMatchObject({
+  expect(safeView(client.snapshot())).toMatchObject({
     kind: 'dashboard',
-    secret: null,
+    hasSecret: false,
     notice: { text: 'This invitation has expired.' },
   });
 });
@@ -1609,7 +1645,7 @@ it('does not carry a lost password result to a different account', async () => {
   await vi.waitFor(() => expect(client.snapshot().kind).toBe('dashboard'));
   client.changeCookie({ kind: 'password', currentPassword: password, newPassword: password + '2' });
   await vi.waitFor(() =>
-    expect(client.snapshot()).toMatchObject({
+    expect(safeView(client.snapshot())).toMatchObject({
       kind: 'dashboard',
       session: { actorId: colleague.actorId },
       notice: { text: 'Your session changed. Check the account before continuing.' },
@@ -1874,7 +1910,7 @@ it.each(['Add existing', 'Invite new', 'Sign in'])(
     await user.paste(valid + 'x');
     click(action);
     expect(field.value).toBe(valid + 'x');
-    expect(screen.getAllByText(/Use 1–64 characters/).length).toBeGreaterThan(0);
+    expect(screen.getAllByText(/Use 1–64 ASCII characters/).length).toBeGreaterThan(0);
     expect(calls.some(({ route }) => route.startsWith('POST'))).toBe(false);
     input(label, valid);
     click(action);
@@ -1892,12 +1928,12 @@ it.each(['Password', 'Current password'])('explains the input limits for %s', as
     await screen.findByText('Actor ID');
     click('Account');
   }
-  await screen.findByLabelText(label);
-  expect(
-    screen.getByText(
-      /15–256 characters.*Unicode normalization.*NFC.*line breaks or null characters/,
-    ),
-  ).toBeDefined();
+  const field = await screen.findByLabelText(label);
+  const described = field.getAttribute('aria-describedby');
+  const description = described ? document.getElementById(described)?.textContent : null;
+  expect(description).toMatch(
+    /15–256 Unicode scalar values after NFC normalization.*line breaks or null characters/,
+  );
 });
 
 it('explains the invitation password rule without exposing the login and allows a corrected password', async () => {
@@ -1981,13 +2017,15 @@ it.each(['same context', 'new generation', 'new store'])(
     const before = calls.length;
     click('Sign out');
     await screen.findByLabelText('Login');
-    expect(calls.slice(before)).toMatchObject([
-      {
-        route: 'DELETE /session',
-        locked: true,
-        init: { headers: { 'X-CSRF-Token': admin.csrfToken, 'X-Envalley-Request': '1' } },
-      },
-    ]);
+    const signOutCalls = calls.slice(before);
+    expect(
+      signOutCalls.map(({ route, locked, init }) => ({
+        route,
+        locked,
+        request: header(init, 'X-Envalley-Request'),
+      })),
+    ).toEqual([{ route: 'DELETE /session', locked: true, request: '1' }]);
+    expect(header(signOutCalls[0]?.init, 'X-CSRF-Token') === admin.csrfToken).toBe(true);
   },
 );
 
@@ -2023,13 +2061,16 @@ it.each(['POST /session', 'POST /invitations/accept'])(
     expect(screen.getByText(replacementHub.runId)).toBeDefined();
     expect(screen.getByLabelText<HTMLInputElement>('Login').value).toBe('');
     expect(screen.queryByRole('button', { name: 'Accept invitation' })).toBeNull();
-    expect(calls.filter(({ route }) => route.startsWith('POST'))).toMatchObject([
-      {
-        route: post,
-        locked: true,
-        init: { headers: { 'X-Envalley-Request': '1', 'X-Envalley-Store': status.storeId } },
-      },
-    ]);
+    expect(
+      calls
+        .filter(({ route }) => route.startsWith('POST'))
+        .map(({ route, locked, init }) => ({
+          route,
+          locked,
+          request: header(init, 'X-Envalley-Request'),
+          store: header(init, 'X-Envalley-Store'),
+        })),
+    ).toEqual([{ route: post, locked: true, request: '1', store: status.storeId }]);
     expect(calls.slice(-2).map(({ route }) => route)).toEqual(['GET /status', 'GET /session']);
   },
 );
@@ -2303,7 +2344,9 @@ it.each(['team', 'member', 'key'])(
     click('Retry');
     await screen.findAllByText(message);
     if (kind === 'team') {
-      expect(client.snapshot()).toMatchObject({ pane: { selected: { team: createdTeam } } });
+      expect(safeView(client.snapshot())).toMatchObject({
+        pane: { selected: { team: createdTeam } },
+      });
     } else if (kind === 'member') {
       await screen.findByText(member.login);
     } else {
@@ -2329,4 +2372,320 @@ it.each(['1', '60'])('does not assume a fixed delay for Retry-After %s', async (
   await screen.findByLabelText('Login');
   act(() => client.changeCookie({ kind: 'login', login: admin.login, password }));
   await screen.findAllByText('Too many requests. Try again later.');
+});
+
+it('handles 409 session_active on sign-in and invitation accept without name-conflict copy', async () => {
+  let signInCalled = false;
+  serve((route) => {
+    if (route === 'GET /session') {
+      return signInCalled ? unavailable() : unverified();
+    }
+    if (route === 'POST /session') {
+      signInCalled = true;
+      return Response.json({ error: 'session_active' }, { status: 409 });
+    }
+  });
+  const client = page();
+  await screen.findByLabelText('Login');
+  act(() => client.changeCookie({ kind: 'login', login: admin.login, password }));
+  await screen.findAllByText(/Your session changed.*Could not verify access/);
+  expect(screen.queryByText(/already in use/)).toBeNull();
+});
+
+it.each(['404', 'lost'])(
+  'warns to check Members when invitation cancellation ends with %s and the invite is gone',
+  async (outcome) => {
+    let cancelled = false;
+    const [invitation] = access.invitations;
+    if (!invitation) {
+      throw new Error('Expected invitation fixture');
+    }
+    serve((route) => {
+      if (route === 'DELETE ' + managed + '/invitations/' + invitation.id) {
+        cancelled = true;
+        return outcome === '404'
+          ? Response.json({ error: 'not_found' }, { status: 404 })
+          : Promise.reject(new Error('lost'));
+      }
+      if (route === 'GET ' + managed + '/access' && cancelled) {
+        return Response.json({ ...access, invitations: [] });
+      }
+    });
+    page();
+    await screen.findByText('Actor ID');
+    click('Manage spaces');
+    await screen.findByRole('button', { name: 'Cancel invitation for ' + invitation.login });
+    click('Cancel invitation for ' + invitation.login);
+    await screen.findAllByText(/no longer pending\. Check Members/);
+    expect(screen.queryByText('That access is no longer active.')).toBeNull();
+  },
+);
+
+it('preserves a confirmed 4xx rejection across a failed list refresh and Retry', async () => {
+  let phase: 'initial' | 'failed' | 'retry' = 'initial';
+  serve((route) => {
+    if (route === 'POST ' + managed + '/invitations') {
+      phase = 'failed';
+      return Response.json({ error: 'account_exists' }, { status: 409 });
+    }
+    if (route === 'GET ' + managed + '/access') {
+      return phase === 'failed' ? unavailable() : Response.json(access);
+    }
+  });
+  page();
+  await screen.findByText('Actor ID');
+  click('Manage spaces');
+  await screen.findByLabelText('Member login');
+  input('Member login', 'north');
+  click('Invite new');
+  await screen.findAllByText(/Use Add existing\. Could not refresh the list/);
+  expect(screen.queryByText(/could not be confirmed/)).toBeNull();
+  phase = 'retry';
+  click('Retry');
+  await screen.findAllByText(/Use Add existing\./);
+});
+
+it('clears a stale partial removal result when a subsequent Retry fails to read the target list', async () => {
+  let phase: 'ready' | 'partial' | 'retry' = 'ready';
+  serve((route) => {
+    if (route === 'DELETE /me/tokens/' + token.id) {
+      phase = 'partial';
+      return Promise.reject(new Error('lost'));
+    }
+    if (route === 'GET /me/tokens') {
+      return phase === 'retry' ? unavailable() : Response.json({ items: [token] });
+    }
+    if (route === 'GET /me/ssh-keys') {
+      return phase === 'partial' ? unavailable() : Response.json({ items: [] });
+    }
+  });
+  page();
+  await screen.findByText('Actor ID');
+  click('Account');
+  await screen.findByRole('button', { name: /Revoke token Deploy/ });
+  click('Revoke token Deploy in Personal (private)');
+  await screen.findAllByText(/That access is still active/);
+  phase = 'retry';
+  click('Retry');
+  await screen.findAllByText(/change could not be confirmed/);
+  expect(screen.queryByText(/That access is still active/)).toBeNull();
+});
+
+it.each(['team', 'member', 'key'])(
+  'keeps an uncertain warning across 401 after a lost %s creation reply',
+  async (kind) => {
+    let lost = false;
+    serve((route) => {
+      if (lost && (route === 'GET /spaces' || route === 'GET /session')) {
+        return unverified();
+      }
+      if (
+        route === 'POST /admin/spaces' ||
+        route === 'POST ' + managed + '/members' ||
+        route === 'POST /me/ssh-keys'
+      ) {
+        lost = true;
+        return Promise.reject(new Error('lost'));
+      }
+    });
+    const client = page();
+    await screen.findByText('Actor ID');
+    click(kind === 'key' ? 'Account' : 'Manage spaces');
+    await screen.findByLabelText(kind === 'key' ? 'SSH public key' : 'Space name');
+    act(() => {
+      if (kind === 'team') {
+        client.change({ kind: 'team', name: 'New team' });
+      } else if (kind === 'member') {
+        client.change({ kind: 'member', login: 'west' });
+      } else {
+        client.change({ kind: 'key', publicKey: 'ssh-ed25519 example' });
+      }
+    });
+    await screen.findByLabelText('Login');
+    await screen.findAllByText(/change could not be confirmed/);
+  },
+);
+
+it.each(['password', 'logout'])(
+  'preserves a confirmed background 204 for %s without showing a lost warning or Sign out',
+  async (kind) => {
+    const hidden = visibilityChange();
+    const reply = Promise.withResolvers<Response>();
+    let finished = false;
+    let sessionUnavailable = false;
+    serve((route) => {
+      if (route === 'GET /session' && finished) {
+        return sessionUnavailable ? unavailable() : unverified();
+      }
+      if (route === 'PUT /me/password' || route === 'DELETE /session') {
+        finished = true;
+        return reply.promise;
+      }
+    });
+    const client = page();
+    await screen.findByText('Actor ID');
+    act(() => {
+      if (kind === 'password') {
+        client.changeCookie({
+          kind: 'password',
+          currentPassword: password,
+          newPassword: password + '2',
+        });
+      } else {
+        client.changeCookie({ kind: 'logout' });
+      }
+    });
+    await vi.waitFor(() => expect(finished).toBe(true));
+    hidden(true);
+    reply.resolve(ok());
+    await navigator.locks.request(marker, {}, () => Promise.resolve());
+    sessionUnavailable = true;
+    hidden(false);
+    await screen.findByRole('button', { name: 'Retry' });
+    expect(screen.queryByRole('button', { name: 'Sign out' })).toBeNull();
+    sessionUnavailable = false;
+    click('Retry');
+    await screen.findByLabelText('Login');
+    const expected = kind === 'password' ? 'Password changed. Sign in again.' : 'Signed out.';
+    await screen.findAllByText(expected);
+    expect(screen.queryByText(/could not be confirmed/)).toBeNull();
+  },
+);
+
+it('updates store IDs and preserves switched banner when store changes before logout and GET /session fails', async () => {
+  let swapped = false;
+  let sessionFails = true;
+  serve((route) => {
+    if (route === 'DELETE /session') {
+      swapped = true;
+      return Response.json({ error: 'stale_session' }, { status: 403 });
+    }
+    if (swapped && route === 'GET /status') {
+      return Response.json(replacementHub);
+    }
+    if (swapped && route === 'GET /session') {
+      return sessionFails ? unavailable() : snapshot(colleague);
+    }
+  });
+  page();
+  await screen.findByText('Actor ID');
+  click('Sign out');
+  await screen.findByRole('button', { name: 'Retry' });
+  expect(screen.getByText(replacementHub.storeId)).toBeDefined();
+  sessionFails = false;
+  click('Retry');
+  await screen.findAllByText(/different Hub/);
+  expect(screen.getByText(colleague.actorId)).toBeDefined();
+});
+
+it('shows session-changed warning after a storage event arrives while the tab is hidden', async () => {
+  const hidden = visibilityChange();
+  let switchedUser = false;
+  serve((route) => (switchedUser && route === 'GET /session' ? snapshot(colleague) : undefined));
+  page();
+  await screen.findByText(admin.actorId);
+  hidden(true);
+  switchedUser = true;
+  localStorage.setItem(marker, 'other-tab-generation');
+  act(() => {
+    window.dispatchEvent(new StorageEvent('storage', { key: marker }));
+  });
+  hidden(false);
+  await screen.findByText(colleague.actorId);
+  await screen.findAllByText(/Your session changed/);
+});
+
+it('does not warn on cold start of two tabs on empty storage and keeps context on non-invite hash', async () => {
+  localStorage.clear();
+  serve((route) => (route === 'GET /session' ? unverified() : undefined));
+  const first = open();
+  const second = open();
+  await vi.waitFor(() =>
+    expect([first.snapshot().kind, second.snapshot().kind]).toEqual(['guest', 'guest']),
+  );
+  expect(second.snapshot()).toMatchObject({ kind: 'guest', notice: null });
+  expect(takeInvitation()).toBeNull();
+  history.replaceState(null, '', '/#section');
+  expect(takeInvitation()).toBeNull();
+  expect(window.location.hash).toBe('#section');
+  history.replaceState(null, '', '/');
+});
+
+it('does not steal moved focus on secret reveal and restores focus on keyboard Dismiss', async () => {
+  const user = userEvent.setup();
+  const pending = Promise.withResolvers<Response>();
+  let created = false;
+  serve((route) => {
+    if (route === 'POST /me/tokens') {
+      created = true;
+      return pending.promise;
+    }
+    if (route === 'GET /me/tokens') {
+      return Response.json({ items: created ? [token] : [] });
+    }
+  });
+  page();
+  await screen.findByText('Actor ID');
+  input('Token name', token.name);
+  click('Create token');
+  button('Account').focus();
+  pending.resolve(issued({ ...token, token: secret }));
+  await screen.findByRole('status', { name: '' }).catch(() => undefined);
+  await screen.findByText('API token for ' + token.name);
+  expect(document.activeElement).toBe(button('Account'));
+  const dismiss = button('Dismiss');
+  dismiss.focus();
+  await user.keyboard('{Enter}');
+  expect(screen.queryByText('API token for ' + token.name)).toBeNull();
+  expect(document.activeElement).not.toBe(document.body);
+});
+
+it('distinguishes canonically equivalent Unicode, mixed whitespace and invisible-only space names', async () => {
+  const nfc = { ...team, id: '1'.repeat(32), name: 'Caf\u00e9' };
+  const nfd = { ...team, id: '2'.repeat(32), name: 'Cafe\u0301' };
+  const nbsp = { ...team, id: '3'.repeat(32), name: 'Data \u00A0Lab' };
+  const plain = { ...team, id: '4'.repeat(32), name: 'Data Lab' };
+  const bom = { ...team, id: '5'.repeat(32), name: '\uFEFF' };
+  serve((route) => {
+    if (route === 'GET /admin/spaces') {
+      return Response.json({ items: [nfc, nfd, nbsp, plain, bom] });
+    }
+    if (route.startsWith('GET /admin/spaces/')) {
+      return Response.json(access);
+    }
+  });
+  page();
+  await screen.findByText('Actor ID');
+  click('Manage spaces');
+  const nav = await screen.findByRole('navigation', { name: 'Shared spaces' });
+  for (const item of [nfc, nfd, nbsp, plain, bom]) {
+    expect(within(nav).getByText(new RegExp(item.id))).toBeDefined();
+  }
+});
+
+it('rejects repeated astral Unicode scalar passwords client-side and confirms 204 password change', async () => {
+  const calls = serve((route) => {
+    if (route === 'PUT /me/password') {
+      return ok();
+    }
+  });
+  page();
+  await screen.findByText('Actor ID');
+  click('Account');
+  await screen.findByLabelText('Current password');
+  const repeated = '🙂'.repeat(20);
+  input('Current password', password);
+  input('New password', repeated);
+  input('Confirm new password', repeated);
+  click('Change password');
+  await screen.findAllByText(/15–256 Unicode scalar values/);
+  expect(calls.some(({ route }) => route === 'PUT /me/password')).toBe(false);
+  input('New password', password + '2');
+  input('Confirm new password', password + '2');
+  click('Change password');
+  await screen.findAllByText('Password changed. Sign in again.');
+  const putBody = calls.find(({ route }) => route === 'PUT /me/password')?.init.body;
+  expect(
+    putBody === JSON.stringify({ currentPassword: password, newPassword: password + '2' }),
+  ).toBe(true);
 });

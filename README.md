@@ -233,9 +233,9 @@ web_port="$(make info json=1 | jq -er '
   .result.standPorts[] | select(.service == "web" and .hostIp == "127.0.0.1") | .first
 ')" &&
   printf 'http://localhost:%s\n' "$web_port" > .local-data/web-origin &&
-  make up
-make info json=1
-printf 'Open http://localhost:%s/\n' "$web_port"
+  make up &&
+  make info json=1 &&
+  printf 'Open http://localhost:%s/\n' "$web_port"
 ```
 
 Check the actual lease before signing in. Use the printed **Web** URL. Vite

@@ -928,3 +928,119 @@ fn rejected_open_preserves_the_main_file_and_committed_wal_byte_for_byte() {
         assert_eq!(rows(&db, "SELECT id FROM memberships").len(), 1);
     }
 }
+
+#[test]
+fn terminal_input_hides_whole_paste_restores_echo_and_flushes_on_signals() {
+    use rustix::{
+        fs::{OFlags, fcntl_getfl, fcntl_setfl},
+        pty::{OpenptFlags, ioctl_tiocgptpeer, openpt, unlockpt},
+        termios::{LocalModes, OptionalActions, tcgetattr, tcsetattr},
+    };
+
+    fn open_pty() -> (File, File) {
+        let master =
+            openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC).unwrap();
+        unlockpt(&master).unwrap();
+        let peer = ioctl_tiocgptpeer(
+            &master,
+            OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC,
+        )
+        .unwrap();
+        let mut attrs = tcgetattr(&peer).unwrap();
+        attrs
+            .local_modes
+            .insert(LocalModes::ECHO | LocalModes::ICANON);
+        tcsetattr(&peer, OptionalActions::Now, &attrs).unwrap();
+        (File::from(master), File::from(peer))
+    }
+
+    fn wait_hidden(peer: &File) {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(2) {
+            if !tcgetattr(peer)
+                .unwrap()
+                .local_modes
+                .contains(LocalModes::ECHO)
+            {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("terminal echo was not disabled in time");
+    }
+
+    fn drain_master(master: &mut File) -> String {
+        let flags = fcntl_getfl(&*master).unwrap();
+        fcntl_setfl(&*master, flags | OFlags::NONBLOCK).unwrap();
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 1024];
+        loop {
+            match master.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                Err(_) => break,
+            }
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    // 1. Whole-paste init succeeds without echoing login or password and restores ECHO.
+    let root = tempdir().unwrap();
+    let dir = root.path().join("store");
+    let (mut master, peer) = open_pty();
+    let stdin_fd = peer.try_clone().unwrap();
+    let mut child = Process::spawn_with_io(
+        hub().arg("init").arg(&dir).stderr(Stdio::piped()),
+        stdin_fd,
+        Stdio::piped(),
+    );
+    wait_hidden(&peer);
+    let secret = "Synthetic pty password";
+    master
+        .write_all(format!("admin\n{secret}\n{secret}\n").as_bytes())
+        .unwrap();
+    assert!(child.wait().success());
+    let transcript = drain_master(&mut master);
+    assert!(!transcript.contains("admin") && !transcript.contains(secret));
+    assert!(
+        tcgetattr(&peer)
+            .unwrap()
+            .local_modes
+            .contains(LocalModes::ECHO)
+    );
+    assert!(inspect(&dir, 0).contains("Consistent installation"));
+
+    // 2. Each interruption signal discards unread input, restores ECHO, and creates no store.
+    for sig in [Signal::INT, Signal::TERM, Signal::HUP, Signal::QUIT] {
+        let aborted = root.path().join(format!("aborted-{sig:?}"));
+        let (mut master, mut peer) = open_pty();
+        let stdin_fd = peer.try_clone().unwrap();
+        let mut child = Process::spawn_with_io(
+            hub().arg("init").arg(&aborted).stderr(Stdio::piped()),
+            stdin_fd,
+            Stdio::piped(),
+        );
+        wait_hidden(&peer);
+        let partial = "unread-pty-tail";
+        master.write_all(partial.as_bytes()).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        child.signal(sig);
+        assert!(!child.wait().success());
+        assert!(!aborted.exists());
+        assert!(
+            tcgetattr(&peer)
+                .unwrap()
+                .local_modes
+                .contains(LocalModes::ECHO)
+        );
+        let transcript = drain_master(&mut master);
+        assert!(!transcript.contains(partial));
+        let flags = fcntl_getfl(&peer).unwrap();
+        fcntl_setfl(&peer, flags | OFlags::NONBLOCK).unwrap();
+        let mut tail = [0u8; 64];
+        assert!(matches!(
+            peer.read(&mut tail),
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock
+        ));
+    }
+}

@@ -209,6 +209,7 @@ impl Client {
                     409 => matches!(
                         code,
                         "conflict"
+                            | "session_active"
                             | "stale_access"
                             | "account_exists"
                             | "login_reserved"

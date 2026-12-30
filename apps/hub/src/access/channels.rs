@@ -222,8 +222,12 @@ impl Active {
         let result = tokio::select! {
             biased;
             _ = stopped.wait_for(|&v| v) => Ok(()),
-            result = gate.relay(0) => result,
-            result = gate.relay(1) => result,
+            result = async {
+                tokio::select! {
+                    result = gate.relay(0) => result,
+                    result = gate.relay(1) => result,
+                }
+            } => result,
         };
         let receipt = Closed {
             event: gate.binding.event("confirmed", &self.0.attempt),
@@ -249,15 +253,19 @@ impl Registry {
         self.0.lock().unwrap().stopping
     }
 
-    fn register(&self, ticket: &Ticket) -> Result<()> {
+    fn has_capacity(&self) -> bool {
+        let slots = self.0.lock().unwrap();
+        !slots.stopping && slots.entries.len() < CAPACITY
+    }
+
+    fn admit(&self, ticket: &Ticket) {
         let mut slots = self.0.lock().unwrap();
-        if slots.stopping || slots.entries.len() >= CAPACITY {
-            return Err(UNAVAILABLE);
+        if slots.stopping {
+            ticket.gate.stop("shutdown");
         }
         slots
             .entries
             .insert(ticket.attempt.clone(), ticket.gate.clone());
-        Ok(())
     }
 
     fn contains(&self, attempt: &str, gate: &Arc<Gate>) -> bool {
@@ -397,9 +405,12 @@ impl Access {
                 let attempt = id();
                 let mut event = Event::new("pending");
                 event.attempt = Some(attempt.clone());
-                let registration = (|| {
+                let ticket = owner.transact(event, |owner, event| {
+                    if !owner.channels.has_capacity() {
+                        return Err(UNAVAILABLE);
+                    }
                     let (binding, expiry) =
-                        owner.binding(&mut event, &proof, &space, &object, lookup)?;
+                        owner.binding(event, &proof, &space, &object, lookup)?;
                     let now = owner.clock.read();
                     if expiry.as_ref().is_some_and(|e| e.expired(now)) {
                         return Err(UNAUTHENTICATED);
@@ -414,16 +425,14 @@ impl Access {
                         worker: thread::current(),
                         stopped: watch::channel(false).0,
                     });
-                    let ticket = Ticket { attempt, gate };
-                    owner.channels.register(&ticket)?;
-                    owner.record(&event)?;
-                    Ok(Pending {
-                        ticket,
-                        proof,
-                        lookup,
-                    })
-                })();
-                registration.map_err(|error| owner.deny(event, error))
+                    Ok(Ticket { attempt, gate })
+                })?;
+                owner.channels.admit(&ticket);
+                Ok(Pending {
+                    ticket,
+                    proof,
+                    lookup,
+                })
             })
             .await?;
         pending.ticket.gate.check_opening()?;
@@ -493,9 +502,13 @@ impl Pending {
                         gate.check_opening()?;
                         Ok(tx.commit())
                     })();
-                    let committed = decision.map_err(|error| owner.deny(event, error))?;
+                    let committed = decision.map_err(|error| {
+                        gate.stop("cancelled");
+                        owner.deny(event, error)
+                    })?;
                     // A failed commit cannot justify a second, opposite event.
                     committed.map_err(|_| {
+                        gate.stop("cancelled");
                         audit_failure();
                         UNAVAILABLE
                     })
