@@ -493,6 +493,19 @@ async fn invitation_is_consumed_only_once_and_rechecked_after_computation() {
         (SELECT count(*) FROM invitations WHERE outcome='accepted'),(SELECT count(*) FROM invitations WHERE outcome IS NULL)",
         [],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?,r.get::<_,i64>(3)?))).unwrap();
     assert_eq!(counts, (2, 4, 1, 0));
+    // Every rejected attempt on a recognized invitation keeps its own credential_id and space_id.
+    for invite_id in [id(&first), id(&second), id(&live)] {
+        assert!(
+            db.prepare(
+                "SELECT 1 FROM access_events WHERE action='accept_invitation'
+                 AND result='denied' AND reason='invalid_invitation'
+                 AND credential_kind='invitation' AND credential_id=?1 AND space_id=?2",
+            )
+            .unwrap()
+            .exists([invite_id, team.as_str()])
+            .unwrap()
+        );
+    }
 }
 
 #[tokio::test]

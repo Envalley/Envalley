@@ -108,7 +108,7 @@ impl Denials {
     ) -> Result<()> {
         event.result = "denied";
         event.reason = reason;
-        if event.initiator != "anonymous" {
+        if event.initiator != "anonymous" || event.credential.is_some() {
             return event.write(db, history, now);
         }
         let key = (event.action, reason);
@@ -244,12 +244,25 @@ pub fn inspect(db: &Connection, expected_history: &str, output: &mut String) -> 
             if label == "suppressed" {
                 continue;
             }
-            let Some(value) = row.get::<_, Option<String>>(index)? else {
-                continue;
+            let value = match row.get_ref(index)? {
+                rusqlite::types::ValueRef::Null => continue,
+                rusqlite::types::ValueRef::Text(bytes) => match std::str::from_utf8(bytes) {
+                    Ok(text) => text,
+                    Err(_) => {
+                        complete = false;
+                        write!(output, " {label}=unknown")?;
+                        continue;
+                    }
+                },
+                _ => {
+                    complete = false;
+                    write!(output, " {label}=unknown")?;
+                    continue;
+                }
             };
-            let (safe, known) = known_field(label, &value, expected_history);
+            let (safe, known) = known_field(label, value, expected_history);
             complete &= known;
-            write!(output, " {label}={}", if safe { &value } else { "unknown" })?;
+            write!(output, " {label}={}", if safe { value } else { "unknown" })?;
         }
         writeln!(output, " suppressed={}", row.get::<_, i64>("suppressed")?)?;
     }

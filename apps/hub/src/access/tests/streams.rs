@@ -321,8 +321,6 @@ async fn exclusion_under_backpressure_stops_exact_grants_before_acknowledgement(
     assert!(matches!(pending(&hub, &a, &private).await, Err(NOT_FOUND)));
     let route = format!("/admin/spaces/{team}/members");
     let mut live = link(&hub, &b, &primary).await;
-    let opening = pending(&hub, &b, &primary).await.unwrap();
-    let pending_id = opening.attempt_id();
     a.call(
         "DELETE",
         &format!("{route}/{}", field(&u_member, "membershipId")),
@@ -336,6 +334,11 @@ async fn exclusion_under_backpressure_stops_exact_grants_before_acknowledgement(
     let (held, resume) = slow(&hub, &t1, &primary, 0).await;
     let (mut partial, release) = slow(&hub, &t2, &primary, 3).await;
     let p95 = latency(&a, &team_path, 100).await;
+    // Create the pending attempt immediately before DELETE so its 30s open timer
+    // cannot expire during the latency measurement loop above.
+    let opening = pending(&hub, &b, &primary).await.unwrap();
+    let pending_id = opening.attempt_id();
+    assert!(!opening.is_stopped());
     let start = Instant::now();
     let attempts = [
         live.attempt.clone(),
@@ -460,6 +463,15 @@ async fn exclusion_under_backpressure_stops_exact_grants_before_acknowledgement(
             assert_eq!(actions, ["pending", "open", "stop", "close", "confirmed"]);
         } else if index == 3 {
             assert_eq!(actions, ["pending", "stop", "close"]);
+            assert!(
+                db.prepare(
+                    "SELECT 1 FROM access_events WHERE attempt_id=? AND action='stop'
+                 AND result='allowed' AND reason='revoked'"
+                )
+                .unwrap()
+                .exists(params![attempt])
+                .unwrap()
+            );
             assert!(
                 db.prepare(
                     "SELECT 1 FROM access_events WHERE attempt_id=? AND action='open'
@@ -1310,27 +1322,46 @@ async fn uncertain_commit_stops_the_owner_and_leaves_one_durable_outcome() {
     timeout(DEADLINE, ready_rx).await.unwrap().unwrap();
     let token_path = format!("/me/tokens/{}", id(&token));
     let deletion = enqueue(user.call("DELETE", &token_path, Value::Null, 503));
+    let extra_priority = enqueue(access.call(true, |_| Ok("unexpected priority")));
     let denied = enqueue(access.call(false, |_| Ok("unexpected command")));
+    let extra_ordinary = enqueue(access.call(false, |_| Ok("unexpected ordinary")));
     release.send(()).unwrap();
-    assert_eq!(deletion.await["error"], "unavailable");
-    assert_eq!(denied.await, Err(UNAVAILABLE));
+    assert_eq!(
+        timeout(DEADLINE, deletion).await.unwrap()["error"],
+        "unavailable"
+    );
+    assert_eq!(
+        timeout(DEADLINE, extra_priority).await.unwrap(),
+        Err(UNAVAILABLE)
+    );
+    assert_eq!(timeout(DEADLINE, denied).await.unwrap(), Err(UNAVAILABLE));
+    assert_eq!(
+        timeout(DEADLINE, extra_ordinary).await.unwrap(),
+        Err(UNAVAILABLE)
+    );
     revoked.closed().await;
     live.closed().await;
     assert!(timeout(DEADLINE, server).await.unwrap().is_err());
     assert!(tokio::net::TcpStream::connect(addr).await.is_err());
     let reopened = Store::open(&dir).unwrap();
-    let result: (i64, i64) = reopened
+    let revoked_at: Option<i64> = reopened
         .db
         .query_one(
-            "SELECT revoked_at IS NOT NULL,
-            (SELECT count(*) FROM access_events WHERE action='revoke_token'
-             AND result='allowed' AND target_id=tokens.id)
-         FROM tokens WHERE id=?",
+            "SELECT revoked_at FROM tokens WHERE id=?",
             [id(&token)],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(result, (1, 1));
+    assert!(revoked_at.is_some());
+    let outcomes = reopened
+        .db
+        .prepare("SELECT result FROM access_events WHERE action='revoke_token' AND target_id=? ORDER BY sequence")
+        .unwrap()
+        .query_map([id(&token)], |row| row.get::<_, String>(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(outcomes, ["allowed"]);
     drop(reopened);
     let hub = store.start();
     let visitor = Client::new(&hub);
@@ -1789,8 +1820,12 @@ async fn buffered_stream_flushes_short_messages_and_stops_during_pending_flush()
     let run2 = tokio::spawn(relay2.run());
     peer0.write_all(b"wait").await.unwrap();
     timeout(DEADLINE, flush_entered.notified()).await.unwrap();
-    user.delete(&format!("/me/tokens/{}", id(&token))).await;
-    let (result, _) = timeout(DEADLINE, run2).await.unwrap().unwrap();
+    let (result, _) = timeout(DEADLINE, async {
+        user.delete(&format!("/me/tokens/{}", id(&token))).await;
+        run2.await.unwrap()
+    })
+    .await
+    .unwrap();
     assert!(result.is_ok());
     hub.shutdown().await.unwrap();
 }

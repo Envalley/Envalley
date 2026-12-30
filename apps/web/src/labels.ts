@@ -6,8 +6,13 @@ const accessibleName = (text: string) =>
     .replace(/\p{White_Space}+/gu, ' ')
     .trim();
 
+const hasBidi = (text: string) => /\p{Bidi_Control}/u.test(text);
+
 export function visibleName(raw: string, id: string) {
-  return accessibleName(raw) === '' ? id : raw;
+  if (accessibleName(raw) === '') {
+    return id;
+  }
+  return hasBidi(raw) ? raw + ' · ' + id : raw;
 }
 
 export function distinctLabels<T extends { id: string }>(
@@ -20,7 +25,12 @@ export function distinctLabels<T extends { id: string }>(
   const names = new Map<string, (typeof rows)[number]>();
   for (const row of rows) {
     const key = accessibleName(row.label);
-    if (key === '' || (rawName && accessibleName(rawName(row.item)) === '')) {
+    const raw = rawName?.(row.item);
+    if (
+      key === '' ||
+      hasBidi(row.label) ||
+      (raw !== undefined && (accessibleName(raw) === '' || hasBidi(raw)))
+    ) {
       row.duplicate = true;
     }
     const previous = names.get(key);

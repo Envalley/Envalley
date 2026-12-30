@@ -126,9 +126,10 @@ async fn serve_with_limit(
             }, if connections.len() < limit => match accepted {
                 Ok((stream, _)) => {
                     retry_at = None;
-                    let timeout_ms = rustix::net::sockopt::tcp_user_timeout(&listener)
-                        .unwrap_or(user_timeout_ms);
-                    let _ = rustix::net::sockopt::set_tcp_user_timeout(&stream, timeout_ms);
+                    if rustix::net::sockopt::set_tcp_user_timeout(&stream, user_timeout_ms).is_err()
+                    {
+                        continue;
+                    }
                     connections.spawn(handle_connection(stream, routes.clone(), closing.subscribe()));
                 }
                 Err(error) if matches!(error.kind(),

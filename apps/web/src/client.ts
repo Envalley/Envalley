@@ -137,7 +137,7 @@ export function watchInvitations(client: Client) {
 }
 
 type Pending =
-  | { kind: 'uncertain'; what: 'password' | 'accept' | 'issue' | 'write' | 'removal' }
+  | { kind: 'uncertain'; what: 'password' | 'accept' | 'issue' | 'write' | 'removal' | 'logout' }
   | { kind: 'removal'; resource: Removal['resource']; id: string; observed?: Notice }
   | { kind: 'settled'; notice: Notice; scope: 'session' | 'list' };
 
@@ -221,6 +221,8 @@ export class Client {
         return uncertain;
       case 'removal':
         return 'The removal could not be confirmed. Check the current list after signing in.';
+      case 'logout':
+        return 'Could not confirm sign-out. Check your session or sign out again.';
     }
   }
 
@@ -238,6 +240,13 @@ export class Client {
       return removalResult(pending.resource, active);
     }
     return warning(message);
+  }
+
+  private finishNotice(notice: Notice | null, active?: boolean) {
+    const context = this.contextWarning();
+    this.contextNotice = null;
+    const reconciled = this.reconcile(notice ?? context, active);
+    return context === switched ? switched : reconciled;
   }
 
   private noteContext(kind: 'switched' | 'changed') {
@@ -262,7 +271,7 @@ export class Client {
       this.contextNotice = null;
     } else if (this.pending) {
       message = this.recoveryMessage();
-    } else if (this.contextNotice) {
+    } else {
       const warningNotice = this.contextWarning();
       if (warningNotice) {
         message = warningNotice.text + ' ' + unavailable;
@@ -418,8 +427,11 @@ export class Client {
       const marker = localStorage.getItem(sessionKey);
       if (this.generation !== null && this.generation !== marker) {
         this.resetContext();
+        this.generation = marker;
         this.noteContext('changed');
         notice = changed;
+      } else if (notice === changed) {
+        this.noteContext('changed');
       }
       if (invitation !== undefined) {
         this.invitation = invitation;
@@ -450,11 +462,18 @@ export class Client {
     });
   }
 
-  private install(session: hub.LiveSession | null, notice: Notice | null, login = '') {
+  private install(
+    session: hub.LiveSession | null,
+    notice: Notice | null,
+    login = '',
+    droppedRunId: string | null = null,
+  ) {
     window.clearTimeout(this.expiry);
-    if (!notice && !session && this.session && 'runId' in this.session) {
+    const loginRunId =
+      droppedRunId ?? (this.session && 'runId' in this.session ? this.session.runId : null);
+    if (!notice && !session && loginRunId !== null) {
       notice =
-        this.connection?.status.runId !== this.session.runId
+        this.connection?.status.runId !== loginRunId
           ? warning('The Hub restarted. Sign in again.')
           : danger(
               'This browser did not keep the secure session cookie. Enable cookies and use HTTPS.',
@@ -474,22 +493,28 @@ export class Client {
     }
     this.session = session;
     if (!session) {
-      const context = this.contextWarning();
-      this.contextNotice = null;
-      const shown = context === switched ? switched : this.reconcile(notice ?? context);
+      if (this.pending?.kind === 'uncertain' && this.pending.what === 'logout') {
+        this.pending = null;
+        notice ??= success('There is no active session.');
+      }
       this.show({
         kind: 'guest',
         invited: this.invitation !== null,
         login,
-        notice: shown,
+        notice: this.finishNotice(notice),
       });
       return;
     }
+    if (notice === changed) {
+      this.noteContext('changed');
+    }
     if (this.invitation !== null) {
       this.invitation = null;
-      notice = warning(
+      const inviteWarning = warning(
         'Sign out and open the invitation link again to create a different account.',
       );
+      this.pending = { kind: 'settled', notice: inviteWarning, scope: 'session' };
+      notice = inviteWarning;
     }
     if (this.monitor(session)) {
       this.readPage(session, notice);
@@ -539,17 +564,13 @@ export class Client {
     const signal = this.begin();
     this.invitation = null;
     this.pending = null;
+    this.contextNotice = null;
     let fallback = unavailable;
     const run = async () => {
       // Sign-out must work even when protected reads cannot be audited, and
       // hiding the tab while waiting for the lock must not silently cancel it.
       if (action.kind === 'logout') {
-        if (
-          this.connection !== connection ||
-          connection.status.storeId !== beforeStore ||
-          this.generation !== beforeGeneration ||
-          !this.current(this.active.signal)
-        ) {
+        if (!this.sameContext(connection, beforeStore, beforeGeneration)) {
           return;
         }
       } else {
@@ -623,19 +644,21 @@ export class Client {
         if (error instanceof hub.HubError && error.status < 500) {
           const sessionStale = hub.stale(error) && action.kind !== 'login';
           const explained = sessionStale ? changed : explain(error, fallback);
-          if (action.kind === 'password' && this.sameContext(connection, storeId, generation)) {
-            this.pending = sessionStale
-              ? null
-              : { kind: 'settled', notice: explained, scope: 'session' };
+          if (this.sameContext(connection, storeId, generation)) {
+            if (error.code === 'session_active' || (sessionStale && action.kind !== 'logout')) {
+              this.noteContext('changed');
+            }
+            if (action.kind === 'password') {
+              this.pending = sessionStale
+                ? null
+                : { kind: 'settled', notice: explained, scope: 'session' };
+            }
           }
           if (!this.current(signal)) {
             return;
           }
           notice = explained;
           fallback = notice.text + ' ' + unavailable;
-          if (error.code === 'session_active') {
-            this.noteContext('changed');
-          }
           if (action.kind === 'login' && error.code === 'forbidden') {
             this.recheck({ notice });
             return;
@@ -647,6 +670,9 @@ export class Client {
             storeChecked = true;
           }
         } else {
+          if (action.kind === 'logout' && this.sameContext(connection, storeId, generation)) {
+            this.pending = { kind: 'uncertain', what: 'logout' };
+          }
           if (!this.current(signal)) {
             return;
           }
@@ -660,7 +686,8 @@ export class Client {
       if (!this.current(signal)) {
         return;
       }
-      if (!after && !issued) {
+      const droppedRunId = !after && issued ? runId : null;
+      if (!after) {
         this.session = null;
       }
       const expectedAfter = issued ?? expected;
@@ -670,12 +697,14 @@ export class Client {
         }
       }
       if (after && !sameSession(after, expectedAfter)) {
+        this.noteContext('changed');
         notice = changed;
       }
       if (action.kind === 'logout' && !after) {
+        this.pending = null;
         notice = success('There is no active session.');
       }
-      this.install(after, notice, action.kind === 'login' ? action.login : '');
+      this.install(after, notice, action.kind === 'login' ? action.login : '', droppedRunId);
     };
     const pending =
       action.kind === 'logout'
@@ -855,14 +884,11 @@ export class Client {
         this.hideSecret = window.setTimeout(() => this.dismiss(), remaining);
       }
     }
-    const context = this.contextWarning();
-    this.contextNotice = null;
-    const shown = context === switched ? switched : this.reconcile(notice ?? context, active);
     this.show({
       kind: 'dashboard',
       ...page,
       session,
-      notice: shown,
+      notice: this.finishNotice(notice, active),
       secret,
       busy: false,
     });
@@ -931,6 +957,9 @@ export class Client {
             return;
           }
           if (!user || !sameSession(user, session)) {
+            if (!user) {
+              this.session = null;
+            }
             if (!(await this.checkStore(signal)) || !this.current(signal)) {
               return;
             }

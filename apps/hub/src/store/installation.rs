@@ -42,6 +42,13 @@ pub(super) struct Installation {
 
 impl Installation {
     pub fn create(dir: &Path) -> Result<Self> {
+        let parent_path = match dir.parent() {
+            Some(path) if !path.as_os_str().is_empty() => path,
+            _ => Path::new("."),
+        };
+        let parent = File::open(parent_path).context(
+            "Cannot open parent directory. Choose a new path under a readable and writable directory",
+        )?;
         DirBuilder::new().mode(0o700).create(dir).context(
             "Cannot create data directory. Choose a new path under a writable directory",
         )?;
@@ -49,7 +56,7 @@ impl Installation {
         crate::pause_at("Created directory");
         let (dir, owner) = directory(dir, true)?;
         lock_directory(&owner)?;
-        File::open(dir.parent().context("Expected a parent directory")?)?
+        parent
             .sync_all()
             .context("Cannot sync the parent directory")?;
         let record = Record {

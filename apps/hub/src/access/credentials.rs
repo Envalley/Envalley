@@ -6,7 +6,7 @@ use super::{
     Owner, Revoke,
     contract::*,
     identity::{Identity, Method},
-    spaces::{changed, name, rows, text},
+    spaces::{changed, items_response, name, rows, text},
 };
 use crate::{
     audit::Event,
@@ -57,7 +57,7 @@ pub(super) fn manage(
                     }))
                 },
             )?;
-            Ok(Response::Ok(json!({"items":items})))
+            Ok(items_response(items))
         }
         Command::Issue(input) => {
             let name = name(&input.name)?;
@@ -120,7 +120,7 @@ pub(super) fn manage(
                     }))
                 },
             )?;
-            Ok(Response::Ok(json!({"items":items})))
+            Ok(items_response(items))
         }
         Command::Register(input) => {
             let (key, fingerprint) = public_key(&input.public_key)?;

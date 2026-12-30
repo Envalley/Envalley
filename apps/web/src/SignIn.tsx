@@ -59,7 +59,11 @@ export function LoginField({ member = false, initial = '' }) {
 }
 
 export function PasswordForm({ client, login }: { client: Client; login?: string }) {
-  const [error, setError] = useState<{ field: 'password' | 'confirm'; text: string } | null>(null);
+  const [error, setError] = useState<{
+    field: 'current' | 'password' | 'confirm';
+    text: string;
+  } | null>(null);
+  const currentInput = useRef<HTMLInputElement>(null);
   const passwordInput = useRef<HTMLInputElement>(null);
   const confirmInput = useRef<HTMLInputElement>(null);
   return (
@@ -69,14 +73,23 @@ export function PasswordForm({ client, login }: { client: Client; login?: string
       onSubmit={(event) => {
         event.preventDefault();
         const data = new FormData(event.currentTarget);
+        const current = login ? field(data, 'current').normalize('NFC') : '';
+        const currentLength = [...current].length;
         const password = field(data, 'password').normalize('NFC');
         const length = [...password].length;
-        if (password !== field(data, 'confirm').normalize('NFC')) {
+        if (login && (currentLength < 15 || currentLength > 256 || /[\r\n\0]/.test(current))) {
+          setError({
+            field: 'current',
+            text: passwordFormat,
+          });
+          currentInput.current?.focus();
+        } else if (password !== field(data, 'confirm').normalize('NFC')) {
           setError({ field: 'confirm', text: 'The passwords do not match.' });
           confirmInput.current?.focus();
         } else if (
           length < 15 ||
           length > 256 ||
+          /[\r\n\0]/.test(password) ||
           new Set([...password]).size === 1 ||
           password.toLowerCase() === login
         ) {
@@ -101,8 +114,20 @@ export function PasswordForm({ client, login }: { client: Client; login?: string
       {login && (
         <>
           <input type="hidden" name="login" autoComplete="username" value={login} />
-          <FormField label="Current password" description={passwordFormat}>
-            <Input required type="password" name="current" autoComplete="current-password" />
+          <FormField
+            label="Current password"
+            description={passwordFormat}
+            status={error?.field === 'current' ? 'danger' : undefined}
+            message={error?.field === 'current' ? error.text : undefined}
+          >
+            <Input
+              ref={currentInput}
+              required
+              type="password"
+              name="current"
+              autoComplete="current-password"
+              onChange={() => setError(null)}
+            />
           </FormField>
         </>
       )}

@@ -68,6 +68,12 @@ pub(super) fn rows(
     Ok(list)
 }
 
+pub(super) fn items_response(items: Vec<Value>) -> Response {
+    let mut object = serde_json::Map::with_capacity(1);
+    object.insert("items".to_owned(), Value::Array(items));
+    Response::Ok(Value::Object(object))
+}
+
 pub(super) fn text(row: &Row<'_>, index: usize) -> rusqlite::Result<String> {
     row.get(index)
 }
@@ -118,7 +124,7 @@ pub(super) fn list(db: &Connection, user: &Identity) -> Result<Response> {
             },
         )?
     };
-    Ok(Response::Ok(json!({"items":items})))
+    Ok(items_response(items))
 }
 
 pub(super) fn manage(
@@ -145,7 +151,7 @@ pub(super) fn manage(
                 [],
                 |row| Ok(space(row)?),
             )?;
-            Ok(Response::Ok(json!({"items":items})))
+            Ok(items_response(items))
         }
         Command::Create(input) => {
             let name = name(&input.name)?;
@@ -231,9 +237,12 @@ fn access(db: &Connection, team: &str, revision: i64, now: i64) -> Result<Respon
             }))
         },
     )?;
-    Ok(Response::Ok(
-        json!({"revision":revision,"members":members,"invitations":invitations,"automations":automations}),
-    ))
+    let mut body = serde_json::Map::with_capacity(4);
+    body.insert("revision".to_owned(), Value::from(revision));
+    body.insert("members".to_owned(), Value::Array(members));
+    body.insert("invitations".to_owned(), Value::Array(invitations));
+    body.insert("automations".to_owned(), Value::Array(automations));
+    Ok(Response::Ok(Value::Object(body)))
 }
 
 fn change(

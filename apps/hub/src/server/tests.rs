@@ -34,7 +34,7 @@ async fn large_response() -> Body {
 
 #[tokio::test]
 async fn stalled_response_releases_the_connection_while_serving() {
-    use rustix::net::sockopt::{set_tcp_user_timeout, tcp_user_timeout};
+    use rustix::net::sockopt::tcp_user_timeout;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpStream,
@@ -42,12 +42,41 @@ async fn stalled_response_releases_the_connection_while_serving() {
     };
 
     let root = tempfile::tempdir().unwrap();
+    // 1. Default serve() configures the listener with TCP_USER_TIMEOUT = 30_000 ms.
+    let default_dir = root.path().join("default");
+    Store::init(&default_dir, "admin", &crate::security::secret()).unwrap();
+    let default_hub =
+        Hub::start(Store::open(&default_dir).unwrap(), "http://localhost:9000").unwrap();
+    let default_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let default_control = rustix::io::dup(&default_listener).unwrap();
+    let (default_started, default_ready) = tokio::sync::oneshot::channel();
+    let (default_stop, default_closed) = tokio::sync::oneshot::channel();
+    let default_routes = router(&default_hub);
+    let default_task = tokio::spawn(super::serve(
+        default_listener,
+        default_routes,
+        default_hub,
+        async move {
+            default_started.send(()).unwrap();
+            default_closed.await.unwrap();
+        },
+    ));
+    default_ready.await.unwrap();
+    assert_eq!(tcp_user_timeout(&default_control).unwrap(), 30_000);
+    drop(default_control);
+    default_stop.send(()).unwrap();
+    timeout(Duration::from_secs(2), default_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+
+    // 2. Short timeout passed directly releases a stalled response slot without extra getsockopt.
     let dir = root.path().join("store");
     Store::init(&dir, "admin", &crate::security::secret()).unwrap();
     let hub = Hub::start(Store::open(&dir).unwrap(), "http://localhost:9000").unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let control = rustix::io::dup(&listener).unwrap();
     let (started, ready) = tokio::sync::oneshot::channel();
     let (stop, closed) = tokio::sync::oneshot::channel();
     let routes = router(&hub).route("/large", get(large_response));
@@ -62,13 +91,9 @@ async fn stalled_response_releases_the_connection_while_serving() {
         stopping,
         1,
         Duration::from_secs(5),
-        super::TCP_USER_TIMEOUT_MS,
+        400,
     ));
     ready.await.unwrap();
-    assert_eq!(tcp_user_timeout(&control).unwrap(), 30_000);
-    // Shorten the actual listener setting before opening the stalled reader.
-    set_tcp_user_timeout(&control, 400).unwrap();
-    drop(control);
     let mut client = TcpStream::connect(address).await.unwrap();
     client
         .write_all(b"GET /large HTTP/1.1\r\nHost: localhost:9000\r\n\r\n")

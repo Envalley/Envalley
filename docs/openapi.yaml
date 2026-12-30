@@ -1110,6 +1110,7 @@ components:
     Revision:
       type: integer
       minimum: 1
+      maximum: 9007199254740991
       description: Shared space access revision from the current roster.
     Error:
       type: object

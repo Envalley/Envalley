@@ -50,19 +50,34 @@ function Access({
 }) {
   const view = useSyncExternalStore(client.subscribe, client.snapshot);
   const first = useRef(initial);
+  useEffect(() => {
+    first.current = initial;
+  }, [initial]);
   useEffect(() => client.connect(first.current, publish), [client, publish]);
-  const restoreFocus = useRef(false);
+  const restoreFocus = useRef<'none' | 'control' | 'form'>('none');
   const feedback = useRef<HTMLDivElement>(null);
   const heading = useRef<HTMLHeadingElement>(null);
   useLayoutEffect(() => {
-    if (!restoreFocus.current || (view.kind === 'dashboard' && view.busy)) {
+    if (restoreFocus.current === 'none' || (view.kind === 'dashboard' && view.busy)) {
       return;
     }
-    restoreFocus.current = false;
-    // Disabling or removing a focused button can leave focus on the body.
-    // Respect any new focus chosen while the request was in flight.
-    if (document.activeElement === document.body) {
-      (feedback.current ?? heading.current)?.focus();
+    const mode = restoreFocus.current;
+    restoreFocus.current = 'none';
+    const active = document.activeElement;
+    // Disabling or removing a focused control can leave focus on the body
+    // (or inside the disabled fieldset after a form submit). Respect any
+    // new focus chosen outside the fieldset while the request was in flight.
+    if (
+      active === document.body ||
+      (mode === 'form' && active instanceof Element && active.closest('fieldset') !== null)
+    ) {
+      if (mode === 'form') {
+        if (view.kind !== 'dashboard' || !view.secret) {
+          feedback.current?.focus();
+        }
+      } else {
+        (feedback.current ?? heading.current)?.focus();
+      }
     }
   }, [view]);
   const signOut = (
@@ -77,10 +92,14 @@ function Access({
         onClickCapture={(event) => {
           const target = event.target instanceof Element ? event.target : null;
           restoreFocus.current =
-            target?.closest('button[data-dismiss]') !== null ||
+            Boolean(target?.closest('button[data-dismiss]')) ||
             (event.detail === 0 &&
-              target?.closest('button[data-remove], button[data-space]') ===
-                document.activeElement);
+              target?.closest('button[data-remove], button[data-space]') === document.activeElement)
+              ? 'control'
+              : 'none';
+        }}
+        onSubmitCapture={(event) => {
+          restoreFocus.current = event.target instanceof HTMLFormElement ? 'form' : 'none';
         }}
       >
         <header className="heading">
@@ -145,7 +164,7 @@ export function ClientApp({ client }: { client: Client }) {
       clearTimeout(timeout);
       controller.abort();
     };
-  }, [attempt, client]);
+  }, [attempt]);
 
   return (
     <UnicaProvider theme={theme}>

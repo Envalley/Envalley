@@ -1,3 +1,4 @@
+import { visibleName } from './labels.js';
 import {
   check,
   HubError,
@@ -193,7 +194,7 @@ export async function perform(api: Account, pane: Pane, action: Action): Promise
           current.space.membershipId === membershipId &&
           issued.spaceId === spaceId &&
           current.tokens.some((item) => item.id === issued.id && item.spaceId === spaceId)
-            ? { title: 'API token for ' + issued.name, value: issued.token }
+            ? { title: 'API token for ' + visibleName(issued.name, issued.id), value: issued.token }
             : null,
       };
     }
@@ -249,7 +250,10 @@ export async function perform(api: Account, pane: Pane, action: Action): Promise
                 item.actorId === issued.actorId &&
                 item.spaceId === team.id,
             )
-            ? { title: 'Automation token for ' + issued.name, value: issued.token }
+            ? {
+                title: 'Automation token for ' + visibleName(issued.name, issued.actorId),
+                value: issued.token,
+              }
             : null;
         },
       };

@@ -1070,4 +1070,11 @@ fn init_strips_inherited_setgid_bit_from_parent_directory() {
     init(&dir);
     assert_eq!(fs::metadata(&dir).unwrap().mode() & 0o7777, 0o700);
     assert!(inspect(&dir, 0).contains("Consistent installation"));
+
+    // Existing store directory with setgid 02700 must be rejected without mutating its mode.
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o2700)).unwrap();
+    let output = hub().arg("inspect").arg(&dir).output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("mode 0700"));
+    assert_eq!(fs::metadata(&dir).unwrap().mode() & 0o7777, 0o2700);
 }

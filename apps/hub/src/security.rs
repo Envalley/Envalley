@@ -180,10 +180,7 @@ mod tests {
         }
         assert!(password(admin, &"🙂a".repeat(128)).is_some());
         assert!(password_input(&"e\u{301}".repeat(256)).is_some());
-        assert_eq!(
-            password(admin, " 123456789012e\u{301} ").as_deref(),
-            Some(" 123456789012é ")
-        );
+        assert!(password(admin, " 123456789012e\u{301} ").as_deref() == Some(" 123456789012é "));
         assert!(password(admin, "1234567890123e\u{301}").is_none());
     }
 

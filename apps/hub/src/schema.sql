@@ -22,7 +22,7 @@ CREATE TABLE spaces (
     kind TEXT NOT NULL,
     name TEXT NOT NULL CHECK(length(name) BETWEEN 1 AND 80),
     owner_id TEXT UNIQUE REFERENCES accounts(actor_id),
-    revision INTEGER NOT NULL DEFAULT 1 CHECK(revision > 0),
+    revision INTEGER NOT NULL DEFAULT 1 CHECK(revision BETWEEN 1 AND 9007199254740991),
     CHECK((kind = 'personal' AND owner_id IS NOT NULL AND name = 'Personal')
        OR (kind = 'shared' AND owner_id IS NULL))
 ) STRICT;

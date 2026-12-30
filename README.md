@@ -13,7 +13,7 @@ unprivileged user on a local filesystem with file locking and SQLite WAL
 support. The kernel and container policy must allow `openat2` (Linux 5.6+).
 
 ```sh
-# Once, under an existing writable parent
+# Once, under an existing readable and writable parent (rwx)
 ./envalley-hub init ./hub-data
 
 # On every start

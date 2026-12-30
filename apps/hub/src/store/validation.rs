@@ -70,7 +70,7 @@ pub(super) fn consistent(db: &Connection, record: &Record, wal_header: bool) -> 
         !db.prepare("PRAGMA main.foreign_key_check")?.exists([])?,
         "Broken database reference"
     );
-    let check: String = db.query_one("PRAGMA main.quick_check(1)", [], |r| r.get(0))?;
+    let check: String = db.query_one("PRAGMA main.integrity_check(1)", [], |r| r.get(0))?;
     ensure!(check == "ok", "Database integrity check failed");
 
     // Relationships and exact byte-length ID invariants that cannot be bypassed
@@ -126,6 +126,25 @@ pub(super) fn consistent(db: &Connection, record: &Record, wal_header: bool) -> 
         ensure!(
             crate::access::valid_ssh_key(raw, fingerprint),
             "Invalid stored SSH key"
+        );
+    }
+    let mut timestamps = db.prepare(
+        "SELECT granted_at FROM memberships
+         UNION ALL SELECT revoked_at FROM memberships WHERE revoked_at IS NOT NULL
+         UNION ALL SELECT created_at FROM invitations
+         UNION ALL SELECT expires_at FROM invitations
+         UNION ALL SELECT created_at FROM tokens
+         UNION ALL SELECT revoked_at FROM tokens WHERE revoked_at IS NOT NULL
+         UNION ALL SELECT created_at FROM automations
+         UNION ALL SELECT revoked_at FROM automations WHERE revoked_at IS NOT NULL
+         UNION ALL SELECT created_at FROM ssh_keys
+         UNION ALL SELECT revoked_at FROM ssh_keys WHERE revoked_at IS NOT NULL",
+    )?;
+    let mut rows = timestamps.query([])?;
+    while let Some(row) = rows.next()? {
+        ensure!(
+            security::valid_timestamp(row.get(0)?),
+            "Invalid stored timestamp"
         );
     }
     ensure!(

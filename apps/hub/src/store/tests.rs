@@ -422,37 +422,42 @@ fn read_only_wal_inspection_cleans_transient_shm_and_rejects_unexpected_journal(
     assert!(Store::inspect(&special).unwrap().0);
     drop(Store::open(&special).unwrap());
 
-    // 2. 0400 WAL DB with nonempty -wal and no -shm must not leak -shm on inspect or open.
+    // 2. 0400 WAL DB with nonempty -wal and no -shm must read WAL-only records
+    // and must not leak -shm on inspect or open.
     let dir = root.path().join("wal-no-shm");
     Store::init(&dir, "admin", ORIGINAL).unwrap();
-    let main = dir.join(DATABASE);
-    let wal = dir.join("hub.sqlite3-wal");
-    let shm = dir.join("hub.sqlite3-shm");
-    let journal = dir.join("hub.sqlite3-journal");
+    let wal_token_id = security::id();
+    let snapshot = root.path().join("wal-snapshot");
+    fs::create_dir(&snapshot).unwrap();
+    fs::set_permissions(&snapshot, fs::Permissions::from_mode(0o700)).unwrap();
     {
-        let db = Connection::open(&main).unwrap();
+        let db = Connection::open(dir.join(DATABASE)).unwrap();
         db.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
         db.execute(
-            "INSERT INTO spaces(id,kind,name) VALUES (lower(hex(randomblob(16))), 'shared', 'PendingWal')",
-            [],
+            "INSERT INTO tokens SELECT ?1, actor_id, space_id, id, 'wal-only', randomblob(32), unixepoch(), NULL FROM memberships",
+            params![wal_token_id],
         )
         .unwrap();
-        let bytes = fs::read(&wal).unwrap();
-        assert!(!bytes.is_empty());
-        drop(db);
-        // Simulate a restored WAL snapshot with nonempty -wal and no -shm.
-        fs::write(&wal, &bytes).unwrap();
-        fs::set_permissions(&wal, fs::Permissions::from_mode(0o600)).unwrap();
-        let _ = fs::remove_file(&shm);
+        // Copy main DB + nonempty WAL while db is still open (uncheckpointed), without -shm.
+        for name in ["installation.json", DATABASE, "hub.sqlite3-wal"] {
+            let dst = snapshot.join(name);
+            fs::copy(dir.join(name), &dst).unwrap();
+            fs::set_permissions(&dst, fs::Permissions::from_mode(0o600)).unwrap();
+        }
     }
-    assert!(wal.exists() && !shm.exists());
+    let main = snapshot.join(DATABASE);
+    let wal = snapshot.join("hub.sqlite3-wal");
+    let shm = snapshot.join("hub.sqlite3-shm");
+    let journal = snapshot.join("hub.sqlite3-journal");
+    assert!(wal.exists() && fs::metadata(&wal).unwrap().len() > 0 && !shm.exists());
     fs::set_permissions(&main, fs::Permissions::from_mode(0o400)).unwrap();
-    assert!(Store::inspect(&dir).unwrap().0);
+    let (consistent, text) = Store::inspect(&snapshot).unwrap();
+    assert!(consistent && text.contains(&wal_token_id));
     assert!(!shm.exists());
-    assert!(Store::open(&dir).is_err());
+    assert!(Store::open(&snapshot).is_err());
     assert!(!shm.exists());
     fs::set_permissions(&main, fs::Permissions::from_mode(0o600)).unwrap();
-    drop(Store::open(&dir).unwrap());
+    drop(Store::open(&snapshot).unwrap());
     assert!(!wal.exists() && !shm.exists());
 
     // 3. WAL DB with nonempty -journal must fail before SQLite without creating -wal/-shm.
@@ -460,9 +465,9 @@ fn read_only_wal_inspection_cleans_transient_shm_and_rejects_unexpected_journal(
     fs::write(&journal, b"unexpected-journal-bytes").unwrap();
     fs::set_permissions(&journal, fs::Permissions::from_mode(0o600)).unwrap();
     let before_journal = fs::read(&journal).unwrap();
-    let (consistent, text) = Store::inspect(&dir).unwrap();
+    let (consistent, text) = Store::inspect(&snapshot).unwrap();
     assert!(!consistent && text.contains("unexpected journal"));
-    assert!(Store::open(&dir).is_err());
+    assert!(Store::open(&snapshot).is_err());
     assert!(!wal.exists() && !shm.exists());
     assert!(fs::read(&journal).unwrap() == before_journal);
     fs::set_permissions(&main, fs::Permissions::from_mode(0o600)).unwrap();
@@ -476,9 +481,9 @@ fn read_only_wal_inspection_cleans_transient_shm_and_rejects_unexpected_journal(
     fs::write(&journal, &before_journal).unwrap();
     fs::set_permissions(&journal, fs::Permissions::from_mode(0o600)).unwrap();
     let before_db = fs::read(&main).unwrap();
-    let (consistent, _) = Store::inspect(&dir).unwrap();
+    let (consistent, _) = Store::inspect(&snapshot).unwrap();
     assert!(!consistent);
-    assert!(Store::open(&dir).is_err());
+    assert!(Store::open(&snapshot).is_err());
     assert!(fs::read(&main).unwrap() == before_db);
     assert!(fs::read(&journal).unwrap() == before_journal);
 }
@@ -520,6 +525,77 @@ fn corrupted_ssh_key_fingerprint_or_control_char_name_fails_consistency() {
     let (consistent, text) = Store::inspect(&bad_name_dir).unwrap();
     assert!(!consistent && text.contains("Invalid stored resource name"));
     assert!(Store::open(&bad_name_dir).is_err());
+
+    // Out-of-RFC3339 resource timestamp fails consistency on both inspect and open.
+    let bad_ts_dir = root.path().join("bad-ts");
+    Store::init(&bad_ts_dir, "admin", ORIGINAL).unwrap();
+    {
+        let store = Store::open(&bad_ts_dir).unwrap();
+        store
+            .db
+            .execute(
+                "INSERT INTO tokens SELECT lower(hex(randomblob(16))), actor_id, space_id, id, 'bad-ts', randomblob(32), ?1, NULL FROM memberships",
+                params![i64::MAX],
+            )
+            .unwrap();
+    }
+    let (consistent, text) = Store::inspect(&bad_ts_dir).unwrap();
+    assert!(!consistent && text.contains("Invalid stored timestamp"));
+    assert!(Store::open(&bad_ts_dir).is_err());
+
+    // Space revision above JS MAX_SAFE_INTEGER is rejected by schema CHECK constraint.
+    let rev_dir = root.path().join("rev-bound");
+    Store::init(&rev_dir, "admin", ORIGINAL).unwrap();
+    {
+        let store = Store::open(&rev_dir).unwrap();
+        assert!(
+            store
+                .db
+                .execute(
+                    "INSERT INTO spaces(id,kind,name,revision) VALUES (lower(hex(randomblob(16))), 'shared', 'SafeMax', 9007199254740991)",
+                    [],
+                )
+                .is_ok()
+        );
+        assert!(
+            store
+                .db
+                .execute(
+                    "INSERT INTO spaces(id,kind,name,revision) VALUES (lower(hex(randomblob(16))), 'shared', 'TooLarge', 9007199254740992)",
+                    [],
+                )
+                .is_err()
+        );
+    }
+
+    // Invalid UTF-8 in an earlier audit row does not hide subsequent readable events.
+    let bad_utf8_dir = root.path().join("bad-utf8");
+    Store::init(&bad_utf8_dir, "admin", ORIGINAL).unwrap();
+    Store::reset_password(&bad_utf8_dir, "admin", REPLACEMENT).unwrap();
+    {
+        let db = Connection::open(bad_utf8_dir.join(DATABASE)).unwrap();
+        db.execute(
+            "UPDATE access_events SET reason = CAST(X'80' AS TEXT) WHERE sequence = 1",
+            [],
+        )
+        .unwrap();
+    }
+    let (consistent, text) = Store::inspect(&bad_utf8_dir).unwrap();
+    assert!(!consistent);
+    assert!(text.contains("reason=unknown"));
+    assert!(text.contains("action=reset_password"));
+    assert!(Store::open(&bad_utf8_dir).is_err());
+
+    // Unreadable 0300 parent directory fails before creating an empty store directory.
+    use std::os::unix::fs::PermissionsExt;
+    let parent_0300 = root.path().join("parent-0300");
+    fs::create_dir(&parent_0300).unwrap();
+    fs::set_permissions(&parent_0300, fs::Permissions::from_mode(0o300)).unwrap();
+    let child = parent_0300.join("store");
+    let created = Store::init(&child, "admin", ORIGINAL);
+    fs::set_permissions(&parent_0300, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(created.is_err());
+    assert!(!child.exists());
 }
 
 #[test]

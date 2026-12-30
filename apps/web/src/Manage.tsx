@@ -109,6 +109,7 @@ function TeamAccess({
             access.automations,
             ({ name }) => 'Revoke automation ' + name + ' in ' + teamLabel,
             ({ actorId }) => actorId,
+            ({ name }) => name,
           ).map(({ item: { actorId, name, createdAt }, label }) => (
             <Item
               key={actorId}
