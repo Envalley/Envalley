@@ -61,12 +61,14 @@ pub fn collect(root: &Path) -> Result<BTreeMap<String, &'static str>, String> {
     if !has_script || !has_css {
         return Err("index.html must reference JavaScript and CSS".into());
     }
-    // A secondary chunk or other unlinked dependency would get a 404 at runtime.
-    for entry in fs::read_dir(root.join("assets")).map_err(|e| e.to_string())? {
-        let name = entry.map_err(|e| e.to_string())?.file_name();
-        let url = format!("/assets/{}", name.to_string_lossy());
-        if !assets.contains_key(&url) {
-            return Err(format!("Web asset is not linked from index.html: {url}"));
+    // Vite copies public files to the root and emits bundled files under assets.
+    for (dir, prefix) in [(root, ""), (&root.join("assets"), "/assets")] {
+        for entry in dir.read_dir().map_err(|e| e.to_string())? {
+            let name = entry.map_err(|e| e.to_string())?.file_name();
+            let url = format!("{prefix}/{}", name.to_string_lossy());
+            if !matches!(url.as_str(), "/index.html" | "/assets") && !assets.contains_key(&url) {
+                return Err(format!("Web asset is not linked from index.html: {url}"));
+            }
         }
     }
     Ok(assets)

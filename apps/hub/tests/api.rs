@@ -103,6 +103,13 @@ mod assets;
 #[tokio::test]
 async fn embedded_page_and_assets_match_the_web_build_byte_for_byte() {
     let root = std::path::Path::new("../web/dist");
+    let mut entries: Vec<_> = root
+        .read_dir()
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    entries.sort();
+    assert_eq!(entries, ["assets", "index.html"]);
     let html = std::fs::read_to_string(root.join("index.html")).unwrap();
     let mut files = vec![("/".to_owned(), "text/html; charset=utf-8")];
     for entry in std::fs::read_dir(root.join("assets")).unwrap() {
@@ -164,14 +171,32 @@ fn only_complete_local_resources_can_be_embedded() {
     let index = root.join("index.html");
     let js = root.join("assets/index-12345678.js");
     let css = root.join("assets/index-abcdefgh.css");
-    let html = "<script src='/assets/index-12345678.js'></script>
-                <link href='/assets/index-abcdefgh.css' rel='stylesheet'>";
+    let script = "<script src='/assets/index-12345678.js'></script>";
+    let styles = "<link href='/assets/index-abcdefgh.css' rel='stylesheet'>";
+    let html = format!("{script}\n{styles}");
     fs::create_dir(root.join("assets")).unwrap();
     fs::write(&js, "example").unwrap();
     fs::write(&css, "body {}").unwrap();
     assert!(assets::collect(root).is_err());
-    fs::write(&index, html).unwrap();
+    fs::write(&index, &html).unwrap();
     assert_eq!(assets::collect(root).unwrap().len(), 2);
+
+    for (only, missing) in [(script, &css), (styles, &js)] {
+        let contents = fs::read(missing).unwrap();
+        fs::remove_file(missing).unwrap();
+        fs::write(&index, only).unwrap();
+        assert_eq!(
+            assets::collect(root).unwrap_err(),
+            "index.html must reference JavaScript and CSS"
+        );
+        fs::write(missing, contents).unwrap();
+    }
+    fs::write(&index, &html).unwrap();
+    let public = root.join("mark.svg");
+    fs::write(&public, "<svg/>").unwrap();
+    let error = assets::collect(root).unwrap_err();
+    assert!(error.contains("mark.svg"), "{error}");
+    fs::remove_file(public).unwrap();
 
     let extra = root.join("assets/extra-87654321.js");
     fs::write(&js, "import('./extra-87654321.js')").unwrap();
@@ -195,12 +220,11 @@ fn only_complete_local_resources_can_be_embedded() {
         html.replace("index-12345678.js", "../index.html"),
         html.replace("/assets/", "https://example.org/"),
         html.replace("index-12345678.js", "index-12345678.js.map"),
-        html.split_once("</script>").unwrap().1.to_owned(),
     ] {
         fs::write(&index, bad).unwrap();
         assert!(assets::collect(root).is_err());
     }
-    fs::write(&index, html).unwrap();
+    fs::write(&index, &html).unwrap();
     for file in [&index, &css, &js] {
         let alias = root.join("alias");
         fs::hard_link(file, &alias).unwrap();

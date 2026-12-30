@@ -86,10 +86,17 @@ directory cleanup. Keep DevKit development services stopped.
 | Fault | Commands to test separately | Expected failure |
 | --- | --- | --- |
 | Change the client import of `./api.js` to `./absent.js` | `make build`, `make check test build`, `make build app=hub` | Vite cannot resolve the import |
-| Add `<link rel="stylesheet" href="/assets/index-87654321.css">` to the HTML head | `make build`, `make check test build` | Embedding fails with `Cannot inspect` for the missing CSS file |
+| Add `<link rel="stylesheet" href="/assets/index-87654321.css">` to the HTML head | `make build`, `make check test build` | Vite fails with `Unresolved Web asset` for the missing CSS file |
+| Add `apps/web/public/mark.svg` containing `<svg/>` | `make build`, `make check test build` | Vite copies the file. Embedding rejects `/mark.svg` outside the supported bundle |
 | Fail the last DevKit snapshot | `make --trace build`, `make --trace check test build` | The component builds succeed but the final snapshot fails |
 
-To simulate the last case, prepend a temporary directory to `PATH` for that
+The Web build promotes Vite's runtime resolution warning to an error. When
+changing Vite, also try a missing local file in CSS `url('/missing.svg')`
+and in JS `new URL('./missing.svg', import.meta.url)`. Both should produce
+`Unresolved Web asset`. The Rust tests feed an incomplete set of files directly
+to the embedder, including a missing CSS file with a valid fingerprinted name.
+
+To simulate the snapshot failure, prepend a temporary directory to `PATH` for that
 invocation only. Put an executable named `sh` there with the following content.
 Set `PROBE_COUNT` to a fresh absolute filename outside the checkout and
 `FAIL_AT` to 1 for `build` or 3 for `check test build`. Verify from the trace

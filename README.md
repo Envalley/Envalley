@@ -131,13 +131,15 @@ unchanged.
 ### Daily development
 
 Run `make check test build` after setup. Vite builds once per invocation before
-Cargo compiles the Hub. Vite keeps the client in a single JS bundle. Rust
-embeds the entry page and its linked JS and CSS at compile time. Unlinked
-files in `apps/web/dist/assets` fail the Hub build. A delivery build
-invalidates the previous output first and
-atomically installs `dist/envalley-hub` after all requested gates and snapshots
-succeed. This uses DevKit's Cargo **dev** profile. Keep any running installation
-in a separate directory.
+Cargo compiles the Hub. Vite bundles the client into one script. A warning
+about an asset left for runtime resolution fails the Web build. Rust embeds
+`index.html` and its linked JS and CSS at compile time. Other output in
+`apps/web/dist/`, including copies from `public/`, fails the Hub build.
+
+A delivery build invalidates the previous output first and atomically installs
+`dist/envalley-hub` after all requested gates and snapshots succeed. This uses
+DevKit's Cargo **dev** profile. Keep any running installation in a separate
+directory.
 
 `make build app=hub` also produces the executable. `make build app=web` only
 builds the Web client. Run mutating commands sequentially in one checkout.
