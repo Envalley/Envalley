@@ -332,9 +332,9 @@ export class Client {
     });
   }
 
-  private storageBlocked() {
+  private storageBlocked(invited = this.invitation !== null) {
     this.problem(
-      this.invitation !== null
+      invited
         ? 'Allow site storage in your browser, then open the invitation link again.'
         : 'Allow site storage in your browser and reload this page.',
       false,
@@ -342,7 +342,7 @@ export class Client {
   }
 
   private current(signal: AbortSignal) {
-    if (signal.aborted) {
+    if (signal.aborted || !this.connection) {
       return false;
     }
     try {
@@ -376,23 +376,26 @@ export class Client {
     initialMarker: string | null,
   ) {
     this.connection = { status, publish };
+    const blocked = () => this.view.kind === 'problem' && !this.view.retry;
     const onStorage = (event: StorageEvent) => {
-      if (event.key === sessionKey || event.key === null) {
+      if (!blocked() && (event.key === sessionKey || event.key === null)) {
         this.current(this.active.signal);
       }
     };
     const hide = () => {
-      this.begin();
+      if (!blocked()) {
+        this.begin();
+      }
     };
     const visibility = () => {
       if (document.hidden) {
         hide();
-      } else {
+      } else if (!blocked()) {
         this.refresh();
       }
     };
     const restore = (event: PageTransitionEvent) => {
-      if (event.persisted) {
+      if (event.persisted && !blocked()) {
         this.refresh();
       }
     };
@@ -454,7 +457,7 @@ export class Client {
     this.resetContext();
     this.noteContext('switched');
     const read = await this.readSession(signal, false);
-    if (read.ok) {
+    if (read.ok && this.current(signal)) {
       this.install(read.session, switched);
     }
     return false;
@@ -470,13 +473,15 @@ export class Client {
     }
     if (session && session.storeId !== this.connection.status.storeId) {
       this.resetContext();
-      if (!allowSwitch || !(await this.checkStore(signal)) || !this.current(signal)) {
-        if (!allowSwitch && this.current(signal)) {
-          this.problem(unavailable);
-        }
+      if (this.view.kind !== 'waiting') {
+        this.show({ kind: 'waiting' });
+      }
+      if (allowSwitch && !(await this.checkStore(signal))) {
         return { ok: false };
       }
-      this.problem(unavailable);
+      if (this.current(signal)) {
+        this.problem(unavailable);
+      }
       return { ok: false };
     }
     return { ok: true, session };
@@ -506,12 +511,16 @@ export class Client {
     invitation?: string | null;
     initial?: boolean;
   } = {}) {
+    if (!this.connection) {
+      return;
+    }
     const signal = this.begin();
     this.clearObserved();
+    const invited = (invitation !== undefined ? invitation : this.invitation) !== null;
     try {
       if (!navigator.locks || !crypto.randomUUID) {
         this.problem(
-          this.invitation !== null
+          invited
             ? 'Use a browser with Web Locks on HTTPS or localhost, then open the invitation link again.'
             : 'Use a browser with Web Locks on HTTPS or localhost.',
           false,
@@ -537,18 +546,18 @@ export class Client {
       }
       this.generation = marker;
     } catch {
-      this.storageBlocked();
+      this.storageBlocked(invited);
       return;
     }
     this.locked(signal, async () => {
       if (this.generation === null && !this.rotate()) {
         return;
       }
-      if (!initial && !(await this.checkStore(signal))) {
+      if (!initial && (!(await this.checkStore(signal)) || !this.current(signal))) {
         return;
       }
       const read = await this.readSession(signal);
-      if (read.ok) {
+      if (read.ok && this.current(signal)) {
         this.install(read.session, notice);
       }
     }).catch((error: unknown) => {
@@ -686,7 +695,7 @@ export class Client {
           return;
         }
         const read = await this.readSession(signal);
-        if (!read.ok) {
+        if (!read.ok || !this.current(signal)) {
           return;
         }
         const before = read.session;
@@ -712,21 +721,20 @@ export class Client {
         }
       }
       let rotated = false;
+      let storageFailed = false;
       if (action.kind === 'logout') {
-        let marker: string | null;
         try {
-          marker = localStorage.getItem(sessionKey);
-        } catch {
-          this.storageBlocked();
-          return;
-        }
-        if (verifiedSession && beforeGeneration === marker) {
-          if (!this.rotate()) {
-            return;
+          const marker = localStorage.getItem(sessionKey);
+          if (verifiedSession && beforeGeneration === marker) {
+            const next = crypto.randomUUID();
+            localStorage.setItem(sessionKey, next);
+            this.generation = next;
+            rotated = true;
+          } else {
+            this.generation = marker;
           }
-          rotated = true;
-        } else {
-          this.generation = marker;
+        } catch {
+          storageFailed = true;
         }
       } else if (!this.rotate()) {
         return;
@@ -738,6 +746,34 @@ export class Client {
       let issued: hub.Session | null = null;
       let notice: Notice | null = null;
       let storeChecked = false;
+      const rotateLogout = () => {
+        if (
+          storageFailed ||
+          rotated ||
+          this.connection !== connection ||
+          connection.status.storeId !== storeId ||
+          this.generation !== generation
+        ) {
+          return;
+        }
+        try {
+          if (localStorage.getItem(sessionKey) !== generation) {
+            return;
+          }
+          const next = crypto.randomUUID();
+          localStorage.setItem(sessionKey, next);
+          this.generation = next;
+          generation = next;
+          rotated = true;
+        } catch {
+          storageFailed = true;
+        }
+      };
+      const storageLogoutMessage = (prefix: string) => {
+        if (this.connection === connection && connection.status.storeId === storeId) {
+          this.problem(prefix + ' Allow site storage in your browser and reload this page.', false);
+        }
+      };
       try {
         if (action.kind === 'login') {
           fallback = 'Could not confirm sign-in. Check your session and try again.';
@@ -753,11 +789,10 @@ export class Client {
           if (action.kind === 'logout') {
             fallback = 'Could not confirm sign-out. Check your session or sign out again.';
             await hub.signOut(expected);
-            if (!rotated && this.sameContext(connection, storeId, generation)) {
-              if (!this.rotate()) {
-                return;
-              }
-              generation = this.generation;
+            rotateLogout();
+            if (storageFailed) {
+              storageLogoutMessage('Signed out.');
+              return;
             }
             notice = success('Signed out.');
           } else {
@@ -780,6 +815,14 @@ export class Client {
         if (error instanceof hub.HubError && error.status < 500) {
           const sessionStale = hub.stale(error) && action.kind !== 'login';
           const explained = sessionStale ? changed : explain(error, fallback);
+          if (action.kind === 'logout' && storageFailed) {
+            storageLogoutMessage(
+              error.status === 401 && error.code === 'unauthenticated'
+                ? 'There is no active session.'
+                : explained.text,
+            );
+            return;
+          }
           if (this.sameContext(connection, storeId, generation)) {
             if (sessionStale) {
               this.staleSession = true;
@@ -823,15 +866,12 @@ export class Client {
             storeChecked = true;
           }
         } else {
-          if (
-            action.kind === 'logout' &&
-            !rotated &&
-            this.sameContext(connection, storeId, generation)
-          ) {
-            if (!this.rotate()) {
+          if (action.kind === 'logout') {
+            rotateLogout();
+            if (storageFailed) {
+              storageLogoutMessage(fallback);
               return;
             }
-            generation = this.generation;
           }
           if (
             (action.kind === 'logout' || action.kind === 'login') &&
@@ -849,7 +889,7 @@ export class Client {
         return;
       }
       const read = await this.readSession(signal);
-      if (!read.ok) {
+      if (!read.ok || !this.current(signal)) {
         return;
       }
       const after = read.session;
@@ -1003,7 +1043,9 @@ export class Client {
     );
     load(hub.account(session, signal), selection)
       .then((page) => this.display(signal, session, page, notice, null))
-      .catch((error: unknown) => this.failed(signal, error, unavailable, notice !== changed));
+      .catch((error: unknown) =>
+        this.failed(signal, error, unavailable, notice !== changed && notice !== switched),
+      );
   }
 
   private failed(signal: AbortSignal, error: unknown, fallback: string, recheck = true) {
@@ -1172,7 +1214,7 @@ export class Client {
       if (secret) {
         await this.locked(signal, async () => {
           const read = await this.readSession(signal);
-          if (!read.ok) {
+          if (!read.ok || !this.current(signal)) {
             return;
           }
           const user = read.session;

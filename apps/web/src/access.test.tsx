@@ -1050,29 +1050,58 @@ it.each(['account_exists', 'login_reserved', 'stale_access'])(
     expect(calls.filter(({ route }) => route === 'GET ' + managed + '/access')).toHaveLength(2);
   },
 );
-it.each(['Web Locks', 'site storage'])('blocks access when %s is unavailable', async (feature) => {
-  for (const invited of [false, true]) {
-    cleanup();
-    const calls = serve();
-    if (feature === 'Web Locks') {
-      Reflect.deleteProperty(navigator, 'locks');
-    } else {
-      vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
-        throw new DOMException('Denied');
-      });
+it.each(['Web Locks', 'site storage', 'site storage getItem'] as const)(
+  'blocks access when %s is unavailable',
+  async (feature) => {
+    const label = feature === 'Web Locks' ? 'Web Locks' : 'site storage';
+    const locks = navigator.locks;
+    for (const scenario of ['plain', 'invited', 'hashchange', 'background-invited'] as const) {
+      cleanup();
+      Object.defineProperty(navigator, 'locks', { value: locks, configurable: true });
+      const hidden = visibilityChange();
+      const calls = serve();
+      if (feature === 'Web Locks') {
+        Reflect.deleteProperty(navigator, 'locks');
+      } else if (feature === 'site storage') {
+        vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+          throw new DOMException('Denied');
+        });
+      } else {
+        vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
+          throw new DOMException('Denied');
+        });
+      }
+      if (scenario === 'background-invited') {
+        hidden(true);
+      }
+      if (scenario === 'invited' || scenario === 'background-invited') {
+        history.replaceState(null, '', '/#invite=' + secret);
+      }
+      const client = page();
+      await vi.waitFor(() => expect(calls.map(({ route }) => route)).toEqual(['GET /status']));
+      if (scenario === 'background-invited') {
+        if (feature !== 'site storage') {
+          await screen.findAllByText(/open the invitation link again/);
+        }
+        hidden(false);
+      }
+      await screen.findAllByText(new RegExp(label));
+      if (scenario === 'plain') {
+        expect(screen.queryByText(/open the invitation link again/)).toBeNull();
+      } else if (scenario === 'hashchange') {
+        expect(screen.queryByText(/open the invitation link again/)).toBeNull();
+        act(() => client.openInvitation(secret));
+        await screen.findAllByText(/open the invitation link again/);
+      } else {
+        await screen.findAllByText(/open the invitation link again/);
+      }
+      expect(calls.map(({ route }) => route)).toEqual(['GET /status']);
+      expect(screen.queryByText(admin.actorId)).toBeNull();
+      vi.restoreAllMocks();
     }
-    if (invited) {
-      history.replaceState(null, '', '/#invite=' + secret);
-    }
-    page();
-    await screen.findAllByText(new RegExp(feature));
-    if (invited) {
-      await screen.findAllByText(/open the invitation link again/);
-    }
-    expect(calls.map(({ route }) => route)).toEqual(['GET /status']);
-    expect(screen.queryByText(admin.actorId)).toBeNull();
-  }
-});
+    Object.defineProperty(navigator, 'locks', { value: locks, configurable: true });
+  },
+);
 
 it('cancels the previous space read and never replaces an account with its late result', async () => {
   const pending = Promise.withResolvers<Response>();
@@ -4515,7 +4544,7 @@ it('detects Hub switch during cold start with or without localStorage change, an
   expect(screen.queryByText(status.storeId)).toBeNull();
   await screen.findAllByText(/different Hub/);
 
-  // 3. Flapping upstream (GET /status -> Hub A, GET /session -> Hub B, recheck GET /status -> Hub A) fails closed without opening Hub B under Hub A IDs.
+  // 3. 1-hop flapping upstream (GET /status -> Hub A, GET /session -> Hub B, recheck GET /status -> Hub A) fails closed without opening Hub B under Hub A IDs.
   cleanup();
   serve((route) => {
     if (route === 'GET /status') {
@@ -4529,4 +4558,143 @@ it('detects Hub switch during cold start with or without localStorage change, an
   await screen.findByRole('button', { name: 'Retry' });
   expect(screen.queryByText(colleagueB.actorId)).toBeNull();
   expect(screen.queryByRole('button', { name: 'Sign out' })).toBeNull();
+
+  // 4. 2-hop flapping upstream (status A -> session B -> status B -> session A) stops after 1 switch hop and fails closed to Retry.
+  cleanup();
+  let flapStatus = 0;
+  let flapSession = 0;
+  serve((route) => {
+    if (route === 'GET /status') {
+      flapStatus += 1;
+      return Response.json(flapStatus % 2 === 1 ? status : hubB);
+    }
+    if (route === 'GET /session') {
+      flapSession += 1;
+      return snapshot(flapSession % 2 === 1 ? colleagueB : admin);
+    }
+  });
+  page();
+  await screen.findByRole('button', { name: 'Retry' });
+  expect(flapStatus).toBe(2);
+  expect(flapSession).toBe(2);
+  expect(screen.queryByText(admin.actorId)).toBeNull();
+  expect(screen.queryByText(colleagueB.actorId)).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Sign out' })).toBeNull();
+
+  // 5. Alternating Hub A/A/B and B/B/A on GET /spaces stops after one switch instead of looping forever.
+  cleanup();
+  let altStatus = 0;
+  let altSession = 0;
+  let altSpaces = 0;
+  serve((route) => {
+    if (route === 'GET /status') {
+      altStatus += 1;
+      return Response.json(altStatus % 2 === 1 ? status : hubB);
+    }
+    if (route === 'GET /session') {
+      altSession += 1;
+      return snapshot(altSession % 2 === 1 ? admin : colleagueB);
+    }
+    if (route === 'GET /spaces') {
+      altSpaces += 1;
+      return Response.json({ error: 'stale_session' }, { status: 403 });
+    }
+  });
+  page();
+  await screen.findByRole('button', { name: 'Retry' });
+  expect(altStatus).toBe(2);
+  expect(altSession).toBe(2);
+  expect(altSpaces).toBe(2);
+  expect(screen.queryByRole('button', { name: 'Sign out' })).toBeNull();
+
+  // 6. Store switch detected during update() reveal-check hides Hub A dashboard immediately before checkStore publishes Hub B or second GET /session resolves.
+  cleanup();
+  const holdSwitchSession = Promise.withResolvers<Response>();
+  let createdToken = false;
+  let revealChecks = 0;
+  const switchCalls = serve((route) => {
+    if (route === 'POST /me/tokens') {
+      createdToken = true;
+      return issued({ ...token, token: secret });
+    }
+    if (route === 'GET /me/tokens') {
+      return Response.json({ items: createdToken ? [token] : [] });
+    }
+    if (createdToken && route === 'GET /status') {
+      return Response.json(hubB);
+    }
+    if (createdToken && route === 'GET /session') {
+      revealChecks += 1;
+      return revealChecks === 1 ? snapshot(colleagueB) : holdSwitchSession.promise;
+    }
+  });
+  page();
+  await screen.findByText(admin.actorId);
+  input('Token name', token.name);
+  click('Create token');
+  await vi.waitFor(() => expect(revealChecks).toBe(2));
+  expect(screen.getByText(hubB.storeId)).toBeDefined();
+  expect(screen.queryByText(admin.actorId)).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Sign out' })).toBeNull();
+  expectSecretHidden(secret);
+  holdSwitchSession.resolve(snapshot(colleagueB));
+  await screen.findByText(colleagueB.actorId);
+  await screen.findAllByText(/different Hub/);
+  expect(switchCalls.filter(({ route }) => route === 'POST /me/tokens')).toHaveLength(1);
+});
+
+it('still sends DELETE /session and reports the real outcome when localStorage.setItem fails mid-session', async () => {
+  for (const outcome of ['204', '503', '401'] as const) {
+    cleanup();
+    let signedOut = false;
+    const calls = serve((route, init) => {
+      if (route === 'DELETE /session') {
+        expect(header(init, 'X-CSRF-Token') === admin.csrfToken).toBe(true);
+        if (outcome === '503') {
+          return unavailable();
+        }
+        if (outcome === '401') {
+          return unverified();
+        }
+        signedOut = true;
+        return ok();
+      }
+    });
+    page();
+    await screen.findByText(admin.actorId);
+    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new DOMException('QuotaExceededError');
+    });
+    click('Sign out');
+    await screen.findAllByText(
+      outcome === '204'
+        ? /Signed out\. Allow site storage/
+        : outcome === '401'
+          ? /There is no active session\. Allow site storage/
+          : /Could not confirm sign-out\..*Allow site storage/,
+    );
+    expect(calls.filter(({ route }) => route === 'DELETE /session')).toHaveLength(1);
+    expect(signedOut).toBe(outcome === '204');
+    expect(screen.queryByText(admin.actorId)).toBeNull();
+    vi.restoreAllMocks();
+  }
+});
+
+it('does not install a session or schedule expiry timers after disconnecting during readSession', async () => {
+  vi.useFakeTimers();
+  const pending = Promise.withResolvers<Response>();
+  const calls = serve((route) => (route === 'GET /session' ? pending.promise : undefined));
+  const client = new Client(null);
+  const disconnect = client.connect(status, vi.fn(), sessionMarker());
+  await vi.advanceTimersByTimeAsync(0);
+  expect(calls.map(({ route }) => route)).toEqual(['GET /session']);
+  const ending = { ...admin, expiresAt: new Date(serverStart + 900).toISOString() };
+  pending.resolve(snapshot(ending, new Date(serverStart)));
+  // Yield until GET /session's JSON body resolves, then disconnect during readSession's return hop.
+  await Promise.resolve();
+  await Promise.resolve();
+  disconnect();
+  await vi.advanceTimersByTimeAsync(5000);
+  expect(client.snapshot().kind).toBe('waiting');
+  expect(calls.map(({ route }) => route)).toEqual(['GET /session']);
 });

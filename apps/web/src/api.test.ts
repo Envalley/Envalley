@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import example from '../../../fixtures/status.json';
-import { check, getStatus } from './api.js';
+import { check, getStatus, signIn } from './api.js';
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -35,4 +35,23 @@ it.each([
 
 it('rejects an empty SpaceList payload per OpenAPI minItems 1', () => {
   expect(check.spaces({ items: [] })).toBe(false);
+});
+
+it('rejects a signIn SessionSnapshot whose storeId does not match the expected store', async () => {
+  vi.stubGlobal(
+    'fetch',
+    vi.fn().mockResolvedValue(
+      Response.json({
+        storeId: 'f'.repeat(32),
+        actorId: '2'.repeat(32),
+        login: 'north',
+        isAdmin: true,
+        csrfToken: 'a'.repeat(43),
+        expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+      }),
+    ),
+  );
+  await expect(signIn('north', 'example password', example.storeId)).rejects.toThrow(
+    'Unexpected Hub session',
+  );
 });
