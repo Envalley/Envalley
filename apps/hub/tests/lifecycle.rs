@@ -1111,7 +1111,7 @@ fn init_strips_inherited_setgid_bit_from_parent_directory() {
     assert!(spaced_init.wait().success());
     let spaced_out = spaced_init.stdout.iter().collect::<Vec<_>>().join("\n");
     assert!(spaced_out.contains("Run envalley-hub serve DIR to start the Hub."));
-    assert!(!spaced_out.contains("serve team data"));
+    assert!(!spaced_out.contains(&format!("serve {}", spaced.display())));
 
     // A FIFO in place of the parent directory must fail immediately without blocking.
     let pipe = root.path().join("pipe");

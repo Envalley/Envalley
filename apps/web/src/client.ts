@@ -548,13 +548,16 @@ export class Client {
       return { ok: false };
     }
     const switchedStore = session !== null && session.storeId !== this.connection.status.storeId;
-    if (!this.current(signal, (!session || switchedStore) && this.ownsMarker())) {
+    if (
+      !this.current(
+        signal,
+        (!session || switchedStore || !sameSession(session, this.session)) && this.ownsMarker(),
+      )
+    ) {
       return { ok: false };
     }
     if (switchedStore) {
-      const owns = this.ownsMarker();
-      this.resetContext();
-      if (owns && !this.invalidateMarker()) {
+      if (!this.clearStaleSession(session)) {
         return { ok: false };
       }
       if (this.view.kind !== 'waiting') {
@@ -636,18 +639,16 @@ export class Client {
         if (!this.rotate()) {
           return;
         }
+      } else if (this.staleSession && this.ownsMarker()) {
+        if (!this.invalidateMarker()) {
+          return;
+        }
       } else {
         try {
           localStorage.setItem(sessionKey, this.generation);
         } catch {
-          if (this.staleSession && this.ownsMarker()) {
-            if (!this.invalidateMarker()) {
-              return;
-            }
-          } else {
-            this.storageBlocked();
-            return;
-          }
+          this.storageBlocked();
+          return;
         }
       }
       if (!initial && (!(await this.checkStore(signal)) || !this.current(signal))) {
@@ -656,7 +657,7 @@ export class Client {
       const read = await this.readSession(signal);
       if (read.ok && this.current(signal)) {
         if (
-          (!read.session || (this.session !== null && !sameSession(read.session, this.session))) &&
+          (!read.session || !sameSession(read.session, this.session)) &&
           this.ownsMarker() &&
           !this.invalidateMarker()
         ) {
@@ -800,6 +801,21 @@ export class Client {
     }
   }
 
+  private clearStaleSession(next: hub.LiveSession | null, invalidate = true) {
+    const owns = this.ownsMarker();
+    if (next) {
+      this.resetContext();
+    } else {
+      this.session = null;
+      if (!invalidate) {
+        this.sessionGeneration = null;
+      } else {
+        this.staleSession = true;
+      }
+    }
+    return !invalidate || !owns || this.invalidateMarker();
+  }
+
   changeCookie(action: CookieChange) {
     const connection = this.connection;
     if (!connection || (action.kind !== 'logout' && !this.current(this.active.signal))) {
@@ -842,14 +858,7 @@ export class Client {
         const before = read.session;
         const replaced = !sameSession(before, expected);
         if (replaced) {
-          const owns = this.ownsMarker();
-          if (before) {
-            this.resetContext();
-          } else {
-            this.session = null;
-            this.staleSession = true;
-          }
-          if (owns && !this.invalidateMarker()) {
+          if (!this.clearStaleSession(before)) {
             return;
           }
           this.noteContext('changed');
@@ -883,10 +892,11 @@ export class Client {
             return false;
           }
           try {
+            const owns = this.ownsMarker();
             const next = crypto.randomUUID();
             localStorage.setItem(sessionKey, next);
             this.generation = next;
-            this.sessionGeneration = keepOwner && this.session !== null ? next : null;
+            this.sessionGeneration = keepOwner && owns && this.session !== null ? next : null;
             rotated = true;
             invalidated = true;
             return true;
@@ -1030,14 +1040,14 @@ export class Client {
         }
       } catch (error) {
         if (error instanceof hub.HubError && error.status < 500) {
+          const sessionStale = hub.stale(error) && action.kind !== 'login';
           if (
             action.kind === 'logout' &&
-            error.status === 401 &&
-            error.code === 'unauthenticated'
+            ((error.status === 401 && error.code === 'unauthenticated') ||
+              (sessionStale && this.ownsMarker()))
           ) {
             rotateLogout();
           }
-          const sessionStale = hub.stale(error) && action.kind !== 'login';
           const explained = sessionStale ? changed : explain(error, fallback);
           const state = storageFailed ? 'storage' : contextState();
           if (state === 'storage') {
@@ -1149,17 +1159,8 @@ export class Client {
       const after = read.session;
       const expectedAfter = issued ?? expected;
       const switchedSession = !sameSession(after, expectedAfter);
-      if (!after) {
-        this.session = null;
-        if (rotated) {
-          this.sessionGeneration = null;
-        } else {
-          this.staleSession = true;
-        }
-      } else if (switchedSession) {
-        const owns = this.ownsMarker();
-        this.resetContext();
-        if (owns && !this.invalidateMarker()) {
+      if (!after || switchedSession) {
+        if (!this.clearStaleSession(after, Boolean(after) || !rotated)) {
           return;
         }
       }
@@ -1528,14 +1529,7 @@ export class Client {
           }
           const user = read.session;
           if (!user || !sameSession(user, session)) {
-            const owns = this.ownsMarker();
-            if (user) {
-              this.resetContext();
-            } else {
-              this.session = null;
-              this.staleSession = true;
-            }
-            if (owns && !this.invalidateMarker()) {
+            if (!this.clearStaleSession(user)) {
               return;
             }
             this.noteContext('changed');
