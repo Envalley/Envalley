@@ -5406,8 +5406,12 @@ it.each([
   'recheck-null-marker-503-retry',
   'logout-problem-503-retry-restart',
   'logout-stale-marker-503-retry-colleague',
+  'dashboard-logout-403-503-retry-colleague',
+  'password-403-503-retry-colleague',
   'logout-403-forbidden-401-status-503',
   'logout-403-session-swap',
+  'logout-403-null-marker-restores-marker',
+  'failed-recheck-false-invalidates-sibling',
   'sibling-relogin-503-retry',
   'logout-403-then-401',
   'logout-401-external-marker-swap',
@@ -5435,7 +5439,8 @@ it.each([
     let tokenPostHeld = false;
     let statusUnavailable = false;
     let sessionUnavailable = false;
-    let failDelete: 'unavailable' | 'forbidden' | false = false;
+    let failDelete: 'unavailable' | 'forbidden' | 'stale' | false = false;
+    let failPassword = false;
     let deleteStarted = false;
     let holdNextSession = false;
     let sessionHeld = false;
@@ -5539,6 +5544,9 @@ it.each([
         if (failDelete === 'forbidden') {
           return Response.json({ error: 'forbidden' }, { status: 403 });
         }
+        if (failDelete === 'stale') {
+          return Response.json({ error: 'stale_session' }, { status: 403 });
+        }
         if (mode === 'logout-401-external-marker-swap') {
           return pendingDelete.promise;
         }
@@ -5548,6 +5556,15 @@ it.each([
             active = null;
             return Response.json({ error: 'stale_session' }, { status: 403 });
           }
+        }
+        active = null;
+        return ok();
+      }
+      if (route === 'PUT /me/password') {
+        if (failPassword) {
+          active = colleague;
+          statusUnavailable = true;
+          return Response.json({ error: 'stale_session' }, { status: 403 });
         }
         active = null;
         return ok();
@@ -5796,19 +5813,17 @@ it.each([
         });
         pendingTokenPost.resolve(unverified());
       } else if (mode === 'recheck-stale-getItem-warn-others') {
-        // Trigger failed(..., recheck = false) via notice=changed so staleSession && ownsMarker() stays set until Retry.
-        failAccountRead = 'unauthenticated';
-        localStorage.setItem(marker, 'sibling-sync-marker');
-        act(() => {
-          window.dispatchEvent(new StorageEvent('storage', { key: marker }));
-        });
-        await vi.waitFor(() =>
-          expect(safeView(second.snapshot())).toMatchObject({ kind: 'problem', retry: true }),
-        );
-        vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
-          throw new DOMException('Denied', 'SecurityError');
-        });
-        act(() => second.refresh());
+        // Succeed in failed()'s current() check, then fail getItem() inside recheck() so storageBlocked() must rely on staleSession && ownsMarker().
+        const currentMarker = localStorage.getItem(marker);
+        holdAccountRead = true;
+        act(() => second.navigate({ kind: 'account' }));
+        await vi.waitFor(() => expect(accountReadHeld).toBe(true));
+        vi.spyOn(Storage.prototype, 'getItem')
+          .mockImplementationOnce(() => currentMarker)
+          .mockImplementation(() => {
+            throw new DOMException('Denied', 'SecurityError');
+          });
+        pendingAccountRead.resolve(unverified());
       } else if (mode === 'readsession-switch-getItem-warn-others') {
         holdNextSession = true;
         act(() => second.refresh());
@@ -5953,9 +5968,62 @@ it.each([
       return;
     }
 
-    if (mode === 'logout-403-forbidden-401-status-503' || mode === 'logout-403-session-swap') {
+    if (
+      mode === 'dashboard-logout-403-503-retry-colleague' ||
+      mode === 'password-403-503-retry-colleague'
+    ) {
+      // Pre-rotated dashboard logout / password change hitting 403 stale_session + /status 503 must drop ownership of the new marker before Retry.
+      const first = page();
+      await screen.findByText(admin.actorId);
+      const second = open();
+      await vi.waitFor(() => expect(second.snapshot().kind).toBe('dashboard'));
+      const markerBefore = localStorage.getItem(marker);
+      if (mode === 'dashboard-logout-403-503-retry-colleague') {
+        active = colleague;
+        failDelete = 'stale';
+        statusUnavailable = true;
+        act(() => second.changeCookie({ kind: 'logout' }));
+      } else {
+        failPassword = true;
+        act(() =>
+          second.changeCookie({
+            kind: 'password',
+            currentPassword: password,
+            newPassword: password + '2',
+          }),
+        );
+      }
+      await vi.waitFor(() => expect(localStorage.getItem(marker)).not.toBe(markerBefore));
+      await vi.waitFor(() =>
+        expect(safeView(second.snapshot())).toMatchObject({ kind: 'problem', retry: true }),
+      );
+      const markerAfter403 = localStorage.getItem(marker);
+      statusUnavailable = false;
+      failDelete = false;
+      failPassword = false;
+      // Sibling first syncs to markerAfter403 under colleague and reveals a token.
+      act(() => {
+        window.dispatchEvent(new StorageEvent('storage', { key: marker }));
+      });
+      await screen.findByText(colleague.actorId);
+      input('Token name', token.name);
+      click('Create token');
+      await expectSecretVisible(secret);
+      const revealed = first.snapshot();
+      if (revealed.kind !== 'dashboard' || !revealed.secret) {
+        throw new Error('Expected revealed secret');
+      }
+      // second retries and joins colleague; it must NOT overwrite first's live markerAfter403.
+      act(() => second.refresh());
+      await vi.waitFor(() => expect(second.snapshot().kind).toBe('dashboard'));
+      expect(localStorage.getItem(marker)).toBe(markerAfter403);
+      await expect(first.copy(revealed.secret)).resolves.toBeUndefined();
+      expect(copy.mock.calls.length).toBe(1);
+      return;
+    }
+
+    if (mode === 'logout-403-forbidden-401-status-503') {
       const { first, second, revealed, markerBefore } = await openRevealedPair();
-      // Put second on problem view while still owning markerBefore.
       sessionUnavailable = true;
       act(() => second.navigate({ kind: 'account' }));
       await vi.waitFor(() =>
@@ -5963,22 +6031,106 @@ it.each([
       );
       sessionUnavailable = false;
       failDelete = 'forbidden';
-      if (mode === 'logout-403-forbidden-401-status-503') {
-        active = null;
-        statusUnavailable = true;
-      } else {
-        active = colleague;
-      }
+      active = null;
+      statusUnavailable = true;
       act(() => second.changeCookie({ kind: 'logout' }));
-      await vi.waitFor(() =>
-        expect(second.snapshot().kind).toBe(
-          mode === 'logout-403-forbidden-401-status-503' ? 'problem' : 'dashboard',
-        ),
-      );
+      await vi.waitFor(() => expect(second.snapshot().kind).toBe('problem'));
       expect(localStorage.getItem(marker)).not.toBe(markerBefore);
       await expect(first.copy(revealed)).rejects.toThrow('Access changed');
       expect(copy.mock.calls.length).toBe(0);
       expectSecretHidden(secret);
+      return;
+    }
+
+    if (mode === 'logout-403-session-swap') {
+      const { first, second, revealed, markerBefore } = await openRevealedPair();
+      // Put second on problem view while still owning markerBefore; 403 stale_session must rotate immediately before GET /status resolves.
+      sessionUnavailable = true;
+      act(() => second.navigate({ kind: 'account' }));
+      await vi.waitFor(() =>
+        expect(safeView(second.snapshot())).toMatchObject({ kind: 'problem', canSignOut: true }),
+      );
+      sessionUnavailable = false;
+      failDelete = 'stale';
+      active = colleague;
+      holdNextStatus = true;
+      act(() => second.changeCookie({ kind: 'logout' }));
+      await vi.waitFor(() => expect(statusHeld).toBe(true));
+      const markerDuringStatus = localStorage.getItem(marker);
+      expect(markerDuringStatus).not.toBe(markerBefore);
+      await expect(first.copy(revealed)).rejects.toThrow('Access changed');
+      expect(copy.mock.calls.length).toBe(0);
+      expectSecretHidden(secret);
+      pendingStatus.resolve(Response.json(currentStatus));
+      await vi.waitFor(() => {
+        const view = second.snapshot();
+        expect(view.kind).toBe('dashboard');
+        if (view.kind === 'dashboard') {
+          expect(view.session.actorId).toBe(colleague.actorId);
+        }
+      });
+      // Must not double-rotate after already rotating on 403 stale_session.
+      expect(localStorage.getItem(marker)).toBe(markerDuringStatus);
+      return;
+    }
+
+    if (mode === 'logout-403-null-marker-restores-marker') {
+      const second = page();
+      await screen.findByText(admin.actorId);
+      localStorage.removeItem(marker);
+      failDelete = 'forbidden';
+      act(() => second.changeCookie({ kind: 'logout' }));
+      await vi.waitFor(() => expect(localStorage.getItem(marker)).not.toBeNull());
+      await vi.waitFor(() => expect(second.snapshot().kind).toBe('dashboard'));
+      const restoredMarker = localStorage.getItem(marker);
+      const first = open();
+      await vi.waitFor(() => expect(first.snapshot().kind).toBe('dashboard'));
+      expect(localStorage.getItem(marker)).toBe(restoredMarker);
+      return;
+    }
+
+    if (mode === 'failed-recheck-false-invalidates-sibling') {
+      // Part A: failed(..., recheck = false) on confirmed 401 must immediately invalidate first's revealed secret before any Retry.
+      const second = open();
+      await vi.waitFor(() => expect(second.snapshot().kind).toBe('dashboard'));
+      active = colleague;
+      const colleagueMarker = 'colleague-sync-marker';
+      localStorage.setItem(marker, colleagueMarker);
+      const first = page();
+      await screen.findByText(colleague.actorId);
+      input('Token name', token.name);
+      click('Create token');
+      await expectSecretVisible(secret);
+      const revealed = first.snapshot();
+      if (revealed.kind !== 'dashboard' || !revealed.secret) {
+        throw new Error('Expected revealed secret');
+      }
+      failAccountRead = 'unauthenticated';
+      act(() => {
+        window.dispatchEvent(new StorageEvent('storage', { key: marker }));
+      });
+      await vi.waitFor(() =>
+        expect(safeView(second.snapshot())).toMatchObject({ kind: 'problem', retry: true }),
+      );
+      const markerAfterSecond = localStorage.getItem(marker);
+      expect(markerAfterSecond).not.toBe(colleagueMarker);
+      await expect(first.copy(revealed.secret)).rejects.toThrow('Access changed');
+      expect(copy.mock.calls.length).toBe(0);
+      expectSecretHidden(secret);
+      // Part B: first.copy() already triggered first's recheck under the flapping upstream (GET /session 200 + GET /spaces 401); two tabs must terminate finitely without ping-pong.
+      await vi.waitFor(() =>
+        expect(safeView(first.snapshot())).toMatchObject({ kind: 'problem', retry: true }),
+      );
+      const markerAfterFirst = localStorage.getItem(marker);
+      expect(markerAfterFirst).not.toBe(markerAfterSecond);
+      // Delivering first's rotation back to second must stop without rotating a second time.
+      act(() => {
+        window.dispatchEvent(new StorageEvent('storage', { key: marker }));
+      });
+      await vi.waitFor(() =>
+        expect(safeView(second.snapshot())).toMatchObject({ kind: 'problem', retry: true }),
+      );
+      expect(localStorage.getItem(marker)).toBe(markerAfterFirst);
       return;
     }
 

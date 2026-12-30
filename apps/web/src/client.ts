@@ -199,6 +199,7 @@ export class Client {
   private session: hub.LiveSession | hub.Session | null = null;
   private loginRunId: string | null = null;
   private staleSession = false;
+  private syncInvalidated = false;
   private selection: Selection = { kind: 'space' };
   // Only the evidence needed to reconcile a lost reply or carry a confirmed
   // result across a refresh. Never retain a form, secret or replay instruction.
@@ -323,6 +324,7 @@ export class Client {
     this.checkingExpiry = false;
     if (!retry) {
       this.resetContext();
+      this.syncInvalidated = false;
       this.contextNotice = null;
     } else if (this.pending) {
       message = this.recoveryMessage();
@@ -454,6 +456,7 @@ export class Client {
       window.clearTimeout(this.hideSecret);
       this.active.abort();
       this.resetContext();
+      this.syncInvalidated = false;
       this.contextNotice = null;
       this.blockedBy = null;
       this.connection = null;
@@ -462,6 +465,7 @@ export class Client {
   }
 
   openInvitation(token: string | null) {
+    this.syncInvalidated = false;
     if (
       this.pending?.kind === 'settled' &&
       (this.pending.notice === lostPasswordInvite || this.pending.notice === lostPasswordInviteOut)
@@ -481,7 +485,7 @@ export class Client {
     }
   }
 
-  private async locked(signal: AbortSignal, work: () => Promise<void>) {
+  private async locked(signal: AbortSignal, work: () => Promise<void> | void) {
     let entered = false;
     try {
       await navigator.locks.request(sessionKey, { signal }, async () => {
@@ -589,6 +593,7 @@ export class Client {
   }
 
   refresh() {
+    this.syncInvalidated = false;
     this.recheck();
   }
 
@@ -703,6 +708,7 @@ export class Client {
     this.sessionGeneration = session ? this.generation : null;
     this.staleSession = false;
     if (!session) {
+      this.syncInvalidated = false;
       if (this.pending?.kind === 'uncertain' && this.pending.what === 'logout') {
         this.pending = null;
         notice ??= success('There is no active session.');
@@ -829,6 +835,7 @@ export class Client {
     const beforeGeneration = this.generation;
     const verifiedSession = this.view.kind === 'dashboard';
     const signal = this.begin();
+    this.syncInvalidated = false;
     this.invitation = null;
     this.pending = null;
     this.contextNotice = null;
@@ -1084,6 +1091,9 @@ export class Client {
           if (state === 'same') {
             if (sessionStale) {
               this.staleSession = true;
+              if (rotated) {
+                this.sessionGeneration = null;
+              }
             }
             if (
               action.kind !== 'login' &&
@@ -1160,7 +1170,7 @@ export class Client {
       const expectedAfter = issued ?? expected;
       const switchedSession = !sameSession(after, expectedAfter);
       if (!after || switchedSession) {
-        if (!this.clearStaleSession(after, Boolean(after) || !rotated)) {
+        if (!this.clearStaleSession(after, !rotated)) {
           return;
         }
       }
@@ -1181,6 +1191,9 @@ export class Client {
         }
         this.pending = null;
         notice = success('There is no active session.');
+      }
+      if (this.generation === null && !this.rotate()) {
+        return;
       }
       this.install(after, notice, action.kind === 'login' ? action.login : '');
     };
@@ -1390,6 +1403,19 @@ export class Client {
       this.staleSession = true;
       if (recheck) {
         this.recheck({ notice: changed });
+      } else if (owns && !this.syncInvalidated) {
+        this.syncInvalidated = true;
+        const lockSignal = this.begin();
+        this.locked(lockSignal, () => {
+          if (this.staleSession && this.ownsMarker() && !this.invalidateMarker()) {
+            return;
+          }
+          this.problem(unavailable);
+        }).catch((lockError: unknown) => {
+          if (this.current(lockSignal)) {
+            this.problem(explain(lockError, unavailable).text);
+          }
+        });
       } else {
         this.problem(unavailable);
       }
@@ -1419,6 +1445,7 @@ export class Client {
     this.session = session;
     this.sessionGeneration = this.generation;
     this.staleSession = false;
+    this.syncInvalidated = false;
     if (secret) {
       this.pending = null;
     }

@@ -102,7 +102,8 @@ pub(super) fn consistent(db: &Connection, record: &Record, wal_header: bool) -> 
          SELECT 1 FROM invitations i JOIN spaces s ON s.id = i.space_id
           WHERE octet_length(i.id) != 32
              OR s.kind != 'shared'
-             OR i.issuer_id != (SELECT admin_actor_id FROM hub_metadata)",
+             OR i.issuer_id != (SELECT admin_actor_id FROM hub_metadata)
+             OR (i.outcome IS NULL AND EXISTS (SELECT 1 FROM accounts a WHERE a.login = i.login))",
     )?;
     ensure!(!invalid.exists([])?, "Inconsistent access records");
     let mut names = db.prepare(

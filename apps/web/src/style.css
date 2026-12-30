@@ -167,7 +167,7 @@ dd {
 .secret {
   padding: var(--space-12);
   background: var(--bg-surface);
-  border-radius: var(--radius-s);
+  border-radius: var(--surface-s-radius);
 }
 
 footer {

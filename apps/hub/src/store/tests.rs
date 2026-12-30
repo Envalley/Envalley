@@ -845,3 +845,33 @@ fn inspect_shows_only_fixed_labels_ids_and_the_latest_hundred_events() {
         assert!(line.contains(id));
     }
 }
+
+#[test]
+fn pending_invitation_for_existing_account_is_rejected_without_mutation() {
+    let root = tempdir().unwrap();
+    let dir = root.path().join("store");
+    Store::init(&dir, "admin", ORIGINAL).unwrap();
+    {
+        let db = Connection::open(dir.join(DATABASE)).unwrap();
+        let team = security::id();
+        let invitation = security::id();
+        let now = security::now();
+        db.execute(
+            "INSERT INTO spaces(id, kind, name, owner_id, revision) VALUES (?1, 'shared', 'Team', NULL, 1)",
+            params![team],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO invitations(id, space_id, login, issuer_id, digest, created_at, expires_at, outcome)
+             SELECT ?1, ?2, login, actor_id, randomblob(32), ?3, ?4, NULL FROM accounts",
+            params![invitation, team, now, now + 86_400],
+        )
+        .unwrap();
+    }
+    let before = fs::read(dir.join(DATABASE)).unwrap();
+    let (consistent, text) = Store::inspect(&dir).unwrap();
+    assert!(!consistent);
+    assert!(text.contains("inspection only: Inconsistent access records"));
+    assert!(Store::open(&dir).is_err());
+    assert!(fs::read(dir.join(DATABASE)).unwrap() == before);
+}
