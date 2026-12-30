@@ -4,53 +4,195 @@ body {
 
 main {
   display: grid;
-  place-items: center;
+  grid-template: 1fr auto / minmax(0, 68rem);
+  justify-content: center;
   min-block-size: 100svh;
-  box-sizing: border-box;
-  padding: var(--space-16);
+  padding-inline: clamp(16px, 4vw, 48px);
   background: var(--bg-canvas);
   color: var(--fg-primary);
   font-family: var(--font-family-base);
-}
-
-.panel {
-  inline-size: min(100%, 28rem);
-  min-inline-size: 0;
+  font-size: var(--text-size-body-s);
+  overflow-wrap: anywhere;
 }
 
 .wordmark,
 .heading,
-.connection {
+.actions,
+.inline-form,
+.connection,
+footer,
+.facts,
+.entries li {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
+  gap: var(--space-12);
+}
+.wordmark,
+.connection,
+.actions {
   gap: var(--space-8);
 }
-
-.wordmark {
-  justify-content: center;
-  margin-block-end: var(--space-24);
-}
-
 .wordmark svg {
   color: var(--accent-solid);
 }
-
-.heading {
-  flex-wrap: wrap;
+.heading,
+.entries li {
   justify-content: space-between;
 }
 
-dl {
+.entry-area {
   display: grid;
+  place-content: center;
+  justify-items: center;
+  grid-template-columns: minmax(0, 27rem);
+  padding-block: var(--space-32);
   gap: var(--space-24);
-  margin: var(--space-8) 0 0;
+}
+.entry {
+  inline-size: 100%;
 }
 
+.stack {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-16);
+  min-inline-size: 0;
+  padding: 0;
+  margin: 0;
+  border: 0;
+}
+
+.inline-form {
+  align-items: end;
+}
+.inline-form > :first-child {
+  flex: 1 1 14rem;
+}
+.content form.stack > button {
+  align-self: start;
+}
+
+header {
+  padding-block: var(--space-24);
+  border-block-end: 1px solid var(--border-subtle);
+}
+.workspace {
+  display: grid;
+  grid-template-columns: minmax(10rem, 1fr) minmax(0, 3.2fr);
+  gap: var(--space-32);
+  padding-block: var(--space-32);
+}
+.space-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+.space-list + .space-list {
+  margin-block-start: var(--space-16);
+  border-block-start: 1px solid var(--border-default);
+  padding-block-start: var(--space-16);
+}
+
+.space-list button {
+  justify-content: start;
+  text-align: start;
+}
+
+nav button[aria-current='true'] {
+  background: var(--accent-soft-bg);
+  color: var(--accent-soft-fg);
+}
+
+.space-icon {
+  display: inline-block;
+  inline-size: 0.8rem;
+  block-size: 0.8rem;
+  margin-inline-end: var(--space-8);
+  vertical-align: middle;
+  border-radius: var(--radius-xs);
+  border: 2px solid currentColor;
+}
+
+.space-icon.personal {
+  border-radius: 50%;
+  border-width: 4px;
+}
+
+.entries {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-12);
+  padding: 0;
+  margin: 0;
+}
+.entries:empty {
+  display: none;
+}
+.entries li {
+  border-block-start: 1px solid var(--border-subtle);
+  padding-block-start: var(--space-12);
+}
+.item {
+  flex: 1 1 10rem;
+  min-inline-size: 0;
+  font-weight: 600;
+}
+.item > * + * {
+  margin-block-start: var(--space-4);
+}
+
+code,
 dd {
-  margin: var(--space-4) 0 0;
-  overflow-wrap: anywhere;
+  display: block;
+  margin: 0;
   font-family: var(--font-family-mono);
-  font-size: var(--text-size-body-s);
+  font-size: var(--text-size-body-xs);
+  font-weight: 400;
   line-height: 1.5;
   user-select: all;
+}
+.secret {
+  padding: var(--space-12);
+  background: var(--bg-surface);
+  border-radius: var(--radius-s);
+}
+
+footer {
+  justify-content: center;
+  gap: var(--space-24);
+  padding-block: var(--space-16);
+  border-block-start: 1px solid var(--border-subtle);
+}
+.facts {
+  margin: 0;
+  gap: var(--space-8) var(--space-24);
+  color: var(--fg-muted);
+}
+dt {
+  font-size: var(--text-size-caption-l);
+  margin-block-end: var(--space-2);
+}
+
+@media (max-width: 50rem) {
+  .workspace {
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--space-24);
+    padding-block: var(--space-16);
+  }
+  .space-list {
+    align-items: center;
+    flex-flow: row wrap;
+  }
+  .space-list + .space-list {
+    margin-block-start: var(--space-8);
+    padding-block-start: var(--space-8);
+  }
+  footer {
+    flex-direction: column;
+    gap: var(--space-12);
+  }
+  footer .facts {
+    justify-content: center;
+  }
 }

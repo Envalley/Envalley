@@ -27,6 +27,8 @@ export default defineConfig({
     port: 5173,
     strictPort: true,
     cors: false,
-    ...(env.DEVKIT_API_TARGET ? { proxy: { '/api': env.DEVKIT_API_TARGET } } : {}),
+    ...(env.DEVKIT_API_TARGET
+      ? { proxy: { '/api': { target: env.DEVKIT_API_TARGET, changeOrigin: false, ws: false } } }
+      : {}),
   },
 });

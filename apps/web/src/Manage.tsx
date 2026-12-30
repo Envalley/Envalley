@@ -1,0 +1,153 @@
+import { field } from './fields.js';
+import { Button, Text } from '@docouno/unica';
+import type { Access, Team } from './api.js';
+import type { Client } from './client.js';
+import { Create, Item, Section, When } from './Controls.js';
+import { LoginField } from './SignIn.js';
+import type { Pane } from './access.js';
+
+function TeamAccess({ client, team, access }: { client: Client; team: Team; access: Access }) {
+  return (
+    <>
+      <Section
+        title="Members"
+        detail={
+          <>
+            Everyone in <bdi>{team.name}</bdi> can use its shared resources. Removing someone also
+            revokes their tokens for this space.
+          </>
+        }
+      >
+        <form
+          className="inline-form"
+          method="post"
+          onSubmit={(event) => {
+            event.preventDefault();
+            const login = field(new FormData(event.currentTarget), 'login');
+            const button = event.nativeEvent.submitter;
+            client.change({
+              kind:
+                button instanceof HTMLButtonElement && button.name === 'invite'
+                  ? 'invitation'
+                  : 'member',
+              login,
+            });
+            event.currentTarget.reset();
+          }}
+        >
+          <LoginField member />
+          <div className="actions">
+            <Button type="submit">Add existing</Button>
+            <Button type="submit" variant="secondary" name="invite">
+              Invite new
+            </Button>
+          </div>
+        </form>
+        {access.members.length === 0 && (
+          <Text color="muted" size="body-s">
+            No one has joined this space yet.
+          </Text>
+        )}
+        <ul className="entries">
+          {access.members.map(({ membershipId, login }) => (
+            <Item
+              key={membershipId}
+              action="Remove"
+              label={'Remove ' + login + ' from ' + team.name}
+              onClick={() =>
+                client.change({ kind: 'remove', resource: 'members', id: membershipId })
+              }
+            >
+              <bdi>{login}</bdi>
+            </Item>
+          ))}
+        </ul>
+      </Section>
+      {access.invitations.length > 0 && (
+        <Section
+          title="Pending invitations"
+          detail="Each link works once for 24 hours. Cancel a lost link before inviting that person again."
+        >
+          <ul className="entries">
+            {access.invitations.map(({ id, login, expiresAt }) => (
+              <Item
+                key={id}
+                action="Cancel"
+                label={'Cancel invitation for ' + login}
+                onClick={() => client.change({ kind: 'remove', resource: 'invitations', id })}
+              >
+                <bdi>{login}</bdi>
+                <Text color="muted" size="body-s">
+                  Expires <When at={expiresAt} />
+                </Text>
+              </Item>
+            ))}
+          </ul>
+        </Section>
+      )}
+      <Section
+        title="Automation"
+        detail={
+          <>
+            Give a service its own API identity in <bdi>{team.name}</bdi>. Its access continues if
+            you leave.
+          </>
+        }
+      >
+        <Create client={client} kind="automation" label="Automation" />
+        <ul className="entries">
+          {access.automations.map(({ actorId, name, createdAt }) => (
+            <Item
+              key={actorId}
+              action="Revoke"
+              label={'Revoke automation ' + name + ' in ' + team.name}
+              onClick={() =>
+                client.change({ kind: 'remove', resource: 'automations', id: actorId })
+              }
+            >
+              <bdi>{name}</bdi>
+              <Text color="muted" size="body-s">
+                Created <When at={createdAt} />
+              </Text>
+              <code>{actorId}</code>
+            </Item>
+          ))}
+        </ul>
+      </Section>
+    </>
+  );
+}
+
+export function Manage({
+  client,
+  pane,
+}: {
+  client: Client;
+  pane: Extract<Pane, { kind: 'manage' }>;
+}) {
+  return (
+    <>
+      <Section title="Shared spaces" detail="You can manage these spaces even without membership.">
+        <Create client={client} kind="team" label="Space" />
+        {pane.teams.length > 0 && (
+          <nav aria-label="Shared spaces" className="actions">
+            {pane.teams.map(({ id, name }) => (
+              <Button
+                key={id}
+                variant="secondary"
+                size="s"
+                aria-current={id === pane.selected?.team.id}
+                onClick={() => client.navigate({ kind: 'manage', id })}
+              >
+                <bdi>{name}</bdi>
+              </Button>
+            ))}
+          </nav>
+        )}
+      </Section>
+      {pane.selected && (
+        <TeamAccess key={pane.selected.team.id} client={client} {...pane.selected} />
+      )}
+    </>
+  );
+}

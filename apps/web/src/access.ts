@@ -1,0 +1,225 @@
+import {
+  check,
+  HubError,
+  type Account,
+  type Access,
+  type Space,
+  type SshKey,
+  type Team,
+  type Token,
+} from './api.js';
+
+export type Selection =
+  { kind: 'space'; id?: string } | { kind: 'account' } | { kind: 'manage'; id?: string };
+
+export type Pane =
+  | { kind: 'space'; space: Space; tokens: Token[] }
+  | { kind: 'account'; keys: SshKey[]; tokens: Token[] }
+  | { kind: 'manage'; teams: Team[]; selected: { team: Team; access: Access } | null }
+  | { kind: 'loading' }
+  | { kind: 'missing' };
+
+export interface Workspace {
+  spaces: Space[];
+  pane: Pane;
+}
+
+type Removal = {
+  kind: 'remove';
+  resource: 'tokens' | 'ssh-keys' | 'members' | 'invitations' | 'automations';
+  id: string;
+};
+
+export type Action =
+  | { kind: 'team'; name: string }
+  | { kind: 'token'; name: string }
+  | { kind: 'automation'; name: string }
+  | { kind: 'member'; login: string }
+  | { kind: 'invitation'; login: string }
+  | { kind: 'key'; publicKey: string }
+  | Removal;
+
+export interface Disclosure {
+  title: string;
+  value: string;
+  expiresAt?: string;
+}
+
+export type Outcome =
+  | { kind: 'select'; id: string }
+  | { kind: 'issued'; reveal: (pane: Pane) => Disclosure | null }
+  | { kind: 'done' };
+
+export async function load(api: Account, selection: Selection): Promise<Workspace> {
+  const { items: spaces } = await api.read('/spaces', check.spaces);
+  switch (selection.kind) {
+    case 'account': {
+      const [keys, tokens] = await Promise.all([
+        api.read('/me/ssh-keys', check.keys),
+        api.read('/me/tokens', check.tokens),
+      ]);
+      return { spaces, pane: { kind: 'account', keys: keys.items, tokens: tokens.items } };
+    }
+    case 'manage': {
+      const { items: teams } = await api.read('/admin/spaces', check.teams);
+      const team = selection.id ? teams.find((item) => item.id === selection.id) : teams[0];
+      const selected = team
+        ? { team, access: await api.read('/admin/spaces/' + team.id + '/access', check.access) }
+        : null;
+      return { spaces, pane: { kind: 'manage', teams, selected } };
+    }
+    case 'space': {
+      const id = selection.id ?? spaces.find((item) => item.kind === 'personal')?.id;
+      if (!id || !spaces.some((item) => item.id === id)) {
+        return { spaces, pane: { kind: 'missing' } };
+      }
+      try {
+        const space = await api.read('/spaces/' + id, check.space);
+        if (space.id !== id) {
+          throw new Error('Unexpected space');
+        }
+        const { items } = await api.read('/me/tokens', check.tokens);
+        return {
+          spaces,
+          pane: { kind: 'space', space, tokens: items.filter((token) => token.spaceId === id) },
+        };
+      } catch (error) {
+        if (error instanceof HubError && error.status === 404) {
+          return {
+            spaces: (await api.read('/spaces', check.spaces)).items,
+            pane: { kind: 'missing' },
+          };
+        }
+        throw error;
+      }
+    }
+  }
+}
+
+function selectedTeam(pane: Pane) {
+  if (pane.kind !== 'manage' || !pane.selected) {
+    throw new Error('Choose a shared space');
+  }
+  return pane.selected;
+}
+
+function removalPath(pane: Pane, { resource, id }: Removal) {
+  const root =
+    resource === 'tokens' || resource === 'ssh-keys'
+      ? '/me'
+      : '/admin/spaces/' + selectedTeam(pane).team.id;
+  return root + '/' + resource + '/' + id;
+}
+
+// A lost response can establish only whether this exact grant is still listed.
+export function isActive(pane: Pane, { resource, id }: Removal) {
+  switch (resource) {
+    case 'tokens':
+      return (
+        (pane.kind === 'account' || pane.kind === 'space') &&
+        pane.tokens.some((item) => item.id === id)
+      );
+    case 'ssh-keys':
+      return pane.kind === 'account' && pane.keys.some((item) => item.id === id);
+    case 'members':
+      return selectedTeam(pane).access.members.some((item) => item.membershipId === id);
+    case 'invitations':
+      return selectedTeam(pane).access.invitations.some((item) => item.id === id);
+    case 'automations':
+      return selectedTeam(pane).access.automations.some((item) => item.actorId === id);
+  }
+}
+
+export async function perform(api: Account, pane: Pane, action: Action): Promise<Outcome> {
+  switch (action.kind) {
+    case 'remove':
+      await api.revoke(removalPath(pane, action));
+      return { kind: 'done' };
+    case 'team': {
+      const team = await api.create('/admin/spaces', { name: action.name }, check.team);
+      return { kind: 'select', id: team.id };
+    }
+    case 'key':
+      await api.create('/me/ssh-keys', { publicKey: action.publicKey }, check.key);
+      return { kind: 'done' };
+    case 'token': {
+      if (pane.kind !== 'space') {
+        throw new Error('Choose a space');
+      }
+      const { id: spaceId, membershipId } = pane.space;
+      const issued = await api.create(
+        '/me/tokens',
+        { name: action.name, spaceId, membershipId },
+        check.issuedToken,
+      );
+      return {
+        kind: 'issued',
+        reveal: (current) =>
+          current.kind === 'space' &&
+          current.space.id === spaceId &&
+          current.space.membershipId === membershipId &&
+          issued.spaceId === spaceId &&
+          current.tokens.some((item) => item.id === issued.id && item.spaceId === spaceId)
+            ? { title: 'API token for ' + issued.name, value: issued.token }
+            : null,
+      };
+    }
+    case 'member':
+    case 'invitation':
+    case 'automation': {
+      const {
+        team,
+        access: { revision },
+      } = selectedTeam(pane);
+      const root = '/admin/spaces/' + team.id;
+      if (action.kind === 'member') {
+        await api.create(root + '/members', { login: action.login, revision }, check.member);
+        return { kind: 'done' };
+      }
+      if (action.kind === 'invitation') {
+        const issued = await api.create(
+          root + '/invitations',
+          { login: action.login, revision },
+          check.issuedInvitation,
+        );
+        return {
+          kind: 'issued',
+          reveal: (current) => {
+            const { team: selected, access } = selectedTeam(current);
+            const match = access.invitations.find((item) => item.id === issued.id);
+            return selected.id === team.id &&
+              match?.login === issued.login &&
+              match.expiresAt === issued.expiresAt
+              ? {
+                  title: 'Invitation for ' + issued.login,
+                  value: issued.inviteUrl,
+                  expiresAt: issued.expiresAt,
+                }
+              : null;
+          },
+        };
+      }
+      const issued = await api.create(
+        root + '/automations',
+        { name: action.name, revision },
+        check.issuedAutomation,
+      );
+      return {
+        kind: 'issued',
+        reveal: (current) => {
+          const { team: selected, access } = selectedTeam(current);
+          return selected.id === team.id &&
+            issued.spaceId === team.id &&
+            access.automations.some(
+              (item) =>
+                item.id === issued.id &&
+                item.actorId === issued.actorId &&
+                item.spaceId === team.id,
+            )
+            ? { title: 'Automation token for ' + issued.name, value: issued.token }
+            : null;
+        },
+      };
+    }
+  }
+}

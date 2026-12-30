@@ -1,0 +1,261 @@
+import { field } from './fields.js';
+import { useLayoutEffect, useRef } from 'react';
+import {
+  Badge,
+  Button,
+  Card,
+  CardBody,
+  CardHeader,
+  CardTitle,
+  CopyButton,
+  FormField,
+  Text,
+  Textarea,
+  Title,
+} from '@docouno/unica';
+import type { Space, SshKey, Token } from './api.js';
+import type { Client, Dashboard } from './client.js';
+import { Create, Item, Section, When } from './Controls.js';
+import { Manage } from './Manage.js';
+import { Message, PasswordForm } from './SignIn.js';
+import type { Disclosure, Pane } from './access.js';
+
+function Reveal({ client, secret }: { client: Client; secret: Disclosure }) {
+  const title = useRef<HTMLHeadingElement>(null);
+  useLayoutEffect(() => title.current?.focus(), []);
+  return (
+    <Card status="warning">
+      <CardHeader>
+        <CardTitle ref={title} tabIndex={-1} as="h2">
+          {secret.title}
+        </CardTitle>
+        <Text size="body-s">
+          {secret.expiresAt ? (
+            <>
+              Share this link privately. Anyone with it can create this account before{' '}
+              <When at={secret.expiresAt} />.
+              {location.protocol !== 'https:' &&
+                ' A localhost link works only on this machine. Use a reachable HTTPS address for another device.'}
+            </>
+          ) : (
+            'Save this token now. You will not be able to see it again.'
+          )}
+        </Text>
+      </CardHeader>
+      <CardBody>
+        <code className="secret">{secret.value}</code>
+        <div className="actions">
+          <CopyButton text={secret.value} label="Copy" writeText={() => client.copy(secret)} />
+          <Button variant="ghost" onClick={() => client.dismiss()}>
+            Dismiss
+          </Button>
+        </div>
+      </CardBody>
+    </Card>
+  );
+}
+
+function Tokens({ client, spaces, tokens }: { client: Client; spaces: Space[]; tokens: Token[] }) {
+  if (!tokens.length) {
+    return (
+      <Text color="muted" size="body-s">
+        No active API tokens.
+      </Text>
+    );
+  }
+  const names = new Map(spaces.map((item) => [item.id, item.name]));
+  return (
+    <ul className="entries">
+      {tokens.map(({ id, spaceId, name, createdAt }) => {
+        const space = names.get(spaceId) ?? spaceId;
+        return (
+          <Item
+            key={id}
+            action="Revoke"
+            label={'Revoke token ' + name + ' in ' + space}
+            onClick={() => client.change({ kind: 'remove', resource: 'tokens', id })}
+          >
+            <bdi>{name}</bdi>
+            <Text size="body-s" color="muted">
+              <bdi>{space}</bdi> · Created <When at={createdAt} />
+            </Text>
+          </Item>
+        );
+      })}
+    </ul>
+  );
+}
+
+function Keys({ client, keys }: { client: Client; keys: SshKey[] }) {
+  return (
+    <Section
+      title="SSH keys"
+      detail="Paste one OpenSSH Ed25519 public key. Keep your private key on your device."
+    >
+      <form
+        className="stack"
+        method="post"
+        onSubmit={(event) => {
+          event.preventDefault();
+          const value = field(new FormData(event.currentTarget), 'key');
+          client.change({ kind: 'key', publicKey: value.trim() });
+          event.currentTarget.reset();
+        }}
+      >
+        <FormField label="SSH public key">
+          <Textarea
+            required
+            name="key"
+            rows={2}
+            placeholder="ssh-ed25519 …"
+            spellCheck={false}
+            autoComplete="off"
+          />
+        </FormField>
+        <Button type="submit">Add key</Button>
+      </form>
+      <ul className="entries">
+        {keys.map(({ id, fingerprint, createdAt }) => (
+          <Item
+            key={id}
+            action="Remove"
+            label={'Remove key ' + fingerprint}
+            onClick={() => client.change({ kind: 'remove', resource: 'ssh-keys', id })}
+          >
+            <code>{fingerprint}</code>
+            <Text size="body-s" color="muted">
+              Added <When at={createdAt} />
+            </Text>
+          </Item>
+        ))}
+      </ul>
+    </Section>
+  );
+}
+
+function paneTitle(pane: Pane) {
+  switch (pane.kind) {
+    case 'space':
+      return pane.space.name;
+    case 'manage':
+      return 'Manage spaces';
+    case 'account':
+      return 'Account';
+    case 'loading':
+      return 'Loading…';
+    case 'missing':
+      return 'Choose a space';
+  }
+}
+
+export function Workspace({ client, view }: { client: Client; view: Dashboard }) {
+  const { session, spaces, pane, secret, busy } = view;
+  return (
+    <div className="workspace">
+      <aside>
+        <nav className="space-list" aria-label="Your spaces">
+          <Text weight="medium" color="muted" size="body-s">
+            Your spaces
+          </Text>
+          {spaces.map(({ id, name, kind }) => (
+            <Button
+              key={id}
+              tone="neutral"
+              variant="ghost"
+              aria-current={pane.kind === 'space' && pane.space.id === id}
+              onClick={() => client.navigate({ kind: 'space', id })}
+            >
+              <span className={'space-icon ' + kind} aria-hidden="true" />
+              <bdi>{name}</bdi>
+            </Button>
+          ))}
+        </nav>
+        <nav className="space-list" aria-label="Settings">
+          <Button
+            tone="neutral"
+            variant="ghost"
+            aria-current={pane.kind === 'account'}
+            onClick={() => client.navigate({ kind: 'account' })}
+          >
+            Account
+          </Button>
+          {session.isAdmin && (
+            <Button
+              tone="neutral"
+              variant="ghost"
+              aria-current={pane.kind === 'manage'}
+              onClick={() => client.navigate({ kind: 'manage' })}
+            >
+              Manage spaces
+            </Button>
+          )}
+        </nav>
+      </aside>
+      <div className="stack content">
+        <div className="heading">
+          <div className="actions">
+            <Title as="h1" size="heading-l">
+              <bdi>{paneTitle(pane)}</bdi>
+            </Title>
+            {pane.kind === 'space' && (
+              <Badge>{pane.space.kind === 'personal' ? 'Private' : 'Shared'}</Badge>
+            )}
+          </div>
+          <Button variant="secondary" size="s" disabled={busy} onClick={() => client.refresh()}>
+            Refresh
+          </Button>
+        </div>
+        <Message notice={view.notice} />
+        {secret && <Reveal client={client} secret={secret} />}
+        <fieldset className="stack" disabled={busy} aria-busy={busy}>
+          {pane.kind === 'missing' && (
+            <Text>You no longer have access to that space. Select another one.</Text>
+          )}
+          {pane.kind === 'space' && (
+            <>
+              <dl className="facts">
+                <div>
+                  <dt>Space ID</dt>
+                  <dd>{pane.space.id}</dd>
+                </div>
+                <div>
+                  <dt>Actor ID</dt>
+                  <dd>{session.actorId}</dd>
+                </div>
+              </dl>
+              <Section
+                title="Personal API tokens"
+                detail={
+                  <>
+                    Use the API as <bdi>{session.login}</bdi> in <bdi>{pane.space.name}</bdi> only.
+                  </>
+                }
+              >
+                <Create client={client} kind="token" label="Token" />
+                <Tokens client={client} spaces={spaces} tokens={pane.tokens} />
+              </Section>
+            </>
+          )}
+          {pane.kind === 'account' && (
+            <>
+              <Section
+                title="Personal API tokens"
+                detail="Choose a space to create a token for it."
+              >
+                <Tokens client={client} spaces={spaces} tokens={pane.tokens} />
+              </Section>
+              <Keys client={client} keys={pane.keys} />
+              <Section
+                title="Password"
+                detail="Changing your password signs you out on all devices."
+              >
+                <PasswordForm client={client} login={session.login} />
+              </Section>
+            </>
+          )}
+          {pane.kind === 'manage' && <Manage client={client} pane={pane} />}
+        </fieldset>
+      </div>
+    </div>
+  );
+}

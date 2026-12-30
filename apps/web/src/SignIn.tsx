@@ -1,0 +1,177 @@
+import { field } from './fields.js';
+import { useState } from 'react';
+import {
+  Alert,
+  AlertTitle,
+  Button,
+  Card,
+  CardBody,
+  CardHeader,
+  CardMedia,
+  CardSection,
+  CardTitle,
+  FormField,
+  Input,
+  Text,
+} from '@docouno/unica';
+import type { Client, Notice } from './client.js';
+
+export function Message({ notice }: { notice: Notice | null }) {
+  return (
+    notice && (
+      <Alert status={notice.tone} role={notice.tone === 'success' ? 'status' : 'alert'}>
+        <AlertTitle>{notice.text}</AlertTitle>
+      </Alert>
+    )
+  );
+}
+
+export function LoginField({ member = false, initial = '' }) {
+  return (
+    <FormField label={member ? 'Member login' : 'Login'}>
+      <Input
+        name="login"
+        required
+        autoComplete={member ? 'off' : 'username'}
+        defaultValue={initial}
+        autoCapitalize="none"
+        spellCheck={false}
+        maxLength={64}
+        pattern="[A-Za-z0-9][A-Za-z0-9._\-]{0,63}"
+        title="Start with a letter or digit. Use letters, digits, periods, underscores and hyphens."
+      />
+    </FormField>
+  );
+}
+
+export function PasswordForm({ client, login }: { client: Client; login?: string }) {
+  const [error, setError] = useState('');
+  return (
+    <form
+      method="post"
+      className="stack"
+      onSubmit={(event) => {
+        event.preventDefault();
+        const data = new FormData(event.currentTarget);
+        const password = field(data, 'password').normalize('NFC');
+        const length = [...password].length;
+        if (password !== field(data, 'confirm').normalize('NFC')) {
+          setError('The passwords do not match.');
+        } else if (
+          length < 15 ||
+          length > 256 ||
+          new Set(password).size === 1 ||
+          password.toLowerCase() === login
+        ) {
+          setError('Use 15–256 characters. Avoid your login and repeated copies of one character.');
+        } else if (login) {
+          client.changeCookie({
+            kind: 'password',
+            currentPassword: field(data, 'current'),
+            newPassword: password,
+          });
+        } else {
+          client.accept(password);
+        }
+      }}
+    >
+      {login && (
+        <>
+          <input type="hidden" name="login" autoComplete="username" value={login} />
+          <FormField label="Current password">
+            <Input required type="password" name="current" autoComplete="current-password" />
+          </FormField>
+        </>
+      )}
+      <FormField label="New password" description="Use 15–256 characters. Spaces are allowed.">
+        <Input required type="password" name="password" autoComplete="new-password" />
+      </FormField>
+      <FormField label="Confirm new password">
+        <Input required type="password" name="confirm" autoComplete="new-password" />
+      </FormField>
+      {error && <Message notice={{ tone: 'danger', text: error }} />}
+      <Button type="submit" width={login ? 'auto' : 'full'}>
+        {login ? 'Change password' : 'Accept invitation'}
+      </Button>
+    </form>
+  );
+}
+
+function Valley() {
+  return (
+    <svg aria-hidden="true" viewBox="0 0 448 104">
+      <path fill="#f3f5ff" d="M0 0h448v104H0z" />
+      <circle cx="288" cy="50" r="26" fill="#ffb88d" />
+      <path fill="#d9dffd" d="M0 0c93 0 138 88 232 69C314 53 375 1 448 8v96H0z" />
+      <path fill="#a5aef1" d="M0 14c115 4 136 89 254 62 81-19 99-59 194-54v82H0z" />
+      <path fill="#7478da" d="M0 56c115-28 173 81 321 14 49-22 87-33 127-31v65H0z" />
+      <path fill="#4939c3" d="M0 63c105-9 162 44 259 32 76-10 110-33 189-30v39H0z" />
+      <path fill="#322684" d="M0 77c129-5 172 60 333 20 53-13 81-11 115-9v16H0z" />
+    </svg>
+  );
+}
+
+export function SignIn({
+  client,
+  login,
+  invited,
+  notice,
+}: {
+  client: Client;
+  login: string;
+  invited: boolean;
+  notice: Notice | null;
+}) {
+  return (
+    <Card className="entry" size="l">
+      <CardSection placement="flush">
+        <CardMedia aspectRatio="448 / 104">
+          <Valley />
+        </CardMedia>
+      </CardSection>
+      <CardHeader>
+        <CardTitle as="h1" size="heading-l">
+          {invited ? 'Join a shared space' : 'Sign in'}
+        </CardTitle>
+        <Text color="muted" size="body-s">
+          {invited
+            ? 'Choose a password for your new Hub account.'
+            : 'Use your Envalley Hub account.'}
+        </Text>
+      </CardHeader>
+      <CardBody>
+        <Message notice={notice} />
+        {invited ? (
+          <>
+            <PasswordForm client={client} />
+            <Button variant="ghost" onClick={() => client.openInvitation(null)}>
+              Back to sign in
+            </Button>
+          </>
+        ) : (
+          <form
+            method="post"
+            className="stack"
+            onSubmit={(event) => {
+              event.preventDefault();
+              const data = new FormData(event.currentTarget);
+              client.changeCookie({
+                kind: 'login',
+                login: field(data, 'login'),
+                password: field(data, 'password'),
+              });
+            }}
+          >
+            <LoginField initial={login} />
+            <FormField label="Password">
+              <Input type="password" name="password" required autoComplete="current-password" />
+            </FormField>
+            <Button type="submit" width="full" size="l">
+              Sign in
+            </Button>
+          </form>
+        )}
+      </CardBody>
+    </Card>
+  );
+}
