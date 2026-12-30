@@ -64,6 +64,7 @@ pub(super) fn metadata(db: &Connection, record: &Record) -> Result<()> {
 }
 
 pub(super) fn consistent(db: &Connection, record: &Record) -> Result<()> {
+    ensure!(super::uses_wal(db)?, "Expected WAL mode in hub.sqlite3");
     metadata(db, record)?;
     ensure!(
         !db.prepare("PRAGMA main.foreign_key_check")?.exists([])?,

@@ -140,7 +140,7 @@ fn a_committed_installation_recovers_the_whole_transaction_from_wal() {
             |r| r.get(0),
         )
         .unwrap();
-    assert!(security::verify(ORIGINAL, &phc));
+    assert!(security::verify(ORIGINAL, &phc).unwrap());
 }
 
 fn seed_reset(dir: &Path) -> Vec<String> {
@@ -213,8 +213,8 @@ fn reset_is_atomic_with_revocations_and_operator_event() {
         assert_eq!(events, i64::from(committed));
         assert_eq!(revision, 1 + events);
         assert_eq!(team_revision, 1 + events);
-        assert_eq!(security::verify(ORIGINAL, &phc), !committed);
-        assert_eq!(security::verify(REPLACEMENT, &phc), committed);
+        assert_eq!(security::verify(ORIGINAL, &phc).unwrap(), !committed);
+        assert_eq!(security::verify(REPLACEMENT, &phc).unwrap(), committed);
         assert_eq!(active_ids(db), if committed { &ids[3..] } else { &ids[..] });
     }
 }

@@ -21,7 +21,7 @@ pub use worker::Hub;
 
 use rusqlite::Connection;
 use serde_json::json;
-use std::{collections::HashMap, time::Duration};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use crate::{
     audit::{Denials, Event},
@@ -60,14 +60,21 @@ struct Owner {
     sessions: HashMap<Hash, Session>,
     limits: Limits,
     anonymous: Denials,
-    channels: Registry,
+    channels: Arc<Registry>,
     maintenance: Duration,
     failed: bool,
-    closing: bool,
+    #[cfg(test)]
+    opening_pause: Option<tests::Pause>,
 }
 
 impl Owner {
-    fn new(db: Connection, history: String, origin: String, clock: Clock) -> Self {
+    fn new(
+        db: Connection,
+        history: String,
+        origin: String,
+        clock: Clock,
+        channels: Arc<Registry>,
+    ) -> Self {
         Self {
             db,
             history,
@@ -76,10 +83,11 @@ impl Owner {
             sessions: HashMap::new(),
             limits: Limits::default(),
             anonymous: Denials::default(),
-            channels: Registry::default(),
+            channels,
             maintenance: Duration::ZERO,
             failed: false,
-            closing: false,
+            #[cfg(test)]
+            opening_pause: None,
         }
     }
 
@@ -169,8 +177,7 @@ impl Owner {
         outcome.map_err(|error| self.deny(event, error))
     }
 
-    fn logout(&mut self, credentials: Credentials) -> Result<Response> {
-        let mut event = Event::new("sign_out");
+    fn logout(&mut self, credentials: Credentials, mut event: Event) -> Result<Response> {
         let user = self
             .authenticate(&credentials, &mut event, false)
             .map_err(|e| self.deny(event.clone(), e))?;
@@ -190,11 +197,16 @@ impl Owner {
         Ok(Response::SignedOut)
     }
 
-    fn perform(&mut self, credentials: Credentials, command: Command) -> Result<Response> {
+    fn perform(
+        &mut self,
+        credentials: Credentials,
+        command: Command,
+        event: Event,
+    ) -> Result<Response> {
         if matches!(command, Command::SignOut) {
-            return self.logout(credentials);
+            return self.logout(credentials, event);
         }
-        self.transact(Event::new(command.action()), |owner, event, revoke| {
+        self.transact(event, |owner, event, revoke| {
             let user =
                 owner.authenticate(&credentials, event, matches!(command, Command::Session))?;
             if !command.accepts_bearer() && user.method != Method::Session {
@@ -210,7 +222,7 @@ impl Owner {
                     else {
                         return Err(FORBIDDEN);
                     };
-                    Ok(Response::Ok(owner.sessions[&hash].snapshot()?))
+                    owner.sessions[&hash].snapshot(None)
                 }
                 Command::Me => Ok(Response::Ok(
                     json!({"actorId": user.actor, "kind":user.kind()}),
@@ -235,36 +247,38 @@ impl Owner {
 
     fn maintain(&mut self) {
         let now = self.clock.read();
-        if now.boot >= self.maintenance {
+        let sweep = now.boot >= self.maintenance;
+        let mut events = Vec::new();
+        if sweep {
             self.maintenance = now.boot + Duration::from_millis(200);
-            let expired: Vec<_> = self
-                .sessions
-                .extract_if(|_, s| s.expiry.expired(now))
-                .map(|(_, s)| s.identity)
-                .collect();
-            for user in expired {
+            for (_, session) in self.sessions.extract_if(|_, s| s.expiry.expired(now)) {
                 let mut event = Event::new("expire");
-                user.identify(&mut event);
-                self.channels.revoke(
-                    &Revoke::Credential(Method::Session, user.credential),
-                    "expired",
-                );
-                let _ = self.record(&event);
+                session.identity.identify(&mut event);
+                events.push(event);
             }
-            if self
+        }
+        // Every session gate shares its expiry latch. Drop all local endpoints
+        // before any disk operation, even when many sessions expire together.
+        self.channels.cleanup(now, &mut events);
+        if !events.is_empty() && self.record_cleanup(now.utc, events).is_err() {
+            audit_failure();
+        }
+        if sweep
+            && self
                 .anonymous
                 .flush(&self.db, &self.history, now.utc, now.boot)
                 .is_err()
-            {
-                audit_failure();
-            }
+        {
+            audit_failure();
         }
-        self.channels.cleanup(now, &self.db, &self.history);
     }
 
-    fn stop(&mut self) {
-        self.closing = true;
-        self.channels.stop();
+    fn record_cleanup(&mut self, now: i64, events: Vec<Event>) -> rusqlite::Result<()> {
+        let tx = self.db.transaction()?;
+        for event in events {
+            event.write(&tx, &self.history, now)?;
+        }
+        tx.commit()
     }
 
     fn finish(mut self) -> anyhow::Result<()> {
@@ -289,51 +303,36 @@ impl Owner {
 impl Access {
     pub(crate) async fn execute(
         &self,
+        action: &'static str,
         credentials: Credentials,
         command: Command,
     ) -> Result<Response> {
+        let event = Event::new(action);
         match command {
             Command::SignIn(_) | Command::ChangePassword(_) | Command::Accept(_) => {
-                self.password_request(credentials, command).await
+                self.password_request(credentials, command, event).await
             }
             _ => {
                 self.call(command.priority(), move |owner| {
-                    owner.perform(credentials, command)
+                    owner.perform(credentials, command, event)
                 })
                 .await
             }
         }
     }
 
-    pub(crate) async fn rejected(&self, error: Error) -> Error {
-        self.call(false, move |owner| {
-            Ok(owner.deny(Event::new("request"), error))
-        })
+    pub(crate) async fn rejected(&self, action: &'static str, error: Error) -> Error {
+        self.call(
+            false,
+            move |owner| Ok(owner.deny(Event::new(action), error)),
+        )
         .await
         .unwrap_or(error)
     }
 }
 
-// Back pressure on stderr cannot stall revocations or occupy the decision thread.
 fn audit_failure() {
-    use std::{
-        io::Write,
-        sync::{OnceLock, mpsc},
-    };
-    static ALERTS: OnceLock<mpsc::SyncSender<()>> = OnceLock::new();
-    let alerts = ALERTS.get_or_init(|| {
-        let (send, recv) = mpsc::sync_channel(1);
-        let _ = std::thread::Builder::new().spawn(move || {
-            while recv.recv().is_ok() {
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "Cannot record an access event. Check local storage."
-                );
-            }
-        });
-        send
-    });
-    let _ = alerts.try_send(());
+    crate::alert("Cannot record an access event. Check local storage.");
 }
 
 #[cfg(test)]

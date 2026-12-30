@@ -4,21 +4,19 @@ use std::{
     collections::HashSet,
     fs::{self, DirBuilder, File, Permissions},
     io::{self, Read, Write},
-    net::TcpListener,
+    net::{TcpListener, TcpStream},
     os::unix::{
         fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink},
         process::ExitStatusExt,
     },
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    time::{Duration, Instant},
 };
 
 use argon2::{Argon2, PasswordHash, PasswordVerifier};
 use rusqlite::{Connection, OpenFlags, types::Value};
-use rustix::{
-    fs::{OFlags, fcntl_getfl, fcntl_setfl},
-    process::Signal,
-};
+use rustix::process::Signal;
 use support::{Process, status};
 use tempfile::tempdir;
 
@@ -223,15 +221,10 @@ fn init_has_one_winner_and_never_replaces_a_directory() {
 }
 
 #[test]
-fn a_full_output_pipe_cannot_hold_up_init_or_a_competing_server() {
+fn a_full_output_pipe_cannot_hold_up_init_serving_or_shutdown() {
     let root = tempdir().unwrap();
     let dir = root.path().join("store");
-    let (_reader, mut writer) = io::pipe().unwrap();
-    let flags = fcntl_getfl(&writer).unwrap();
-    fcntl_setfl(&writer, flags | OFlags::NONBLOCK).unwrap();
-    let error = io::copy(&mut io::repeat(0), &mut writer).unwrap_err();
-    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
-    fcntl_setfl(&writer, flags).unwrap();
+    let (_reader, writer) = support::full_pipe();
 
     let run = |action: &str| {
         Process::spawn_with_io(
@@ -253,6 +246,32 @@ fn a_full_output_pipe_cannot_hold_up_init_or_a_competing_server() {
     assert_eq!(status(addr), pair);
     owner.signal(Signal::TERM);
     assert!(owner.wait().success());
+    for stop in [Signal::INT, Signal::TERM] {
+        let address = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let mut server = Process::spawn_with_io(
+            hub()
+                .arg("serve")
+                .arg(&dir)
+                .env("PORT", address.port().to_string()),
+            Stdio::null(),
+            writer.try_clone().unwrap(),
+        );
+        let start = Instant::now();
+        while TcpStream::connect(address).is_err() {
+            assert!(server.child.try_wait().unwrap().is_none());
+            assert!(start.elapsed() < Duration::from_secs(2));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let current = status(address);
+        assert_eq!(current["storeId"], pair["storeId"]);
+        assert_ne!(current["runId"], pair["runId"]);
+        server.signal(stop);
+        assert!(server.wait().success());
+        assert!(inspect(&dir, 0).contains("Consistent installation"));
+    }
 }
 
 #[test]
@@ -346,10 +365,12 @@ fn only_an_explicit_canonical_origin_can_replace_the_local_address() {
     let root = tempdir().unwrap();
     let dir = root.path().join("store");
     init(&dir);
-    fail(
-        hub().arg("serve").arg(&dir).env("HOST", "0.0.0.0"),
-        "ENVALLEY_PUBLIC_ORIGIN",
-    );
+    for host in ["0.0.0.0", "127.0.0.2"] {
+        fail(
+            hub().arg("serve").arg(&dir).env("HOST", host),
+            "ENVALLEY_PUBLIC_ORIGIN",
+        );
+    }
     for origin in [
         "http://hub.example.org",
         "https://hub.example.org/path",
@@ -415,7 +436,7 @@ fn private_stdin_preserves_spaces_and_normalizes_login_and_password() {
     let dir = root.path().join("store");
     let mut created = run(
         hub().arg("init").arg(&dir),
-        "AdMiN\r\n Synthetic input e\u{301} \r\n Synthetic input e\u{301} \r\n",
+        "AdMiN\r\n Synthetic input e\u{301} \r\n Synthetic input é \r\n",
     );
     assert!(created.wait().success());
     let original = inspect(&dir, 0);
@@ -451,8 +472,19 @@ fn private_stdin_preserves_spaces_and_normalizes_login_and_password() {
     assert_failure(command("missing", pair), "existing account");
     assert_failure(command("admin", pair.trim_end()), "Incomplete input line");
     assert_eq!(inspect(&dir, 0), original);
-    assert!(command("ADMIN", pair).wait().success());
-    check("New synthetic input", 2);
+    assert_failure(
+        command("admin", " New synthetic input\nNew synthetic input\n"),
+        "Passwords do not match",
+    );
+    assert!(
+        command(
+            "ADMIN",
+            "New synthetic input é\nNew synthetic input e\u{301}\n"
+        )
+        .wait()
+        .success()
+    );
+    check("New synthetic input é", 2);
     let changed = inspect(&dir, 0);
     assert!(changed.contains("reset_password") && changed.contains("local_operator"));
 }
@@ -667,6 +699,11 @@ fn unsuitable_sqlite_data_never_triggers_repairs() {
             "SELECT * FROM hub_metadata ORDER BY id", "SELECT * FROM accounts",
             "SELECT * FROM memberships", "SELECT * FROM access_events",
         ]);
+        if change == "PRAGMA journal_mode=DELETE" {
+            let report = inspect(&dir,2);
+            let (_, details) = report.split_once("inspection only: Expected WAL").unwrap();
+            assert!(details.contains("Membership") && details.contains("action=initialize"));
+        }
     }
 }
 
@@ -740,6 +777,7 @@ fn operator_proof_is_required_before_any_database_access() {
         ("read-only-file", "0600"),
         ("missing", "installation.json"),
         ("invalid", "installation.json"),
+        ("array", "JSON object"),
         ("symlink", "installation.json"),
         ("hard-link", "without symbolic or hard links"),
     ] {
@@ -753,6 +791,12 @@ fn operator_proof_is_required_before_any_database_access() {
             }
             "missing" => fs::remove_file(&anchor).unwrap(),
             "invalid" => fs::write(&anchor, r#"{"Synthetic input": true}"#).unwrap(),
+            "array" => {
+                let record: serde_json::Value =
+                    serde_json::from_slice(&fs::read(&anchor).unwrap()).unwrap();
+                let fields = [&record["storeId"], &record["historyId"], &record["mode"]];
+                fs::write(&anchor, serde_json::to_vec(&fields).unwrap()).unwrap();
+            }
             "symlink" => {
                 fs::remove_file(&anchor).unwrap();
                 symlink(source.join("installation.json"), &anchor).unwrap();
@@ -846,6 +890,8 @@ fn rejected_open_preserves_the_main_file_and_committed_wal_byte_for_byte() {
         fail(hub().arg("serve").arg(&dir), reason);
         assert!(bytes() == before);
         reset_fails(&dir, reason);
+        assert!(bytes() == before);
+        reset_fails(&dir, "run inspect");
         assert!(bytes() == before);
         assert!(inspect(&dir, 2).contains(reason));
         assert!(bytes() == before);

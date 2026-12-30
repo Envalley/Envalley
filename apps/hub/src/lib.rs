@@ -25,6 +25,32 @@ fn pause_at(stage: &str) {
     }
 }
 
+// A blocked diagnostics pipe must not hold up the owner or its unwinding.
+fn alert(message: &'static str) {
+    use std::{
+        io::Write,
+        sync::{OnceLock, mpsc},
+    };
+
+    static ALERTS: OnceLock<mpsc::SyncSender<&'static str>> = OnceLock::new();
+    let alerts = ALERTS.get_or_init(|| {
+        let (send, recv) = mpsc::sync_channel(1);
+        let _ = std::thread::Builder::new().spawn(move || {
+            while let Ok(message) = recv.recv() {
+                let _ = writeln!(std::io::stderr(), "{message}");
+            }
+        });
+        send
+    });
+    let _ = alerts.try_send(message);
+}
+
+/// Install once at the process boundary, before starting any worker.
+/// Panic payloads can contain request data and must not reach diagnostics.
+pub fn install_panic_handler() {
+    std::panic::set_hook(Box::new(|_| alert("envalley-hub: Internal error")));
+}
+
 pub use access::Hub;
 pub use server::serve;
 

@@ -56,10 +56,10 @@ pub enum Response {
     Ok(Value),
     Created(Value),
     Done,
-    SignedIn {
+    Session {
         snapshot: Value,
-        cookie: String,
-        expiry: super::clock::Expiry,
+        date: std::time::SystemTime,
+        cookie: Option<(String, super::clock::Expiry)>,
     },
     SignedOut,
 }
@@ -174,35 +174,5 @@ impl Command {
 
     pub fn accepts_bearer(&self) -> bool {
         matches!(self, Self::Me | Self::Spaces | Self::Read(_))
-    }
-
-    pub fn action(&self) -> &'static str {
-        match self {
-            Self::SignIn(_) => "sign_in",
-            Self::Accept(_) => "accept_invitation",
-            Self::ChangePassword(_) => "change_password",
-            Self::SignOut => "sign_out",
-            Self::Session => "get_session",
-            Self::Me => "get_actor",
-            Self::Spaces => "list_spaces",
-            Self::Read(_) => "read_space",
-            Self::Tokens => "list_tokens",
-            Self::Issue(_) => "issue_token",
-            Self::Revoke(_) => "revoke_token",
-            Self::Keys => "list_keys",
-            Self::Register(_) => "register_key",
-            Self::RemoveKey(_) => "remove_key",
-            Self::Teams => "list_teams",
-            Self::Create(_) => "create_team",
-            Self::Team(_, team) => match team {
-                Team::Access => "read_access",
-                Team::Add(_) => "add_member",
-                Team::Remove(_) => "remove_member",
-                Team::Invite(_) => "invite",
-                Team::Cancel(_) => "cancel_invitation",
-                Team::Automate(_) => "create_automation",
-                Team::Revoke(_) => "revoke_automation",
-            },
-        }
     }
 }

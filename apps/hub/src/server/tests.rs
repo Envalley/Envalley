@@ -21,6 +21,13 @@ use crate::{
     support::{self, Process},
 };
 
+pub(super) fn check_network_wait(elapsed: Duration) {
+    if matches!(env::var("HUB_DRAIN_TEST").as_deref(), Ok("read" | "write")) {
+        println!("Network tasks stopped after {elapsed:?}");
+        assert!((Duration::from_secs(5)..Duration::from_secs(6)).contains(&elapsed));
+    }
+}
+
 async fn server() {
     let mut term = signal(SignalKind::terminate()).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -186,10 +193,11 @@ async fn termination_drains_ready_responses_and_cuts_off_stalled_connections() {
         }
     }
     for (mut child, _socket, start, mode, data, status) in children {
-        assert!(child.wait_within(Duration::from_secs(10)).success());
-        let elapsed = start.elapsed();
-        println!("Stalled {mode} disconnected after {elapsed:?}");
-        assert!((Duration::from_secs(5)..Duration::from_secs(10)).contains(&elapsed));
+        let remaining = Duration::from_secs(10).saturating_sub(start.elapsed());
+        assert!(child.wait_within(remaining).success());
+        let wait = child.after("Network tasks stopped after ");
+        println!("Stalled {mode} disconnected after {wait}");
+        assert!(start.elapsed() < Duration::from_secs(10));
         let reopened = Store::open(&data).unwrap();
         assert_eq!(status["storeId"], reopened.status.store_id);
         if mode == "read" {

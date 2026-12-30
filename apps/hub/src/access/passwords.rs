@@ -36,9 +36,8 @@ fn retry(oldest: Duration, now: Duration) -> Error {
 impl Limits {
     fn attempt(&mut self, now: Duration, login: Option<&str>) -> Result<()> {
         self.attempts.retain(|(at, _)| *at + MINUTE > now);
-        if self.attempts.len() >= 60 {
-            return Err(retry(self.attempts[0].0, now));
-        }
+        // When both limits apply, the oldest attempt for this login
+        // expires at or after the oldest attempt in the shared window.
         if login.is_some() {
             let mut matching = self
                 .attempts
@@ -49,6 +48,9 @@ impl Limits {
             {
                 return Err(retry(*oldest, now));
             }
+        }
+        if self.attempts.len() >= 60 {
+            return Err(retry(self.attempts[0].0, now));
         }
         self.attempts.push_back((now, login.map(str::to_owned)));
         Ok(())
@@ -123,7 +125,7 @@ impl Work {
                     security::hash(&password)?;
                     return Err(INVALID_CREDENTIALS);
                 };
-                if !security::verify(&password, &account.phc) {
+                if !security::verify(&password, &account.phc)? {
                     return Err(INVALID_CREDENTIALS);
                 }
                 Ok(Verified::Login(account.version))
@@ -133,7 +135,7 @@ impl Work {
                 current,
                 new,
             } => {
-                if !security::verify(&current.nfc().collect::<String>(), &account.phc) {
+                if !security::verify(&current.nfc().collect::<String>(), &account.phc)? {
                     return Err(Error::new(403, "invalid_password"));
                 }
                 Ok(Verified::Change(account.version, security::hash(&new)?))
@@ -150,10 +152,10 @@ impl Access {
         &self,
         credentials: Credentials,
         command: Command,
+        mut event: Event,
     ) -> Result<Response> {
         let (credentials, event, work) = self
             .call(false, move |owner| {
-                let mut event = Event::new(command.action());
                 match owner.prepare(&credentials, command, &mut event) {
                     Ok(work) => Ok((credentials, event, work)),
                     Err(error) => Err(owner.deny(event, error)),
@@ -353,7 +355,7 @@ impl Owner {
         version: AccountVersion,
     ) -> Result<Response> {
         let (hash, session, response) = self.transact(event, |owner, event, _| {
-            if owner.closing {
+            if owner.channels.stopping() {
                 return Err(UNAVAILABLE);
             }
             owner.logged_out(&credentials, event)?;
@@ -381,11 +383,7 @@ impl Owner {
                 expiry: Expiry::new(&owner.clock),
             };
             session.identity.identify(event);
-            let response = Response::SignedIn {
-                snapshot: session.snapshot()?,
-                cookie,
-                expiry: session.expiry.clone(),
-            };
+            let response = session.snapshot(Some(cookie))?;
             Ok((digest, session, response))
         })?;
         self.sessions.insert(hash, session);

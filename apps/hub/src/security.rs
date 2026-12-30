@@ -1,7 +1,7 @@
 use anyhow::{Result, anyhow};
 use argon2::{
     Algorithm, Argon2, Params, PasswordHash, PasswordHasher, PasswordVerifier, Version,
-    password_hash::SaltString,
+    password_hash::{Error as PasswordError, SaltString},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use sha2::{Digest, Sha256};
@@ -126,12 +126,13 @@ pub fn valid_hash(phc: &str) -> bool {
     record(phc).is_some()
 }
 
-pub fn verify(normalized: &str, phc: &str) -> bool {
-    record(phc).is_some_and(|record| {
-        argon()
-            .verify_password(normalized.as_bytes(), &record)
-            .is_ok()
-    })
+pub fn verify(normalized: &str, phc: &str) -> Result<bool> {
+    let record = record(phc).ok_or_else(|| anyhow!("Invalid password record"))?;
+    match argon().verify_password(normalized.as_bytes(), &record) {
+        Ok(()) => Ok(true),
+        Err(PasswordError::Password) => Ok(false),
+        Err(_) => Err(anyhow!("Cannot verify password")),
+    }
 }
 
 #[cfg(test)]
@@ -184,7 +185,9 @@ mod tests {
         let first = hash(&value).unwrap();
         assert!(valid_hash(&first));
         assert!(first != hash(&value).unwrap());
-        assert!(verify(&value, &first));
+        assert!(verify(&value, &first).unwrap());
+        assert!(!verify(&secret(), &first).unwrap());
+        assert!(verify(&value, "invalid").is_err());
         for other in ["argon2i", "v=16", "m=64", "t=1", "p=2"] {
             let from = if other == "argon2i" {
                 "argon2id"
@@ -199,7 +202,7 @@ mod tests {
             };
             let invalid = first.replace(from, other);
             assert!(!valid_hash(&invalid));
-            assert!(!verify(&value, &invalid));
+            assert!(verify(&value, &invalid).is_err());
         }
     }
 

@@ -234,3 +234,36 @@ async fn ssh_registrations_are_personal_unique_by_key_and_revoked_by_id() {
     assert_eq!(member.get(path).await["items"].as_array().unwrap().len(), 2);
     hub.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn token_requests_distinguish_malformed_ids_from_unavailable_grants() {
+    let store = Installation::new();
+    let hub = store.start();
+    let visitor = Client::new(&hub);
+    let admin = visitor.login("admin", &store.password).await;
+    let team = admin.team("Studio").await;
+    let space = admin.get(&format!("/spaces/{team}")).await;
+    let request = json!({"name":"build", "spaceId":team, "membershipId":space["membershipId"]});
+    for field in ["spaceId", "membershipId"] {
+        let mut data = request.clone();
+        for malformed in ["", "xyz", &"A".repeat(32), &format!("{team}\n")] {
+            data[field] = json!(malformed);
+            admin.call("POST", "/me/tokens", data.clone(), 400).await;
+        }
+        data[field] = json!(crate::security::id());
+        admin.call("POST", "/me/tokens", data, 404).await;
+    }
+    assert!(admin.get("/me/tokens").await["items"] == json!([]));
+    let token = admin.issue(&space, "build").await;
+    let bearer = visitor.bearer(field(&token, "token"));
+    admin.delete(&format!("/me/tokens/{}", id(&token))).await;
+    let invite = admin.invite(&team, "new", 1).await;
+    let payload = json!({"token":invite_code(&invite),"password":secret()});
+    bearer
+        .call("POST", "/invitations/accept", payload.clone(), 401)
+        .await;
+    visitor
+        .call("POST", "/invitations/accept", payload, 201)
+        .await;
+    hub.shutdown().await.unwrap();
+}

@@ -49,6 +49,20 @@ async fn each_private_route_advertises_its_methods_and_challenges_anonymous_read
 
 #[tokio::test]
 async fn invalid_json_is_rejected_before_changing_state() {
+    struct Interrupted;
+
+    impl hyper::body::Body for Interrupted {
+        type Data = hyper::body::Bytes;
+        type Error = std::io::Error;
+
+        fn poll_frame(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<std::io::Result<hyper::body::Frame<Self::Data>>>> {
+            std::task::Poll::Ready(Some(Err(std::io::ErrorKind::UnexpectedEof.into())))
+        }
+    }
+
     let store = Installation::new();
     let hub = store.start();
     let admin = Client::new(&hub).login("admin", &store.password).await;
@@ -83,6 +97,14 @@ async fn invalid_json_is_rejected_before_changing_state() {
         req
     };
     admin.send(padded(16 * 1024 + 1), 413).await;
+    for method in ["GET", "HEAD", "DELETE"] {
+        let mut req = admin.request(method, "/session", Value::Null);
+        *req.body_mut() = Body::from(vec![0; 16 * 1024 + 1]);
+        admin.send(req, 413).await;
+    }
+    let mut broken = create();
+    *broken.body_mut() = Body::new(Interrupted);
+    admin.send(broken, 400).await;
     assert!(admin.get(path).await == json!({"items":[]}));
     admin.send(padded(16 * 1024), 201).await;
     hub.shutdown().await.unwrap();
@@ -149,6 +171,18 @@ async fn origin_host_and_browser_marker_are_each_required_before_mutations() {
         }
     }
     hub.shutdown().await.unwrap();
+    let db = store.read_only();
+    for action in ["sign_in", "accept_invitation", "create_team", "sign_out"] {
+        let denied: i64 = db
+            .query_one(
+                "SELECT sum(CASE WHEN suppressed=0 THEN 1 ELSE suppressed END)
+             FROM access_events WHERE action=? AND initiator='anonymous' AND reason='forbidden'",
+                [action],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(denied, 12, "{action}");
+    }
 }
 
 #[tokio::test]

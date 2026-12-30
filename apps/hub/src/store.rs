@@ -192,7 +192,15 @@ fn read_current(local: &Installation) -> Result<Connection> {
     local.check_database_files()?;
     let db = connect(&local.database, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .context("Cannot open hub.sqlite3 for inspection")?;
-    check_wal_full(&db)?;
+    // A readable rollback-mode database still has information for the
+    // operator. Never report that view if it would ignore a nonempty WAL.
+    if !uses_wal(&db)? {
+        let wal = local.database.with_file_name("hub.sqlite3-wal");
+        ensure!(
+            !wal.try_exists()? || wal.metadata()?.len() == 0,
+            "Cannot verify hub.sqlite3 with an unexpected WAL"
+        );
+    }
     validation::schema(&db)
         .ok()
         .context("Unexpected database schema. Use a fresh directory for a new installation")?;
@@ -215,12 +223,16 @@ fn connect(path: &Path, mode: OpenFlags) -> Result<Connection> {
     Ok(db)
 }
 
-fn check_wal_full(db: &Connection) -> Result<()> {
+fn uses_wal(db: &Connection) -> Result<bool> {
     let mode: String = db
         .query_one("PRAGMA journal_mode", [], |row| row.get(0))
         .ok()
         .context("Cannot read hub.sqlite3 and its WAL")?;
-    ensure!(mode == "wal", "Expected WAL mode in hub.sqlite3");
+    Ok(mode == "wal")
+}
+
+fn check_wal_full(db: &Connection) -> Result<()> {
+    ensure!(uses_wal(db)?, "Expected WAL mode in hub.sqlite3");
     db.pragma_update(None, "synchronous", "FULL")?;
     let sync: u32 = db.query_one("PRAGMA synchronous", [], |row| row.get(0))?;
     ensure!(sync == 2, "SQLite did not enable synchronous=FULL");

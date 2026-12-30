@@ -67,6 +67,7 @@ impl Binding {
 struct Gate {
     binding: Binding,
     state: Mutex<State>,
+    until: Duration,
     expiry: Option<Expiry>,
     clock: Clock,
     owner: watch::Receiver<()>,
@@ -74,17 +75,16 @@ struct Gate {
     stopped: watch::Sender<bool>,
 }
 
-struct State {
-    until: Duration,
-    ends: Option<Ends>,
-    reason: Option<&'static str>,
+enum State {
+    Pending(Option<Ends>),
+    Active(Ends),
+    Stopped(&'static str),
 }
 
 impl Gate {
     fn stop_locked(&self, state: &mut State, reason: &'static str) {
-        if state.reason.is_none() {
-            state.reason = Some(reason);
-            state.ends = None;
+        if !matches!(state, State::Stopped(_)) {
+            *state = State::Stopped(reason);
             self.stopped.send_replace(true);
             self.worker.unpark();
         }
@@ -97,12 +97,44 @@ impl Gate {
     fn check(&self, state: &mut State, now: Time) -> bool {
         if self.owner.has_changed().unwrap_or(true) {
             self.stop_locked(state, "shutdown");
-        } else if (state.ends.is_none() && now.boot >= state.until)
+        } else if (matches!(state, State::Pending(_)) && now.boot >= self.until)
             || self.expiry.as_ref().is_some_and(|e| e.expired(now))
         {
             self.stop_locked(state, "expired");
         }
-        state.reason.is_none()
+        !matches!(state, State::Stopped(_))
+    }
+
+    // An opener transfers ownership before queueing. A priority revocation
+    // can now close both ends even if the opening command is still waiting.
+    fn attach(&self, ends: Ends) {
+        let mut state = self.state.lock().unwrap();
+        if self.check(&mut state, self.clock.read())
+            && let State::Pending(slot) = &mut *state
+        {
+            *slot = Some(ends);
+        }
+    }
+
+    fn check_opening(&self) -> Result<()> {
+        let mut state = self.state.lock().unwrap();
+        if self.check(&mut state, self.clock.read()) {
+            Ok(())
+        } else {
+            Err(NOT_FOUND)
+        }
+    }
+
+    fn activate(&self) -> Result<()> {
+        let mut state = self.state.lock().unwrap();
+        if self.check(&mut state, self.clock.read())
+            && let State::Pending(slot) = &mut *state
+            && let Some(ends) = slot.take()
+        {
+            *state = State::Active(ends);
+            return Ok(());
+        }
+        Err(NOT_FOUND)
     }
 
     // Only the non-blocking poll is inside the gate. If it returns Pending
@@ -114,7 +146,7 @@ impl Gate {
     ) -> Poll<io::Result<T>> {
         let mut state = self.state.lock().unwrap();
         if self.check(&mut state, self.clock.read())
-            && let Some(ends) = &mut state.ends
+            && let State::Active(ends) = &mut *state
         {
             return f(Pin::new(&mut *ends[index]));
         }
@@ -201,14 +233,44 @@ impl Active {
     }
 }
 
+// The database owner alone admits and removes attempts. The controller
+// shares only the ability to stop them. No lock spans a database call.
 #[derive(Default)]
-pub(super) struct Registry {
+pub(super) struct Registry(Mutex<Slots>);
+
+#[derive(Default)]
+struct Slots {
     entries: HashMap<String, Arc<Gate>>,
+    stopping: bool,
 }
 
 impl Registry {
+    pub fn stopping(&self) -> bool {
+        self.0.lock().unwrap().stopping
+    }
+
+    fn register(&self, ticket: &Ticket) -> Result<()> {
+        let mut slots = self.0.lock().unwrap();
+        if slots.stopping || slots.entries.len() >= CAPACITY {
+            return Err(UNAVAILABLE);
+        }
+        slots
+            .entries
+            .insert(ticket.attempt.clone(), ticket.gate.clone());
+        Ok(())
+    }
+
+    fn contains(&self, ticket: &Ticket) -> bool {
+        self.0
+            .lock()
+            .unwrap()
+            .entries
+            .get(&ticket.attempt)
+            .is_some_and(|gate| Arc::ptr_eq(gate, &ticket.gate))
+    }
+
     pub fn revoke(&self, revocation: &Revoke, reason: &'static str) {
-        for entry in self.entries.values() {
+        for entry in self.0.lock().unwrap().entries.values() {
             if revocation.matches(&entry.binding.user, &entry.binding.grant) {
                 entry.stop(reason);
             }
@@ -216,62 +278,35 @@ impl Registry {
     }
 
     pub fn retire(&self, target: &Target) {
-        for entry in self
-            .entries
-            .values()
-            .filter(|e| e.binding.target == *target)
-        {
-            entry.stop("target_changed");
+        for entry in self.0.lock().unwrap().entries.values() {
+            if entry.binding.target == *target {
+                entry.stop("target_changed");
+            }
         }
     }
 
     pub fn stop(&self) {
-        for entry in self.entries.values() {
+        let mut slots = self.0.lock().unwrap();
+        slots.stopping = true;
+        for entry in slots.entries.values() {
             entry.stop("shutdown");
         }
     }
 
-    pub fn cleanup(&mut self, now: Time, db: &Connection, history: &str) {
-        let mut terminated = Vec::new();
-        self.entries.retain(|attempt, gate| {
-            let reason = {
-                let mut state = gate.state.lock().unwrap();
-                gate.check(&mut state, now);
-                state.reason
+    pub fn cleanup(&self, now: Time, events: &mut Vec<Event>) {
+        self.0.lock().unwrap().entries.retain(|attempt, gate| {
+            let mut state = gate.state.lock().unwrap();
+            gate.check(&mut state, now);
+            let State::Stopped(reason) = *state else {
+                return true;
             };
-            let Some(reason) = reason else { return true };
             let mut event = gate.binding.event("stop", attempt);
             event.reason = reason;
-            terminated.push(event);
+            events.push(event.clone());
+            event.action = "close";
+            events.push(event);
             false
         });
-        // Drop all local endpoints first. One transaction covers the whole
-        // sweep, even if the same membership owned all 128 channels.
-        if !terminated.is_empty() && record_terminations(db, history, now.utc, terminated).is_err()
-        {
-            audit_failure();
-        }
-    }
-}
-
-fn record_terminations(
-    db: &Connection,
-    history: &str,
-    now: i64,
-    events: Vec<Event>,
-) -> rusqlite::Result<()> {
-    let tx = db.unchecked_transaction()?;
-    for mut event in events {
-        event.write(&tx, history, now)?;
-        event.action = "close";
-        event.write(&tx, history, now)?;
-    }
-    tx.commit()
-}
-
-impl Drop for Registry {
-    fn drop(&mut self) {
-        self.stop();
     }
 }
 
@@ -288,7 +323,7 @@ impl Owner {
         object: &str,
         lookup: Lookup,
     ) -> Result<(Binding, Option<Expiry>)> {
-        if self.closing {
+        if self.channels.stopping() {
             return Err(UNAVAILABLE);
         }
         self.check_installation()?;
@@ -328,9 +363,10 @@ impl Owner {
         let target = lookup(&self.db, object)?
             .filter(|t| t.space == space && t.id == object)
             .ok_or(NOT_FOUND)?;
-        let grant = user.grant(&self.db, &target.space)?;
         event.space = Some(target.space.clone());
         event.target = Some(target.id.clone());
+        event.grant = None;
+        let grant = user.grant(&self.db, &target.space)?;
         event.grant = Some(grant.clone());
         Ok((
             Binding {
@@ -353,44 +389,42 @@ impl Access {
         lookup: Lookup,
     ) -> Result<Pending> {
         let life = self.stopped.clone();
-        self.call(false, move |owner| {
-            let attempt = id();
-            let mut event = Event::new("pending");
-            event.attempt = Some(attempt.clone());
-            let registration = (|| {
-                let (binding, expiry) =
-                    owner.binding(&mut event, &proof, &space, &object, lookup)?;
-                if owner.channels.entries.len() >= CAPACITY {
-                    return Err(UNAVAILABLE);
-                }
-                let now = owner.clock.read();
-                if expiry.as_ref().is_some_and(|e| e.expired(now)) {
-                    return Err(UNAUTHENTICATED);
-                }
-                owner.record(&event)?;
-                let gate = Arc::new(Gate {
-                    binding,
-                    state: Mutex::new(State {
+        let pending = self
+            .call(false, move |owner| {
+                let attempt = id();
+                let mut event = Event::new("pending");
+                event.attempt = Some(attempt.clone());
+                let registration = (|| {
+                    let (binding, expiry) =
+                        owner.binding(&mut event, &proof, &space, &object, lookup)?;
+                    let now = owner.clock.read();
+                    if expiry.as_ref().is_some_and(|e| e.expired(now)) {
+                        return Err(UNAUTHENTICATED);
+                    }
+                    let gate = Arc::new(Gate {
+                        binding,
+                        state: Mutex::new(State::Pending(None)),
                         until: now.boot + OPEN_TIMEOUT,
-                        ends: None,
-                        reason: None,
-                    }),
-                    expiry,
-                    clock: owner.clock.clone(),
-                    owner: life,
-                    worker: thread::current(),
-                    stopped: watch::channel(false).0,
-                });
-                owner.channels.entries.insert(attempt.clone(), gate.clone());
-                Ok(Pending {
-                    ticket: Ticket { attempt, gate },
-                    proof,
-                    lookup,
-                })
-            })();
-            registration.map_err(|error| owner.deny(event, error))
-        })
-        .await
+                        expiry,
+                        clock: owner.clock.clone(),
+                        owner: life,
+                        worker: thread::current(),
+                        stopped: watch::channel(false).0,
+                    });
+                    let ticket = Ticket { attempt, gate };
+                    owner.channels.register(&ticket)?;
+                    owner.record(&event)?;
+                    Ok(Pending {
+                        ticket,
+                        proof,
+                        lookup,
+                    })
+                })();
+                registration.map_err(|error| owner.deny(event, error))
+            })
+            .await?;
+        pending.ticket.gate.check_opening()?;
+        Ok(pending)
     }
 }
 
@@ -410,17 +444,14 @@ impl Pending {
             proof,
             lookup,
         } = self;
-        access
+        ticket.gate.attach(ends);
+        let ticket = access
             .call(false, move |owner| {
-                let mut event = ticket.gate.binding.event("open", &ticket.attempt);
-                let opened = (|| {
-                    let gate = owner
-                        .channels
-                        .entries
-                        .get(&ticket.attempt)
-                        .ok_or(NOT_FOUND)?;
-                    let before = &gate.binding;
-                    if !Arc::ptr_eq(&ticket.gate, gate) || observed != before.target {
+                let gate = &ticket.gate;
+                let before = &gate.binding;
+                let mut event = before.event("open", &ticket.attempt);
+                let decision = (|| {
+                    if !owner.channels.contains(&ticket) || observed != before.target {
                         return Err(NOT_FOUND);
                     }
                     let (after, _) =
@@ -432,20 +463,33 @@ impl Pending {
                     {
                         return Err(NOT_FOUND);
                     }
-                    let mut state = gate.state.lock().unwrap();
-                    if state.ends.is_some() || !gate.check(&mut state, gate.clock.read()) {
-                        return Err(NOT_FOUND);
-                    }
+
+                    // Roll back the grant if the opening deadline passes during
+                    // the insert. No relay handle exists until the commit succeeds.
+                    let tx = owner.db.unchecked_transaction()?;
                     owner.record(&event)?;
-                    if !gate.check(&mut state, gate.clock.read()) {
-                        return Err(NOT_FOUND);
+                    #[cfg(test)]
+                    if let Some(pause) = owner.opening_pause.take() {
+                        pause.wait();
                     }
-                    state.ends = Some(ends);
-                    Ok(Active(ticket))
+                    gate.check_opening()?;
+                    Ok(tx.commit())
                 })();
-                opened.map_err(|error| owner.deny(event, error))
+                let committed = decision.map_err(|error| owner.deny(event, error))?;
+                // A failed commit cannot justify a second, opposite event.
+                committed.map_err(|_| {
+                    audit_failure();
+                    UNAVAILABLE
+                })?;
+
+                Ok(ticket)
             })
-            .await
+            .await?;
+        // The owner granted the opening. Keep both ends subject to the
+        // opening timeout until the adapter actually receives the reply.
+        // Expiry after commit is a stop, never a second decision.
+        ticket.gate.activate()?;
+        Ok(Active(ticket))
     }
 }
 
@@ -459,6 +503,6 @@ impl Pending {
 #[cfg(test)]
 impl Registry {
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.0.lock().unwrap().entries.len()
     }
 }

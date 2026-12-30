@@ -18,6 +18,7 @@ dependencies = [
  "base64",
  "getrandom 0.4.4",
  "html5gum",
+ "httpdate",
  "hyper",
  "hyper-util",
  "rand_core",

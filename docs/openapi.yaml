@@ -19,13 +19,15 @@ info:
     and /spaces/{spaceId}. Send it alone in Authorization. Combining it with
     this installation's session cookie gives 400 ambiguous_credentials.
 
-    Request bodies must be JSON objects of at most 16384 bytes. Duplicate
-    and unknown fields give 400 invalid_request. All API responses carry
-    `Cache-Control: no-store`. HEAD checks the same permissions and returns
-    the same headers as GET without a body, including on failure.
-    Unknown paths give 404 not_found.
-    Unsupported methods give 405 method_not_allowed with Allow listing the
-    methods on that path.
+    POST and PUT require a JSON object. Send GET, HEAD and DELETE without a
+    body. Except on /status, a body over 16384 bytes gives 413 payload_too_large
+    even on methods that require an empty body. Unexpected bodies, read errors,
+    body timeouts, duplicate fields and unknown fields give 400 invalid_request.
+
+    All API responses carry `Cache-Control: no-store`. HEAD checks the same
+    permissions and returns the same headers as GET without a body, including
+    on failure. Unknown paths give 404 not_found. Unsupported methods give
+    405 method_not_allowed with Allow listing the methods on that path.
 
     After losing a revocation response, check the relevant list for the
     original grant ID before acting again. Issued secrets cannot be retrieved.
@@ -80,8 +82,9 @@ paths:
         - Session: []
       responses:
         '200':
-          description: Current session with its original expiry.
+          description: Current session with its effective expiry. Reading it never renews the session.
           headers:
+            Date: { $ref: '#/components/headers/SessionDate' }
             Cache-Control: { $ref: '#/components/headers/NoStore' }
           content:
             application/json:
@@ -89,6 +92,7 @@ paths:
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/SessionRequired' }
         '403': { $ref: '#/components/responses/Forbidden' }
+        '413': { $ref: '#/components/responses/TooLarge' }
         '503': { $ref: '#/components/responses/Unavailable' }
     head:
       tags: [Sessions]
@@ -97,10 +101,15 @@ paths:
       security:
         - Session: []
       responses:
-        '200': { $ref: '#/components/responses/Head' }
+        '200':
+          description: Active session.
+          headers:
+            Date: { $ref: '#/components/headers/SessionDate' }
+            Cache-Control: { $ref: '#/components/headers/NoStore' }
         '400': { $ref: '#/components/responses/HeadError' }
         '401': { $ref: '#/components/responses/HeadSessionRequired' }
         '403': { $ref: '#/components/responses/HeadError' }
+        '413': { $ref: '#/components/responses/HeadError' }
         '503': { $ref: '#/components/responses/HeadError' }
     post:
       tags: [Sessions]
@@ -124,6 +133,7 @@ paths:
         '200':
           description: Signed in. Keep the CSRF token in page memory only.
           headers:
+            Date: { $ref: '#/components/headers/SessionDate' }
             Cache-Control: { $ref: '#/components/headers/NoStore' }
             Set-Cookie: { $ref: '#/components/headers/SessionCookie' }
           content:
@@ -159,6 +169,7 @@ paths:
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/SessionRequired' }
         '403': { $ref: '#/components/responses/Forbidden' }
+        '413': { $ref: '#/components/responses/TooLarge' }
         '503': { $ref: '#/components/responses/Unavailable' }
   /invitations/accept:
     post:
@@ -169,7 +180,10 @@ paths:
         Sign out first or receive 409 conflict. Submit the invitation
         token from the URL fragment with a new password. Invalid, used,
         cancelled and expired invitations give 400 invalid_invitation.
-        A rejected password does not consume a valid invitation.
+        Omit Authorization. With no cookie, an invalid or revoked bearer
+        token gives 401 unauthenticated and a valid one gives 403 forbidden.
+        Neither response consumes the invitation. A rejected password also
+        leaves it available.
       security: []
       parameters:
         - { $ref: '#/components/parameters/Origin' }
@@ -188,6 +202,7 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/AcceptedInvitation' }
         '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/SessionRequired' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '409': { $ref: '#/components/responses/Conflict' }
         '413': { $ref: '#/components/responses/TooLarge' }
@@ -214,6 +229,7 @@ paths:
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/BearerRequired' }
         '403': { $ref: '#/components/responses/Forbidden' }
+        '413': { $ref: '#/components/responses/TooLarge' }
         '503': { $ref: '#/components/responses/Unavailable' }
     head:
       tags: [Spaces]
@@ -228,6 +244,7 @@ paths:
         '400': { $ref: '#/components/responses/HeadError' }
         '401': { $ref: '#/components/responses/HeadBearerRequired' }
         '403': { $ref: '#/components/responses/HeadError' }
+        '413': { $ref: '#/components/responses/HeadError' }
         '503': { $ref: '#/components/responses/HeadError' }
   /spaces:
     get:
@@ -253,6 +270,7 @@ paths:
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/BearerRequired' }
         '403': { $ref: '#/components/responses/Forbidden' }
+        '413': { $ref: '#/components/responses/TooLarge' }
         '503': { $ref: '#/components/responses/Unavailable' }
     head:
       tags: [Spaces]
@@ -267,6 +285,7 @@ paths:
         '400': { $ref: '#/components/responses/HeadError' }
         '401': { $ref: '#/components/responses/HeadBearerRequired' }
         '403': { $ref: '#/components/responses/HeadError' }
+        '413': { $ref: '#/components/responses/HeadError' }
         '503': { $ref: '#/components/responses/HeadError' }
   /spaces/{spaceId}:
     parameters:
@@ -294,6 +313,7 @@ paths:
         '401': { $ref: '#/components/responses/BearerRequired' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
+        '413': { $ref: '#/components/responses/TooLarge' }
         '503': { $ref: '#/components/responses/Unavailable' }
     head:
       tags: [Spaces]
@@ -309,6 +329,7 @@ paths:
         '401': { $ref: '#/components/responses/HeadBearerRequired' }
         '403': { $ref: '#/components/responses/HeadError' }
         '404': { $ref: '#/components/responses/HeadError' }
+        '413': { $ref: '#/components/responses/HeadError' }
         '503': { $ref: '#/components/responses/HeadError' }
   /me/password:
     put:
@@ -363,6 +384,7 @@ paths:
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/SessionRequired' }
         '403': { $ref: '#/components/responses/Forbidden' }
+        '413': { $ref: '#/components/responses/TooLarge' }
         '503': { $ref: '#/components/responses/Unavailable' }
     head:
       tags: [Account]
@@ -376,15 +398,18 @@ paths:
         '400': { $ref: '#/components/responses/HeadError' }
         '401': { $ref: '#/components/responses/HeadSessionRequired' }
         '403': { $ref: '#/components/responses/HeadError' }
+        '413': { $ref: '#/components/responses/HeadError' }
         '503': { $ref: '#/components/responses/HeadError' }
     post:
       tags: [Account]
       operationId: issuePersonalToken
       summary: Issue a token for one current membership
       description: |
-        Use the membershipId returned by GET /spaces/{spaceId}. Leaving
-        the space invalidates the token, even after rejoining. Each active
-        token name must be unique for this person in this space.
+        Use the membershipId returned by GET /spaces/{spaceId}. A malformed
+        spaceId or membershipId gives 400 invalid_request. A well-formed
+        pair without a matching active membership gives 404 not_found.
+        Leaving the space invalidates the token, even after rejoining.
+        Each active token name must be unique for this person in this space.
       security:
         - Session: []
           CSRF: []
@@ -431,6 +456,7 @@ paths:
         '401': { $ref: '#/components/responses/SessionRequired' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
+        '413': { $ref: '#/components/responses/TooLarge' }
         '503': { $ref: '#/components/responses/Unavailable' }
   /me/ssh-keys:
     get:
@@ -451,6 +477,7 @@ paths:
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/SessionRequired' }
         '403': { $ref: '#/components/responses/Forbidden' }
+        '413': { $ref: '#/components/responses/TooLarge' }
         '503': { $ref: '#/components/responses/Unavailable' }
     head:
       tags: [Account]
@@ -464,6 +491,7 @@ paths:
         '400': { $ref: '#/components/responses/HeadError' }
         '401': { $ref: '#/components/responses/HeadSessionRequired' }
         '403': { $ref: '#/components/responses/HeadError' }
+        '413': { $ref: '#/components/responses/HeadError' }
         '503': { $ref: '#/components/responses/HeadError' }
     post:
       tags: [Account]
@@ -518,6 +546,7 @@ paths:
         '401': { $ref: '#/components/responses/SessionRequired' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
+        '413': { $ref: '#/components/responses/TooLarge' }
         '503': { $ref: '#/components/responses/Unavailable' }
   /admin/spaces:
     get:
@@ -538,6 +567,7 @@ paths:
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/SessionRequired' }
         '403': { $ref: '#/components/responses/Forbidden' }
+        '413': { $ref: '#/components/responses/TooLarge' }
         '503': { $ref: '#/components/responses/Unavailable' }
     head:
       tags: [Administration]
@@ -551,6 +581,7 @@ paths:
         '400': { $ref: '#/components/responses/HeadError' }
         '401': { $ref: '#/components/responses/HeadSessionRequired' }
         '403': { $ref: '#/components/responses/HeadError' }
+        '413': { $ref: '#/components/responses/HeadError' }
         '503': { $ref: '#/components/responses/HeadError' }
     post:
       tags: [Administration]
@@ -612,6 +643,7 @@ paths:
         '401': { $ref: '#/components/responses/SessionRequired' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
+        '413': { $ref: '#/components/responses/TooLarge' }
         '503': { $ref: '#/components/responses/Unavailable' }
     head:
       tags: [Administration]
@@ -626,6 +658,7 @@ paths:
         '401': { $ref: '#/components/responses/HeadSessionRequired' }
         '403': { $ref: '#/components/responses/HeadError' }
         '404': { $ref: '#/components/responses/HeadError' }
+        '413': { $ref: '#/components/responses/HeadError' }
         '503': { $ref: '#/components/responses/HeadError' }
   /admin/spaces/{spaceId}/members:
     parameters:
@@ -688,6 +721,7 @@ paths:
         '401': { $ref: '#/components/responses/SessionRequired' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
+        '413': { $ref: '#/components/responses/TooLarge' }
         '503': { $ref: '#/components/responses/Unavailable' }
   /admin/spaces/{spaceId}/invitations:
     parameters:
@@ -752,6 +786,7 @@ paths:
         '401': { $ref: '#/components/responses/SessionRequired' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
+        '413': { $ref: '#/components/responses/TooLarge' }
         '503': { $ref: '#/components/responses/Unavailable' }
   /admin/spaces/{spaceId}/automations:
     parameters:
@@ -810,6 +845,7 @@ paths:
         '401': { $ref: '#/components/responses/SessionRequired' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
+        '413': { $ref: '#/components/responses/TooLarge' }
         '503': { $ref: '#/components/responses/Unavailable' }
 components:
   securitySchemes:
@@ -882,6 +918,13 @@ components:
       description: The actorId of the automation in this shared space.
       schema: { $ref: '#/components/schemas/Id' }
   headers:
+    SessionDate:
+      required: true
+      description: |
+        HTTP time used to compute the session snapshot. The difference
+        between expiresAt and Date reflects the earlier of the UTC deadline
+        and 12 hours of elapsed time, rounded to the second.
+      schema: { type: string }
     NoStore:
       required: true
       schema: { type: string, const: no-store }
@@ -939,7 +982,9 @@ components:
         application/json:
           schema: { $ref: '#/components/schemas/Error' }
     SessionRequired:
-      description: Missing or expired session (unauthenticated) or invalid_credentials on sign-in.
+      description: |
+        Missing required session or invalid credential (unauthenticated).
+        Incorrect sign-in details give invalid_credentials.
       headers:
         Cache-Control: { $ref: '#/components/headers/NoStore' }
         WWW-Authenticate: { $ref: '#/components/headers/SessionChallenge' }
@@ -1017,6 +1062,8 @@ components:
   schemas:
     Id:
       type: string
+      minLength: 32
+      maxLength: 32
       pattern: '^[0-9a-f]{32}$'
       description: An opaque Hub identifier.
     Timestamp:

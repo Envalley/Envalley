@@ -14,6 +14,115 @@ async fn limited(client: &Client, method: &str, path: &str, data: Value, seconds
 }
 
 #[tokio::test]
+async fn session_date_and_deadline_follow_the_same_clock_after_rollback() {
+    let store = Installation::new();
+    let (hub, time) = store.timed();
+    let start = time.0.lock().unwrap().utc;
+    let member = Client::new(&hub).login("admin", &store.password).await;
+    time.advance(36_000, 36_000);
+    member.get("/session").await;
+    time.advance(-36_000, 0);
+    let (headers, snapshot) = member
+        .send(member.request("GET", "/session", Value::Null), 200)
+        .await;
+    let date = httpdate::parse_http_date(headers[header::DATE].to_str().unwrap()).unwrap();
+    assert_eq!(
+        date,
+        std::time::UNIX_EPOCH + Duration::from_secs(start as u64)
+    );
+    assert_eq!(
+        snapshot["expiresAt"],
+        crate::security::timestamp(start + 7_200).unwrap()
+    );
+    time.advance(0, 7_200);
+    member.call("GET", "/session", Value::Null, 401).await;
+    hub.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn damaged_member_record_is_unavailable_instead_of_a_password_mismatch() {
+    let store = Installation::new();
+    let hub = store.start();
+    let visitor = Client::new(&hub);
+    let admin = visitor.login("admin", &store.password).await;
+    let team = admin.team("Team").await;
+    let invite = admin.invite(&team, "member", 1).await;
+    let password = secret();
+    let account = visitor
+        .create(
+            "/invitations/accept",
+            json!({"token":invite_code(&invite),"password":password}),
+        )
+        .await;
+    let member = visitor.login("member", &password).await;
+    let wrong = visitor
+        .call("POST", "/session", login("member", &secret()), 401)
+        .await;
+    assert!(wrong["error"] == "invalid_credentials");
+    let wrong = member
+        .call("PUT", "/me/password", change(&secret(), &secret()), 403)
+        .await;
+    assert!(wrong["error"] == "invalid_password");
+
+    // Keep a syntactically valid PHC, but change its work factor.
+    let changed = hub
+        .access
+        .call(false, |owner| {
+            Ok(owner.db.execute(
+                "UPDATE accounts SET phc = replace(phc, 'm=19456', 'm=64') WHERE login='member'",
+                [],
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(changed, 1);
+    member
+        .call("PUT", "/me/password", change(&password, &secret()), 503)
+        .await;
+    member.get("/session").await;
+    hub.shutdown().await.unwrap();
+
+    let hub = store.start();
+    Client::new(&hub)
+        .call("POST", "/session", login("member", &password), 503)
+        .await;
+    assert_eq!(
+        hub.access
+            .call(false, |owner| Ok(owner.sessions.len()))
+            .await,
+        Ok(0)
+    );
+    hub.shutdown().await.unwrap();
+
+    let db = store.read_only();
+    let actor = field(&account, "actorId");
+    for (action, initiator, reason) in [
+        ("sign_in", "anonymous", "invalid_credentials"),
+        ("sign_in", "anonymous", "unavailable"),
+        ("change_password", actor, "invalid_password"),
+        ("change_password", actor, "unavailable"),
+    ] {
+        let count: i64 = db
+            .query_one(
+                "SELECT count(*) FROM access_events WHERE action=? AND initiator=?
+             AND result='denied' AND reason=?",
+                [action, initiator, reason],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1, "{action} {reason}");
+    }
+    let revision: i64 = db
+        .query_one(
+            "SELECT revision FROM accounts WHERE actor_id=?",
+            [actor],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(revision, 1);
+}
+
+#[tokio::test]
 async fn stale_password_results_cannot_change_or_create_a_session() {
     let store = Installation::new();
     let (hub, time) = store.timed();
@@ -189,6 +298,82 @@ async fn admission_limits_use_sliding_windows_and_restart_cleanly() {
         "SELECT sum(suppressed) FROM access_events WHERE initiator='anonymous' AND reason='invalid_invitation'",[],|r|r.get(0)
     ).unwrap();
     assert_eq!(suppressed, 49);
+}
+
+#[tokio::test]
+async fn retry_after_covers_both_the_shared_window_and_the_requested_login() {
+    let store = Installation::new();
+    let (hub, time) = store.timed();
+    let visitor = Client::new(&hub);
+    for _ in 0..50 {
+        visitor
+            .call(
+                "POST",
+                "/invitations/accept",
+                json!({"token":secret(),"password":secret()}),
+                400,
+            )
+            .await;
+    }
+    time.advance(30, 30);
+    for _ in 0..10 {
+        visitor
+            .call("POST", "/session", login("Admin", &secret()), 401)
+            .await;
+    }
+    time.advance(29, 29);
+    limited(
+        &visitor,
+        "POST",
+        "/session",
+        login("admin", &store.password),
+        31,
+    )
+    .await;
+    limited(&visitor, "POST", "/session", login("other", &secret()), 1).await;
+    time.advance(1, 1);
+    visitor
+        .call("POST", "/session", login("other", &secret()), 401)
+        .await;
+    limited(
+        &visitor,
+        "POST",
+        "/session",
+        login("admin", &store.password),
+        30,
+    )
+    .await;
+    time.advance(30, 30);
+    visitor.login("admin", &store.password).await;
+    hub.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn invitation_expiring_during_computation_is_rejected_without_reissue() {
+    let store = Installation::new();
+    let (hub, time) = store.timed();
+    let visitor = Client::new(&hub);
+    let admin = visitor.login("admin", &store.password).await;
+    let team = admin.team("Team").await;
+    let invite = admin.invite(&team, "member", 1).await;
+    let data = json!({"token":invite_code(&invite),"password":secret()});
+    let (resume, delayed) = paused(&hub, &visitor, "POST", "/invitations/accept", data, 400).await;
+    time.advance(86400, 86400);
+    resume.send(()).unwrap();
+    assert!(delayed.await.unwrap()["error"] == "invalid_invitation");
+    hub.shutdown().await.unwrap();
+    let unchanged: bool = store
+        .read_only()
+        .query_one(
+            "SELECT revision=2 AND (SELECT count(*) FROM accounts)=1
+                AND (SELECT count(*) FROM memberships)=2
+                AND (SELECT outcome IS NULL FROM invitations WHERE id=?2)
+         FROM spaces WHERE id=?1",
+            [team.as_str(), id(&invite)],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(unchanged);
 }
 
 #[tokio::test]

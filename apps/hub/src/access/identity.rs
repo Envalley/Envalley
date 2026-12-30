@@ -1,5 +1,5 @@
 use rusqlite::{Connection, OptionalExtension, params};
-use serde_json::{Value, json};
+use serde_json::json;
 use subtle::ConstantTimeEq;
 
 use super::{
@@ -93,11 +93,17 @@ pub(super) struct Session {
 }
 
 impl Session {
-    pub fn snapshot(&self) -> Result<Value> {
-        Ok(json!({
+    pub fn snapshot(&self, cookie: Option<String>) -> Result<Response> {
+        let (date, expires_at) = self.expiry.window()?;
+        let snapshot = json!({
             "actorId":self.identity.actor, "login":self.login, "isAdmin":self.admin,
-            "csrfToken":self.csrf, "expiresAt":security::timestamp(self.expiry.utc)?,
-        }))
+            "csrfToken":self.csrf, "expiresAt":security::timestamp(expires_at)?,
+        });
+        Ok(Response::Session {
+            snapshot,
+            date,
+            cookie: cookie.map(|value| (value, self.expiry.clone())),
+        })
     }
 }
 

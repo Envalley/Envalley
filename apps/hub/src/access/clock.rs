@@ -43,7 +43,7 @@ pub(super) const LIFETIME: u64 = 12 * 60 * 60;
 #[derive(Clone)]
 pub(crate) struct Expiry {
     clock: Clock,
-    pub(super) utc: i64,
+    utc: i64,
     boot: Duration,
     ended: Arc<AtomicBool>,
 }
@@ -67,6 +67,21 @@ impl Expiry {
         }
         let wall = (self.utc - now.utc - 1) as u64;
         wall.min((self.boot - now.boot).as_secs())
+    }
+
+    // Both values must refer to the same instant, even immediately after
+    // the wall clock moves backwards. The elapsed-time limit never moves.
+    pub(super) fn window(&self) -> super::contract::Result<(std::time::SystemTime, i64)> {
+        let now = self.clock.read();
+        if self.expired(now) {
+            return Err(super::contract::UNAUTHENTICATED);
+        }
+        let seconds = u64::try_from(now.utc).map_err(|_| super::contract::UNAVAILABLE)?;
+        let date = std::time::UNIX_EPOCH + Duration::from_secs(seconds);
+        // Round up the last partial second, as Date only has second precision.
+        let left = self.boot - now.boot;
+        let elapsed_limit = now.utc + left.as_secs() as i64 + i64::from(left.subsec_nanos() != 0);
+        Ok((date, self.utc.min(elapsed_limit)))
     }
 
     pub(super) fn expired(&self, now: Time) -> bool {

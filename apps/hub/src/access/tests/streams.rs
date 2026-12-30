@@ -9,7 +9,7 @@ use std::{
 
 use super::*;
 use crate::access::{
-    channels::{Closed, Evidence, Pending, Target},
+    channels::{Closed, Ends, Evidence, Pending, Target},
     contract::{self, NOT_FOUND, UNAVAILABLE},
 };
 use crate::security;
@@ -118,14 +118,14 @@ impl Link {
     }
 }
 
-async fn refused(hub: &Hub, pending: Pending, target: &Target, expected: contract::Error) {
-    let (a, mut source) = duplex(1);
-    let (b, mut peer) = duplex(1);
-    let result = pending
-        .activate(&hub.access, target.clone(), [Box::new(a), Box::new(b)])
-        .await;
-    assert!(matches!(result,Err(error) if error==expected));
-    for side in [&mut source, &mut peer] {
+fn endpoints() -> (Ends, [DuplexStream; 2]) {
+    let (a, source) = duplex(1);
+    let (b, peer) = duplex(1);
+    ([Box::new(a), Box::new(b)], [source, peer])
+}
+
+async fn expect_eof(peers: [DuplexStream; 2]) {
+    for mut side in peers {
         assert_eq!(
             timeout(DEADLINE, side.read(&mut [0]))
                 .await
@@ -134,6 +134,13 @@ async fn refused(hub: &Hub, pending: Pending, target: &Target, expected: contrac
             0
         );
     }
+}
+
+async fn refused(hub: &Hub, pending: Pending, target: &Target, expected: contract::Error) {
+    let (ends, peers) = endpoints();
+    let result = pending.activate(&hub.access, target.clone(), ends).await;
+    assert!(matches!(result,Err(error) if error==expected));
+    expect_eof(peers).await;
 }
 
 // Hold transport readiness after the relay has read its chunk, optionally
@@ -282,6 +289,10 @@ async fn exclusion_under_backpressure_stops_exact_grants_before_acknowledgement(
     let second = b.issue(&group, "two").await;
     let t1 = b.bearer(field(&first, "token"));
     let t2 = b.bearer(field(&second, "token"));
+    assert!(matches!(
+        pending(&hub, &t1, &secondary).await,
+        Err(NOT_FOUND)
+    ));
     let mut controls = [
         link(&hub, &a, &primary).await,
         link(&hub, &b, &secondary).await,
@@ -393,6 +404,12 @@ async fn exclusion_under_backpressure_stops_exact_grants_before_acknowledgement(
     let db = store.read_only();
     let admin_id = admin_id.as_str().unwrap();
     let actor = actor.as_str().unwrap();
+    for target in [&primary, &secondary] {
+        assert!(db.prepare(
+            "SELECT 1 FROM access_events WHERE action='pending' AND result='denied'
+             AND reason='not_found' AND initiator=? AND space_id=? AND target_id=? AND grant_id IS NULL"
+        ).unwrap().exists(params![actor, target.space, target.id]).unwrap());
+    }
     assert!(
         db.prepare(
             "SELECT 1 FROM access_events WHERE action='remove_member' AND initiator=?
@@ -452,6 +469,7 @@ struct Challenge {
 
 impl Challenge {
     async fn start(hub: &Hub, key: &PublicKey) -> contract::Result<Self> {
+        let key = crate::access::credentials::canonical_key(key.clone())?;
         let public = key.to_openssh().unwrap();
         let registration = hub
             .access
@@ -464,12 +482,12 @@ impl Challenge {
                         |r| r.get(0),
                     )
                     .optional()?
-                    .ok_or(NOT_FOUND)
+                    .ok_or_else(|| owner.deny(crate::audit::Event::new("ssh_proof"), NOT_FOUND))
             })
             .await?;
         Ok(Self {
             registration,
-            key: key.clone(),
+            key,
             message: secret(),
         })
     }
@@ -486,9 +504,16 @@ impl Challenge {
         signature: SshSig,
         target: &Target,
     ) -> contract::Result<Pending> {
-        self.key
+        if self
+            .key
             .verify("access-test", self.message.as_bytes(), &signature)
-            .map_err(|_| contract::UNAUTHENTICATED)?;
+            .is_err()
+        {
+            return Err(hub
+                .access
+                .rejected("ssh_proof", contract::UNAUTHENTICATED)
+                .await);
+        }
         let proof = Evidence::Ssh {
             registration: self.registration,
             key: self.key.to_openssh().unwrap(),
@@ -534,7 +559,11 @@ async fn key_proofs_and_token_revocations_are_registration_specific() {
     ));
     let late = Challenge::start(&hub, first.public_key()).await.unwrap();
     let late_proof = late.sign(&first);
-    let key_open = signed(&hub, &first, &shared).await;
+    let mut device = first.public_key().clone();
+    device.set_comment("device");
+    let check = Challenge::start(&hub, &device).await.unwrap();
+    let signature = check.sign(&first);
+    let key_open = check.prove(&hub, signature, &shared).await.unwrap();
     let mut group_key = opening(&hub, signed(&hub, &first, &shared).await, &shared).await;
     let personal_key = opening(&hub, signed(&hub, &first, &private).await, &private).await;
     let mut control = opening(&hub, signed(&hub, &second, &shared).await, &shared).await;
@@ -576,6 +605,17 @@ async fn key_proofs_and_token_revocations_are_registration_specific() {
     }
     second_private.exchange().await;
     hub.shutdown().await.unwrap();
+    assert!(
+        store
+            .read_only()
+            .prepare(
+                "SELECT 1 FROM access_events WHERE action='ssh_proof' AND result='denied'
+         AND initiator='anonymous' AND reason='unauthenticated' AND credential_id IS NULL"
+            )
+            .unwrap()
+            .exists([])
+            .unwrap()
+    );
     assert!(store.read_only().prepare(
         "SELECT 1 FROM access_events WHERE attempt_id=? AND initiator=? AND credential_kind='ssh_key' AND credential_id=? AND action='open'"
     ).unwrap().exists(params![attempt,field(&actor,"actorId"),id(&registration)]).unwrap());
@@ -599,15 +639,60 @@ async fn pause(hub: &Hub) -> std::sync::mpsc::Sender<()> {
     release
 }
 
-// Poll through enqueue, then discard the receiver while the owner is paused.
-fn disconnect(future: impl Future) {
-    let mut request = std::pin::pin!(future);
+// Enqueue while the owner is paused. Retain the receiver only for tests
+// that deliberately delay collection of a reply.
+fn enqueue<T: Future>(future: T) -> Pin<Box<T>> {
+    let mut request = Box::pin(future);
     assert!(
         request
             .as_mut()
             .poll(&mut Context::from_waker(std::task::Waker::noop()))
             .is_pending()
     );
+    request
+}
+
+fn disconnect(future: impl Future) {
+    drop(enqueue(future));
+}
+
+#[tokio::test]
+async fn opening_timeout_covers_both_undelivered_replies() {
+    let store = Installation::new();
+    let (hub, time) = store.timed();
+    let user = Client::new(&hub).login("admin", &store.password).await;
+    let team = user.team("Team").await;
+    let target = object(&hub, &team).await;
+    let release = pause(&hub).await;
+    let registering = enqueue(pending(&hub, &user, &target));
+    release.send(()).unwrap();
+    // The owner has sent its response but the adapter has not received it.
+    assert_eq!(
+        hub.access
+            .call(false, |owner| Ok(owner.channels.len()))
+            .await,
+        Ok(1)
+    );
+    time.advance(30, 30);
+    let registration = registering.await;
+    assert!(matches!(registration, Err(NOT_FOUND)));
+
+    let ticket = pending(&hub, &user, &target).await.unwrap();
+    let release = pause(&hub).await;
+    let (ends, peers) = endpoints();
+    let opening = enqueue(ticket.activate(&hub.access, target, ends));
+    release.send(()).unwrap();
+    assert_eq!(
+        hub.access
+            .call(false, |owner| Ok(owner.channels.len()))
+            .await,
+        Ok(1)
+    );
+    time.advance(30, 30);
+    // Cleanup must work even when the opener is never scheduled again.
+    expect_eof(peers).await;
+    assert!(matches!(opening.await, Err(NOT_FOUND)));
+    hub.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -728,6 +813,21 @@ async fn pending_timeout_target_replacement_and_idle_expiry() {
     time.advance(30, 30);
     timeout(DEADLINE, late.stopped()).await.unwrap();
     refused(&hub, late, &target, NOT_FOUND).await;
+    let replaced = pending(&hub, &user, &target).await.unwrap();
+    let current_id = target.id.clone();
+    hub.access
+        .call(false, move |owner| {
+            owner.db.execute(
+                "UPDATE objects SET version=version+1 WHERE id=?",
+                [current_id],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert!(!replaced.is_stopped());
+    refused(&hub, replaced, &target, NOT_FOUND).await;
+    target.version += 1;
     let outdated = pending(&hub, &user, &target).await.unwrap();
     let old = link(&hub, &user, &target).await;
     let mismatch = pending(&hub, &user, &target).await.unwrap();
@@ -824,14 +924,16 @@ async fn worker_loss_stops_the_server_and_both_phases_without_unlocking_early() 
 
     if env::var_os("HUB_LOSS_TEST").is_none() {
         let root = tempfile::tempdir().unwrap();
+        let (_reader, writer) = crate::support::full_pipe();
         let mut process=crate::support::Process::spawn(
             Command::new(env::current_exe().unwrap()).args(["--exact","access::tests::streams::worker_loss_stops_the_server_and_both_phases_without_unlocking_early","--nocapture"])
-            .env("HUB_LOSS_TEST","1").current_dir(root.path()).stderr(std::process::Stdio::null()));
+            .env("HUB_LOSS_TEST","1").current_dir(root.path()).stderr(writer));
         process.after("Owner failed, server stopped");
         assert_eq!(process.wait().code(), Some(1));
         Store::open(&root.path().join("store")).unwrap();
         return;
     }
+    crate::install_panic_handler();
     let dir = Path::new("store");
     let password = secret();
     Store::init(dir, "admin", &password).unwrap();
@@ -873,4 +975,184 @@ async fn worker_loss_stops_the_server_and_both_phases_without_unlocking_early() 
     assert!(tokio::net::TcpStream::connect(addr).await.is_err());
     println!("Owner failed, server stopped");
     std::process::exit(1)
+}
+
+#[tokio::test]
+async fn password_change_stops_all_session_channels_but_not_tokens_or_keys() {
+    let store = Installation::new();
+    let hub = store.start();
+    let visitor = Client::new(&hub);
+    let first = visitor.login("admin", &store.password).await;
+    let second = visitor.login("admin", &store.password).await;
+    let personal = &first.get("/spaces").await["items"][0];
+    let target = object(&hub, id(personal)).await;
+    let token = first.issue(personal, "cli").await;
+    let key = PrivateKey::random(&mut rand_core::OsRng, ssh_key::Algorithm::Ed25519).unwrap();
+    first
+        .create(
+            "/me/ssh-keys",
+            json!({"publicKey":key.public_key().to_openssh().unwrap()}),
+        )
+        .await;
+    let mut cli = link(&hub, &visitor.bearer(field(&token, "token")), &target).await;
+    let mut ssh = opening(&hub, signed(&hub, &key, &target).await, &target).await;
+    let mut channels = Vec::new();
+    for session in [&first, &second] {
+        let mut live = link(&hub, session, &target).await;
+        live.exchange().await;
+        channels.push((live, pending(&hub, session, &target).await.unwrap()));
+    }
+    first
+        .call(
+            "PUT",
+            "/me/password",
+            json!({"currentPassword":store.password,"newPassword":secret()}),
+            204,
+        )
+        .await;
+    for (live, ticket) in channels {
+        assert!(ticket.is_stopped());
+        live.closed().await;
+        refused(&hub, ticket, &target, NOT_FOUND).await;
+    }
+    cli.exchange().await;
+    ssh.exchange().await;
+    hub.shutdown().await.unwrap();
+    cli.closed().await;
+    ssh.closed().await;
+}
+
+#[tokio::test]
+async fn expiry_during_open_audit_yields_a_single_denial_and_no_transport() {
+    let store = Installation::new();
+    let (hub, time) = store.timed();
+    let client = Client::new(&hub).login("admin", &store.password).await;
+    let team = client.team("Studio").await;
+    let target = object(&hub, &team).await;
+    let mut attempts = Vec::new();
+    for delay in [30, 1] {
+        if delay == 1 {
+            time.advance(43169, 43169);
+        }
+        let ticket = pending(&hub, &client, &target).await.unwrap();
+        attempts.push(ticket.attempt_id());
+        let (ready, point) = oneshot::channel();
+        let (release, resume) = std::sync::mpsc::channel();
+        hub.access
+            .call(false, move |owner| {
+                owner.opening_pause = Some(Pause { ready, resume });
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let (ends, peers) = endpoints();
+        let (access, observed) = (hub.access.clone(), target.clone());
+        let opened = tokio::spawn(async move { ticket.activate(&access, observed, ends).await });
+        timeout(DEADLINE, point).await.unwrap().unwrap();
+        time.advance(delay, delay as u64);
+        release.send(()).unwrap();
+        assert!(matches!(opened.await.unwrap(), Err(NOT_FOUND)));
+        expect_eof(peers).await;
+    }
+    hub.shutdown().await.unwrap();
+    let db = store.read_only();
+    for attempt in attempts {
+        let result: String = db
+            .query_one(
+                "SELECT result FROM access_events WHERE attempt_id=? AND action='open'",
+                [attempt],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(result, "denied");
+    }
+}
+
+#[tokio::test]
+async fn queued_open_owns_no_transport_after_a_priority_logout() {
+    let store = Installation::new();
+    let hub = store.start();
+    let client = Client::new(&hub).login("admin", &store.password).await;
+    let team = client.team("Studio").await;
+    let target = object(&hub, &team).await;
+    let pending = pending(&hub, &client, &target).await.unwrap();
+    let attempt = pending.attempt_id();
+    let (ends, peers) = endpoints();
+    let release = pause(&hub).await;
+    // The first pass picks up logout and a normal job. Stop the next
+    // normal job just after cleanup, with activate still in the queue.
+    disconnect(hub.access.call(false, |_| Ok(())));
+    let (ready, point) = oneshot::channel();
+    let (proceed, resume) = std::sync::mpsc::channel();
+    disconnect(hub.access.call(false, move |_| {
+        Pause { ready, resume }.wait();
+        Ok(())
+    }));
+    disconnect(pending.activate(&hub.access, target, ends));
+    disconnect(client.delete("/session"));
+    release.send(()).unwrap();
+    timeout(DEADLINE, point).await.unwrap().unwrap();
+    assert!(store.read_only().prepare(
+        "SELECT 1 FROM access_events WHERE attempt_id=? AND action='close' AND reason='revoked'"
+    ).unwrap().exists([attempt]).unwrap());
+    expect_eof(peers).await;
+    proceed.send(()).unwrap();
+    hub.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn shutdown_closes_both_phases_while_the_owner_is_busy() {
+    let store = Installation::new();
+    let hub = store.start();
+    let client = Client::new(&hub).login("admin", &store.password).await;
+    let team = client.team("Studio").await;
+    let target = object(&hub, &team).await;
+    let mut live = link(&hub, &client, &target).await;
+    live.exchange().await;
+    let waiting = pending(&hub, &client, &target).await.unwrap();
+    let release = pause(&hub).await;
+    hub.stop();
+    assert!(waiting.is_stopped());
+    live.closed().await;
+    release.send(()).unwrap();
+    hub.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn mass_expiry_closes_every_channel_before_writing_any_events() {
+    let store = Installation::new();
+    let (hub, time) = store.timed();
+    let visitor = Client::new(&hub);
+    let first = visitor.login("admin", &store.password).await;
+    let team = first.team("Studio").await;
+    let target = object(&hub, &team).await;
+    let mut links = vec![link(&hub, &first, &target).await];
+    for _ in 0..3 {
+        let session = visitor.login("admin", &store.password).await;
+        links.push(link(&hub, &session, &target).await);
+    }
+    // Hold only the writer lock. The clock sweep must not wait for SQLite
+    // between closing two endpoints of different sessions.
+    let mut db = Connection::open(store.root.path().join("data/hub.sqlite3")).unwrap();
+    let hold = db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .unwrap();
+    time.advance(43200, 43200);
+    timeout(Duration::from_secs(2), async {
+        for channel in links {
+            channel.closed().await;
+        }
+    })
+    .await
+    .unwrap();
+    hold.rollback().unwrap();
+    hub.shutdown().await.unwrap();
+    let count: i64 = db
+        .query_one(
+            "SELECT count(*) FROM access_events WHERE action='expire'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 4);
 }

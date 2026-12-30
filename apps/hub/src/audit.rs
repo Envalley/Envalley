@@ -86,6 +86,8 @@ pub fn local(
 #[derive(Default)]
 pub struct Denials(HashMap<(&'static str, &'static str), (Duration, i64)>);
 
+const WINDOW: Duration = Duration::from_secs(10);
+
 impl Denials {
     pub fn record(
         &mut self,
@@ -98,18 +100,22 @@ impl Denials {
     ) -> Result<()> {
         event.result = "denied";
         event.reason = reason;
-        if event.initiator == "anonymous" {
-            let key = (event.action, reason);
-            if let Some((until, count)) = self.0.get_mut(&key)
-                && elapsed < *until
-            {
-                *count += 1;
-                return Ok(());
-            }
-            self.flush(db, history, now, elapsed)?;
-            self.0.insert(key, (elapsed + Duration::from_secs(10), 0));
+        if event.initiator != "anonymous" {
+            return event.write(db, history, now);
         }
-        event.write(db, history, now)
+        let key = (event.action, reason);
+        let mut flushed = Ok(());
+        if self.0.get(&key).is_some_and(|(until, _)| elapsed >= *until) {
+            flushed = self.flush(db, history, now, elapsed);
+        }
+        if let Some((_, count)) = self.0.get_mut(&key) {
+            *count = count.saturating_add(1);
+            return flushed;
+        }
+        let first = event.write(db, history, now);
+        self.0
+            .insert(key, (elapsed + WINDOW, i64::from(first.is_err())));
+        first.and(flushed)
     }
 
     pub fn flush(
@@ -120,15 +126,17 @@ impl Denials {
         elapsed: Duration,
     ) -> Result<()> {
         let mut result = Ok(());
-        self.0.retain(|&(action, reason), &mut (until, count)| {
-            if elapsed < until {
+        self.0.retain(|&(action, reason), (until, count)| {
+            if elapsed < *until {
                 return true;
             }
-            if count > 0 {
+            if *count > 0 {
                 let mut summary = Event::new(action);
                 summary.result = "denied";
                 summary.reason = reason;
-                if let Err(error) = summary.insert(db, history, now, count) {
+                if let Err(error) = summary.insert(db, history, now, *count) {
+                    // Bound retries even when the owner wakes up for every request.
+                    *until = elapsed.saturating_add(WINDOW);
                     result = Err(error);
                     return true;
                 }
@@ -181,7 +189,6 @@ pub fn inspect(db: &Connection) -> anyhow::Result<String> {
 // Inspection can run against an inconsistent store. Never interpolate
 // arbitrary database text (including terminal escapes) in diagnostics.
 const VOCABULARY: &[&str] = &[
-    "request",
     "session",
     "token",
     "automation",
@@ -247,3 +254,39 @@ const VOCABULARY: &[&str] = &[
     "payload_too_large",
     "unsupported_media_type",
 ];
+
+#[test]
+fn unavailable_denial_summaries_keep_count_and_back_off_until_the_next_window() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(include_str!("schema.sql")).unwrap();
+    let mut denials = Denials::default();
+    let history = id();
+    let deny = |denials: &mut Denials, at| {
+        denials.record(
+            &db,
+            &history,
+            0,
+            Duration::from_secs(at),
+            Event::new("sign_in"),
+            "forbidden",
+        )
+    };
+    deny(&mut denials, 0).unwrap();
+    deny(&mut denials, 1).unwrap();
+    db.pragma_update(None, "query_only", true).unwrap();
+    assert!(deny(&mut denials, 10).is_err());
+    // Neither the periodic sweep nor another request retries on a busy disk.
+    for at in 11..20 {
+        denials
+            .flush(&db, &history, 0, Duration::from_secs(at))
+            .unwrap();
+        deny(&mut denials, at).unwrap();
+    }
+    db.pragma_update(None, "query_only", false).unwrap();
+    deny(&mut denials, 20).unwrap();
+    let totals:(i64,i64)=db.query_one(
+        "SELECT count(*),sum(suppressed) FROM access_events WHERE action='sign_in' AND reason='forbidden'",
+        [],|row|Ok((row.get(0)?,row.get(1)?))
+    ).unwrap();
+    assert_eq!(totals, (3, 11));
+}

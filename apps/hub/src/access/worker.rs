@@ -12,6 +12,7 @@ use url::Url;
 
 use super::{
     Owner,
+    channels::Registry,
     clock::Clock,
     contract::{Result, UNAVAILABLE},
 };
@@ -65,11 +66,6 @@ impl Access {
         self.worker.unpark();
         result.await.unwrap_or(Err(UNAVAILABLE))
     }
-
-    fn stop(&self) {
-        self.queue.lock().unwrap().stopping = true;
-        self.worker.unpark();
-    }
 }
 
 pub struct Hub {
@@ -78,6 +74,7 @@ pub struct Hub {
     status: Status,
     handle: Option<JoinHandle<anyhow::Result<()>>>,
     directory: File,
+    channels: Arc<Registry>,
 }
 
 impl Hub {
@@ -103,11 +100,13 @@ impl Hub {
         let queue = Arc::new(Mutex::new(Queue::default()));
         let requests = queue.clone();
         let (life, stopped) = watch::channel(());
+        let channels = Arc::new(Registry::default());
+        let registry = channels.clone();
         let public = origin.to_owned();
         let handle = thread::Builder::new()
             .name("access".into())
             .spawn(move || {
-                let owner = Owner::new(db, history_id, public, clock);
+                let owner = Owner::new(db, history_id, public, clock, registry);
                 run(requests, owner, life)
             })?;
         let access = Access {
@@ -124,6 +123,7 @@ impl Hub {
             status,
             handle: Some(handle),
             directory,
+            channels,
         })
     }
 
@@ -132,7 +132,12 @@ impl Hub {
     }
 
     pub(crate) fn stop(&self) {
-        self.access.stop();
+        // Never wait on an in-flight database operation to stop forwarding.
+        let mut queue = self.access.queue.lock().unwrap();
+        queue.stopping = true;
+        self.channels.stop();
+        drop(queue);
+        self.access.worker.unpark();
     }
 
     pub(crate) async fn owner_lost(&self) {
@@ -166,21 +171,29 @@ impl Drop for Hub {
     }
 }
 
-struct Exit(Arc<Mutex<Queue>>, watch::Sender<()>);
+struct Exit {
+    queue: Arc<Mutex<Queue>>,
+    life: watch::Sender<()>,
+    channels: Arc<Registry>,
+}
 
 impl Drop for Exit {
     fn drop(&mut self) {
-        let mut queue = self.0.lock().unwrap();
+        self.life.send_replace(());
+        self.channels.stop();
+        let mut queue = self.queue.lock().unwrap();
         queue.stopping = true;
         queue.priority.clear();
         queue.ordinary.clear();
-        self.1.send_replace(());
     }
 }
 
 fn run(queue: Arc<Mutex<Queue>>, mut owner: Owner, life: watch::Sender<()>) -> anyhow::Result<()> {
-    let _exit = Exit(queue.clone(), life);
-    let mut closing = false;
+    let _exit = Exit {
+        queue: queue.clone(),
+        life,
+        channels: owner.channels.clone(),
+    };
     loop {
         let (stopping, priority, ordinary) = {
             let mut queue = queue.lock().unwrap();
@@ -190,10 +203,6 @@ fn run(queue: Arc<Mutex<Queue>>, mut owner: Owner, life: watch::Sender<()>) -> a
                 queue.ordinary.pop_front(),
             )
         };
-        if stopping && !closing {
-            owner.stop();
-            closing = true;
-        }
         owner.maintain();
         if priority.is_none() && ordinary.is_none() {
             if stopping {

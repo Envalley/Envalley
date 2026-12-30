@@ -12,6 +12,7 @@ argon2 = "0.5.3"
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
 base64 = "0.22"
 getrandom = "0.4"
+httpdate = "1"
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1.23", features = ["tokio", "service"] }
 rusqlite = { version = "0.44.0", default-features = false, features = ["bundled", "cache"] }

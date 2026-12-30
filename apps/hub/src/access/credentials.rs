@@ -10,20 +10,24 @@ use super::{
 };
 use crate::{
     audit::Event,
-    security::{Purpose, id, timestamp},
+    security::{Purpose, id, timestamp, valid_id},
 };
 
 fn public_key(raw: &str) -> Result<(String, String)> {
     if raw.contains(['\r', '\n', '\0']) {
         return Err(BAD_REQUEST);
     }
-    let mut key = PublicKey::from_openssh(raw).map_err(|_| BAD_REQUEST)?;
+    let key = canonical_key(PublicKey::from_openssh(raw).map_err(|_| BAD_REQUEST)?)?;
+    let canonical = key.to_openssh().map_err(|_| BAD_REQUEST)?;
+    Ok((canonical, key.fingerprint(HashAlg::Sha256).to_string()))
+}
+
+pub(super) fn canonical_key(mut key: PublicKey) -> Result<PublicKey> {
     if key.algorithm() != Algorithm::Ed25519 {
         return Err(BAD_REQUEST);
     }
     key.set_comment("");
-    let canonical = key.to_openssh().map_err(|_| BAD_REQUEST)?;
-    Ok((canonical, key.fingerprint(HashAlg::Sha256).to_string()))
+    Ok(key)
 }
 
 pub(super) fn manage(
@@ -57,6 +61,9 @@ pub(super) fn manage(
         }
         Command::Issue(input) => {
             let name = name(&input.name)?;
+            if !valid_id(&input.space_id) || !valid_id(&input.membership_id) {
+                return Err(BAD_REQUEST);
+            }
             let membership = user.grant(db, &input.space_id)?;
             event.space = Some(input.space_id.clone());
             if membership != input.membership_id {

@@ -1,7 +1,7 @@
 use axum::{
     Json, Router,
-    body::to_bytes,
-    extract::{Request, State},
+    body::Bytes,
+    extract::{DefaultBodyLimit, FromRequest, Request, State},
     http::{HeaderMap, Method, StatusCode, header},
     middleware::map_response,
     response::{IntoResponse, Response},
@@ -53,85 +53,94 @@ impl Input<'_> {
 
 type Parse = fn(&Input<'_>) -> Result<Command>;
 
-fn route(method: MethodFilter, parse: Parse) -> MethodRouter<App> {
+fn route(method: MethodFilter, action: &'static str, parse: Parse) -> MethodRouter<App> {
     on(
         method,
-        move |State(app): State<App>, req: Request| async move { app.answer(req, parse).await },
+        move |State(app): State<App>, req: Request| async move { app.answer(req, action, parse).await },
     )
 }
 
 pub(crate) fn routes(hub: &Hub) -> Router {
-    let get = |f: Parse| route(MethodFilter::GET, f);
-    let post = |f: Parse| route(MethodFilter::POST, f);
-    let delete = |f: Parse| route(MethodFilter::DELETE, f);
+    let get = |action, f: Parse| route(MethodFilter::GET, action, f);
+    let post = |action, f: Parse| route(MethodFilter::POST, action, f);
+    let delete = |action, f: Parse| route(MethodFilter::DELETE, action, f);
     Router::new()
         .route(
             "/api/session",
-            get(|_| Ok(Command::Session))
-                .merge(post(|r| Ok(Command::SignIn(r.json()?))))
-                .merge(delete(|_| Ok(Command::SignOut))),
+            get("get_session", |_| Ok(Command::Session))
+                .merge(post("sign_in", |r| Ok(Command::SignIn(r.json()?))))
+                .merge(delete("sign_out", |_| Ok(Command::SignOut))),
         )
-        .route("/api/me", get(|_| Ok(Command::Me)))
+        .route("/api/me", get("get_actor", |_| Ok(Command::Me)))
         .route(
             "/api/me/password",
-            route(MethodFilter::PUT, |r| {
+            route(MethodFilter::PUT, "change_password", |r| {
                 Ok(Command::ChangePassword(r.json()?))
             }),
         )
         .route(
             "/api/me/tokens",
-            get(|_| Ok(Command::Tokens)).merge(post(|r| Ok(Command::Issue(r.json()?)))),
+            get("list_tokens", |_| Ok(Command::Tokens))
+                .merge(post("issue_token", |r| Ok(Command::Issue(r.json()?)))),
         )
         .route(
             "/api/me/tokens/{id}",
-            delete(|r| Ok(Command::Revoke(r.id()))),
+            delete("revoke_token", |r| Ok(Command::Revoke(r.id()))),
         )
         .route(
             "/api/me/ssh-keys",
-            get(|_| Ok(Command::Keys)).merge(post(|r| Ok(Command::Register(r.json()?)))),
+            get("list_keys", |_| Ok(Command::Keys))
+                .merge(post("register_key", |r| Ok(Command::Register(r.json()?)))),
         )
         .route(
             "/api/me/ssh-keys/{id}",
-            delete(|r| Ok(Command::RemoveKey(r.id()))),
+            delete("remove_key", |r| Ok(Command::RemoveKey(r.id()))),
         )
-        .route("/api/spaces", get(|_| Ok(Command::Spaces)))
-        .route("/api/spaces/{space}", get(|r| Ok(Command::Read(r.id()))))
+        .route("/api/spaces", get("list_spaces", |_| Ok(Command::Spaces)))
+        .route(
+            "/api/spaces/{space}",
+            get("read_space", |r| Ok(Command::Read(r.id()))),
+        )
         .route(
             "/api/admin/spaces",
-            get(|_| Ok(Command::Teams)).merge(post(|r| Ok(Command::Create(r.json()?)))),
+            get("list_teams", |_| Ok(Command::Teams))
+                .merge(post("create_team", |r| Ok(Command::Create(r.json()?)))),
         )
         .route(
             "/api/admin/spaces/{space}/access",
-            get(|r| Ok(r.team(Team::Access))),
+            get("read_access", |r| Ok(r.team(Team::Access))),
         )
         .route(
             "/api/admin/spaces/{space}/members",
-            post(|r| Ok(r.team(Team::Add(r.json()?)))),
+            post("add_member", |r| Ok(r.team(Team::Add(r.json()?)))),
         )
         .route(
             "/api/admin/spaces/{space}/members/{id}",
-            delete(|r| Ok(r.team(Team::Remove(r.id())))),
+            delete("remove_member", |r| Ok(r.team(Team::Remove(r.id())))),
         )
         .route(
             "/api/admin/spaces/{space}/invitations",
-            post(|r| Ok(r.team(Team::Invite(r.json()?)))),
+            post("invite", |r| Ok(r.team(Team::Invite(r.json()?)))),
         )
         .route(
             "/api/admin/spaces/{space}/invitations/{id}",
-            delete(|r| Ok(r.team(Team::Cancel(r.id())))),
+            delete("cancel_invitation", |r| Ok(r.team(Team::Cancel(r.id())))),
         )
         .route(
             "/api/admin/spaces/{space}/automations",
-            post(|r| Ok(r.team(Team::Automate(r.json()?)))),
+            post("create_automation", |r| {
+                Ok(r.team(Team::Automate(r.json()?)))
+            }),
         )
         .route(
             "/api/admin/spaces/{space}/automations/{actor}",
-            delete(|r| Ok(r.team(Team::Revoke(r.id())))),
+            delete("revoke_automation", |r| Ok(r.team(Team::Revoke(r.id())))),
         )
         .route(
             "/api/invitations/accept",
-            post(|r| Ok(Command::Accept(r.json()?))),
+            post("accept_invitation", |r| Ok(Command::Accept(r.json()?))),
         )
+        .layer(DefaultBodyLimit::max(16 * 1024))
         .layer(map_response(|mut response: Response| async move {
             if response.status() == StatusCode::METHOD_NOT_ALLOWED {
                 let mut error =
@@ -207,14 +216,13 @@ impl App {
     }
 
     async fn parse(&self, req: Request, parse: Parse) -> Result<(Credentials, Command)> {
-        let (parts, body) = req.into_parts();
         let credentials = self.credentials(
-            &parts.headers,
-            matches!(parts.method, Method::GET | Method::HEAD),
+            req.headers(),
+            matches!(*req.method(), Method::GET | Method::HEAD),
         )?;
-        let json = matches!(parts.method, Method::POST | Method::PUT);
+        let json = matches!(*req.method(), Method::POST | Method::PUT);
         if json
-            && !one(&parts.headers, "content-type").is_some_and(|v| {
+            && !one(req.headers(), "content-type").is_some_and(|v| {
                 v.split(';')
                     .next()
                     .unwrap()
@@ -224,41 +232,57 @@ impl App {
         {
             return Err(Error::new(415, "unsupported_media_type"));
         }
-        let bytes = to_bytes(body, 16 * 1024)
-            .await
-            .map_err(|_| Error::new(413, "payload_too_large"))?;
+        let uri = req.uri().clone();
+        let bytes = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            Bytes::from_request(req, &()),
+        )
+        .await
+        .map_err(|_| BAD_REQUEST)?
+        .map_err(|error| match error.status() {
+            StatusCode::PAYLOAD_TOO_LARGE => Error::new(413, "payload_too_large"),
+            _ => BAD_REQUEST,
+        })?;
         if !json && !bytes.is_empty() {
             return Err(BAD_REQUEST);
         }
         let input = Input {
-            path: parts.uri.path(),
+            path: uri.path(),
             bytes: &bytes,
         };
         Ok((credentials, parse(&input)?))
     }
 
-    async fn answer(&self, req: Request, parse: Parse) -> Response {
+    async fn answer(&self, req: Request, action: &'static str, parse: Parse) -> Response {
         let path = req.uri().path();
         let bearer = matches!(path, "/api/me" | "/api/spaces") || path.starts_with("/api/spaces/");
         let result = match self.parse(req, parse).await {
-            Ok((credentials, command)) => self.access.execute(credentials, command).await,
-            Err(error) => Err(self.access.rejected(error).await),
+            Ok((credentials, command)) => self.access.execute(action, credentials, command).await,
+            Err(error) => Err(self.access.rejected(action, error).await),
         };
         match result {
             Ok(api::Response::Ok(value)) => Json(value).into_response(),
             Ok(api::Response::Done) => StatusCode::NO_CONTENT.into_response(),
             Ok(api::Response::Created(value)) => (StatusCode::CREATED, Json(value)).into_response(),
-            Ok(api::Response::SignedIn {
+            Ok(api::Response::Session {
                 snapshot,
+                date,
                 cookie,
-                expiry,
             }) => {
-                let ttl = expiry.remaining();
-                (
-                    [(header::SET_COOKIE, self.set_cookie(&cookie, ttl))],
+                // Use the time of this snapshot. An HTTP server's cached
+                // Date can outlive a correction of the system clock.
+                let mut reply = (
+                    [(header::DATE, httpdate::fmt_http_date(date))],
                     Json(snapshot),
                 )
-                    .into_response()
+                    .into_response();
+                if let Some((value, expiry)) = cookie {
+                    reply.headers_mut().insert(
+                        header::SET_COOKIE,
+                        self.set_cookie(&value, expiry.remaining()).parse().unwrap(),
+                    );
+                }
+                reply
             }
             Ok(api::Response::SignedOut) => (
                 StatusCode::NO_CONTENT,

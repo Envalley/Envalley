@@ -11,6 +11,7 @@ use rustix::{
     termios::{LocalModes, OptionalActions, Termios, tcgetattr, tcsetattr},
 };
 use tokio::signal::unix::{SignalKind, signal};
+use unicode_normalization::UnicodeNormalization;
 
 // Leave room for decomposed Unicode before normalization. Reject a full Linux
 // canonical line rather than accepting a prefix truncated by the terminal.
@@ -38,7 +39,10 @@ async fn read_credentials(initializing: bool) -> Result<(String, String)> {
         };
         (login, line(&mut input)?, line(&mut input)?)
     };
-    ensure!(password == confirmation, "Passwords do not match");
+    ensure!(
+        password.nfc().eq(confirmation.nfc()),
+        "Passwords do not match"
+    );
     Ok((login, password))
 }
 

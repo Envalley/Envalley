@@ -18,6 +18,7 @@ use tokio::{
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
+    app_hub::install_panic_handler();
     match run().await {
         Ok(code) => code,
         Err(error) => {
@@ -73,7 +74,9 @@ async fn run() -> Result<ExitCode> {
         ("reset-password", 3) => {
             let login = args[2].to_str().filter(|v| !v.is_empty()).context(usage)?;
             let password = input::reset().await?;
-            Store::reset_password(dir, login, &password).context("Cannot reset password")?;
+            Store::reset_password(dir, login, &password).context(
+                "Cannot reset password. Preserve the installation directory and run inspect before retrying",
+            )?;
             report_result(
                 io::stdout(),
                 "Password reset. Review access with inspect before starting the Hub.".into(),
@@ -115,7 +118,11 @@ async fn start(addr: SocketAddr, store: Store) -> Result<()> {
     let mut terminate = signal(SignalKind::terminate())?;
     let configured = match env::var("ENVALLEY_PUBLIC_ORIGIN") {
         Ok(value) => Some(value),
-        Err(VarError::NotPresent) if addr.ip().is_loopback() => None,
+        Err(VarError::NotPresent)
+            if addr.ip() == Ipv4Addr::LOCALHOST || addr.ip() == std::net::Ipv6Addr::LOCALHOST =>
+        {
+            None
+        }
         _ => bail!("Set ENVALLEY_PUBLIC_ORIGIN for the public address"),
     };
     let listener = TcpListener::bind(addr)

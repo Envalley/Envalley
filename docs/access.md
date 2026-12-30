@@ -96,7 +96,11 @@ to establish the current context. Send `X-CSRF-Token` with that cookie on
 other private reads and session changes. All writes, including sign-in and
 accepting an invitation, require the exact `Origin` and `X-Envalley-Request: 1`.
 Send JSON objects up to 16 KiB on POST and PUT. Do not send request bodies
-on other methods.
+on other methods. Complete the body within 30 seconds. Keep the clock on
+the proxy synchronized with the Hub and preserve the Hub's `Date` header.
+The browser schedules a fresh check using the difference between `expiresAt`
+and `Date`, even when the client clock differs. Turning back the Hub clock
+cannot extend a session past 12 hours of elapsed time.
 
 For example, after signing in, use `GET /api/admin/spaces/{spaceId}/access`
 to read the current revision. If it is 4, the body for
@@ -151,10 +155,18 @@ server {
     error_log /dev/null crit;
     client_max_body_size 32k;
     client_body_buffer_size 32k;
+    error_page 413 = @too_large;
     if ($http_host != "hub.example.test") { return 421; }
+
+    location @too_large {
+        default_type application/json;
+        add_header Cache-Control no-store always;
+        return 413 '{"error":"payload_too_large"}';
+    }
 
     location / {
         proxy_pass http://127.0.0.1:8080;
+        proxy_pass_header Date;
         proxy_http_version 1.1;
         proxy_set_header Host $http_host;
         proxy_set_header Connection "";

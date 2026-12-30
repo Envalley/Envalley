@@ -7,19 +7,24 @@ use hyper_util::{
     rt::{TokioIo, TokioTimer},
     service::TowerToHyperService,
 };
+use rustix::io::Errno;
 use tokio::{
     net::{TcpListener, TcpStream},
     sync::watch,
     task::JoinSet,
-    time::timeout,
+    time::{Instant, sleep_until, timeout},
 };
 
 use crate::Hub;
+
+// Bound sockets and parser buffers separately from the decision queue.
+const MAX_CONNECTIONS: usize = 256;
 
 async fn handle_connection(stream: TcpStream, routes: Router, mut closing: watch::Receiver<()>) {
     let service = TowerToHyperService::new(routes);
     let connection = http1::Builder::new()
         .timer(TokioTimer::new())
+        .header_read_timeout(Duration::from_secs(30))
         .serve_connection(TokioIo::new(stream), service);
     tokio::pin!(connection);
     tokio::select! {
@@ -41,6 +46,7 @@ pub async fn serve(
 ) -> Result<()> {
     let (closing, _) = watch::channel(());
     let mut connections = JoinSet::new();
+    let mut retry_at = None;
     tokio::pin!(stop);
     let result = loop {
         tokio::select! {
@@ -52,19 +58,33 @@ pub async fn serve(
                     break Err(anyhow::anyhow!("HTTP connection task failed"));
                 }
             }
-            accepted = listener.accept() => match accepted {
+            accepted = async {
+                if let Some(deadline) = retry_at {
+                    sleep_until(deadline).await;
+                }
+                listener.accept().await
+            }, if connections.len() < MAX_CONNECTIONS => match accepted {
                 Ok((stream, _)) => {
+                    retry_at = None;
                     connections.spawn(handle_connection(stream, routes.clone(), closing.subscribe()));
                 }
                 Err(error) if matches!(error.kind(),
                     ErrorKind::ConnectionAborted | ErrorKind::ConnectionReset | ErrorKind::Interrupted
                 ) => continue,
+                Err(error) if matches!(Errno::from_io_error(&error),
+                    Some(Errno::MFILE | Errno::NFILE | Errno::NOBUFS | Errno::NOMEM)
+                ) => {
+                    // Keep serving existing sessions and polling stop signals.
+                    retry_at = Some(Instant::now() + Duration::from_millis(100));
+                }
                 Err(error) => break Err(error.into()),
             }
         }
     };
     drop(listener);
     hub.stop();
+    #[cfg(test)]
+    let started = Instant::now();
     drop(closing);
     if result.is_err()
         || timeout(Duration::from_secs(5), async {
@@ -75,6 +95,8 @@ pub async fn serve(
     {
         connections.shutdown().await;
     }
+    #[cfg(test)]
+    tests::check_network_wait(started.elapsed());
     hub.shutdown().await?;
     result
 }

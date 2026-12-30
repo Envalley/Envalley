@@ -40,8 +40,9 @@ lets independent installations coexist. It does not isolate a service from
 other services on that host.
 
 Set `HOST` to a listening IP address and `PORT` to a decimal number from 0
-through 65535. Port 0 selects a free port. A non-loopback listener requires
-an explicit `ENVALLEY_PUBLIC_ORIGIN`. The Hub speaks HTTP. Keep the listener
+through 65535. Port 0 selects a free port. Only `127.0.0.1` and `::1` use the
+automatic localhost URL. Set `ENVALLEY_PUBLIC_ORIGIN` for any other address.
+The Hub speaks HTTP. Keep the listener
 private and terminate TLS at the [proxy](docs/access.md#network-access).
 Stop with Ctrl+C or SIGTERM and wait for exit. Allow five seconds for slow
 HTTP connections plus time to finish accepted changes on disk.
@@ -63,6 +64,9 @@ HTTP connections plus time to finish accepted changes on disk.
   Links and individual mounts for those files are rejected. Never edit or
   replace them while the Hub runs. The local operator has direct control of
   the installation. Granting Web access does not confer that authority.
+- Keep the operator's original local record independent of any database
+  copy. Never use a record supplied with a copy as proof of the installation.
+  Matching IDs cannot distinguish an older copy of the same history.
 
 Stop the Hub before either operator command.
 
