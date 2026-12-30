@@ -35,18 +35,14 @@ export function ClientApp() {
       setStatus('error');
     }, 5000);
 
-    getStatus(signal).then(
-      (data) => {
-        if (!signal.aborted) {
-          setStatus(data);
-        }
-      },
-      () => {
-        if (!signal.aborted) {
-          setStatus('error');
-        }
-      },
-    );
+    function finish(result: HubStatus | 'error') {
+      clearTimeout(timeout);
+      if (!signal.aborted) {
+        setStatus(result);
+      }
+    }
+
+    getStatus(signal).then(finish, () => finish('error'));
     return () => {
       clearTimeout(timeout);
       controller.abort();

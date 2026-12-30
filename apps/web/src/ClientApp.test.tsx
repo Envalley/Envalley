@@ -17,7 +17,10 @@ function expectError() {
   expect(screen.queryByText('Connected')).toBeNull();
   expect(screen.queryByText('Store ID')).toBeNull();
   expect(screen.queryByText('Run ID')).toBeNull();
-  expect(screen.queryByText(/private detail/)).toBeNull();
+  const text = screen.getByRole('main').textContent;
+  expect(text).not.toContain(example.storeId);
+  expect(text).not.toContain(example.runId);
+  expect(text).not.toContain('private detail');
 }
 
 it('announces loading and then both IDs from the response without polling', async () => {
@@ -66,6 +69,21 @@ it('recovers from a network failure with one new request', async () => {
   await screen.findByText('Connected');
   expect(screen.getByText(example.runId)).toBeDefined();
   expect(request).toHaveBeenCalledTimes(2);
+});
+
+it('keeps a completed response when rendering crosses the deadline', async () => {
+  vi.useFakeTimers();
+  const response = Promise.withResolvers<Response>();
+  vi.stubGlobal('fetch', vi.fn().mockReturnValue(response.promise));
+  render(<ClientApp />);
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(4999);
+    response.resolve(Response.json(example));
+    await vi.advanceTimersByTimeAsync(1);
+  });
+  expect(screen.getByRole('status').textContent).toContain('Connected');
+  expect(screen.getByText(example.storeId)).toBeDefined();
+  expect(screen.getByText(example.runId)).toBeDefined();
 });
 
 it('times out at five seconds, accepts keyboard retry and ignores a late answer', async () => {
