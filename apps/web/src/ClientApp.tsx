@@ -58,7 +58,11 @@ function Access({
   const feedback = useRef<HTMLDivElement>(null);
   const heading = useRef<HTMLHeadingElement>(null);
   useLayoutEffect(() => {
-    if (restoreFocus.current === 'none' || (view.kind === 'dashboard' && view.busy)) {
+    if (
+      restoreFocus.current === 'none' ||
+      view.kind === 'waiting' ||
+      (view.kind === 'dashboard' && view.busy)
+    ) {
       return;
     }
     const mode = restoreFocus.current;

@@ -79,12 +79,14 @@ pub async fn serve(
     routes: Router,
     hub: Hub,
     stop: impl Future<Output = ()>,
+    on_ready: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     serve_with_limit(
         listener,
         routes,
         hub,
         stop,
+        on_ready,
         MAX_CONNECTIONS,
         Duration::from_secs(5),
         TCP_USER_TIMEOUT_MS,
@@ -92,18 +94,26 @@ pub async fn serve(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn serve_with_limit(
     listener: TcpListener,
     routes: Router,
     hub: Hub,
     stop: impl Future<Output = ()>,
+    on_ready: impl FnOnce() -> Result<()>,
     limit: usize,
     drain_timeout: Duration,
     user_timeout_ms: u32,
 ) -> Result<()> {
     // Accepted sockets inherit the Linux limit on unacknowledged or
     // zero-window writes. An idle database decision has no such deadline.
-    rustix::net::sockopt::set_tcp_user_timeout(&listener, user_timeout_ms)?;
+    if let Err(error) = rustix::net::sockopt::set_tcp_user_timeout(&listener, user_timeout_ms)
+        .map_err(anyhow::Error::from)
+        .and_then(|()| on_ready())
+    {
+        let _ = hub.shutdown().await;
+        return Err(error);
+    }
     let (closing, _) = watch::channel(());
     let mut connections = JoinSet::new();
     let mut retry_at = None;

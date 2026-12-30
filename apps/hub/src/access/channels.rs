@@ -478,6 +478,7 @@ impl Pending {
                         if !owner.channels.contains(&attempt, &gate) || observed != before.target {
                             return Err(NOT_FOUND);
                         }
+                        gate.check_opening()?;
                         let (after, _) = owner.binding(
                             &mut event,
                             &proof,

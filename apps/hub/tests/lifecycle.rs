@@ -527,7 +527,7 @@ fn missing_invalid_and_read_only_stores_are_not_repaired() {
     let bytes = b"something other than SQLite";
     fs::write(&db, bytes).unwrap();
     fs::set_permissions(&db, Permissions::from_mode(0o600)).unwrap();
-    let unchanged = || assert_eq!(fs::read(&db).unwrap(), bytes);
+    let unchanged = || assert!(fs::read(&db).unwrap() == bytes, "database bytes changed");
     reject_twice(&db, "Expected a data directory", unchanged);
     reject_twice(&dir, "Cannot read hub.sqlite3", unchanged);
     reset_fails(&dir, "Cannot read hub.sqlite3");
@@ -1077,4 +1077,19 @@ fn init_strips_inherited_setgid_bit_from_parent_directory() {
     assert_eq!(output.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&output.stderr).contains("mode 0700"));
     assert_eq!(fs::metadata(&dir).unwrap().mode() & 0o7777, 0o2700);
+
+    // A FIFO in place of the parent directory must fail immediately without blocking.
+    let pipe = root.path().join("pipe");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&pipe)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut cmd = hub();
+    cmd.arg("init").arg(pipe.join("store"));
+    let mut proc = run(&mut cmd, &credentials("admin"));
+    let status = proc.wait_within(Duration::from_secs(3));
+    assert!(!status.success());
 }

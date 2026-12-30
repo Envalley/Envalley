@@ -189,7 +189,7 @@ pub(super) fn manage(
                 Team::Automate(a) => Some(a.revision),
                 _ => None,
             };
-            if expected.is_some_and(|r| r < 1) {
+            if expected.is_some_and(|r| !(1..=9_007_199_254_740_991).contains(&r)) {
                 return Err(BAD_REQUEST);
             }
             if expected.is_some_and(|r| r != revision) {

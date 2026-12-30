@@ -2707,9 +2707,12 @@ it('announces reveal via persistent status without secret, respects moved focus,
     });
     page();
     await screen.findByText('Actor ID');
-    const liveStatus = document.querySelector('span.unica-visually-hidden[role="status"]');
-    expect(liveStatus).not.toBeNull();
-    expect(liveStatus?.textContent).toBe('');
+    const liveStatus = document.querySelector<HTMLElement>(
+      'span.unica-visually-hidden[role="status"]',
+    );
+    expect(liveStatus !== null).toBe(true);
+    expect(screen.queryAllByRole('status').includes(liveStatus!)).toBe(true);
+    expect(liveStatus?.textContent === '').toBe(true);
     input('Token name', token.name);
     if (dismissBy === 'keyboard') {
       click('Create token');
@@ -2726,21 +2729,26 @@ it('announces reveal via persistent status without secret, respects moved focus,
     );
     const heading = document.querySelector('h2');
     expect(liveStatus?.isConnected).toBe(true);
-    expect(liveStatus?.textContent).toBe(expectedTitle);
-    const statuses = screen.getAllByRole('status');
+    expect(screen.queryAllByRole('status').includes(liveStatus!)).toBe(true);
+    expect(liveStatus?.textContent === expectedTitle).toBe(true);
+    const statuses = screen.queryAllByRole('status');
     expect(statuses.every((node) => !(node.textContent ?? '').includes(secret))).toBe(true);
     if (dismissBy === 'keyboard') {
       expect(document.activeElement).toBe(button('Account'));
-      const dismiss = button('Dismiss');
-      dismiss.focus();
+      const dismiss = document.querySelector<HTMLButtonElement>('button[data-dismiss]');
+      expect(dismiss !== null).toBe(true);
+      dismiss!.focus();
       await user.keyboard('{Enter}');
     } else {
       expect(document.activeElement).toBe(heading);
-      await user.click(button('Dismiss'));
+      const dismiss = document.querySelector<HTMLButtonElement>('button[data-dismiss]');
+      expect(dismiss !== null).toBe(true);
+      await user.click(dismiss!);
     }
-    expect(document.querySelector('code.secret')).toBeNull();
+    expect(document.querySelector('code.secret') === null).toBe(true);
     expect(liveStatus?.isConnected).toBe(true);
-    expect(liveStatus?.textContent).toBe('');
+    expect(screen.queryAllByRole('status').includes(liveStatus!)).toBe(true);
+    expect(liveStatus?.textContent === '').toBe(true);
     expect(document.activeElement).toBe(screen.getByRole('heading', { level: 1 }));
   }
 });
@@ -2949,20 +2957,22 @@ it('updates store ID on login when store switched and GET /session fails, and cl
   expect(screen.getByText(replacementHub.storeId)).toBeDefined();
   await screen.findAllByText(/different Hub.*Could not verify access/);
 
-  // 2. Preflight 401 before checkStore failure removes Sign out button.
+  // 2. Preflight 401 before checkStore failure removes Sign out button and preserves "Your session changed" after Retry.
   cleanup();
   let expired = false;
-  serve((route) => {
+  let statusFailed = false;
+  const passwordCalls = serve((route) => {
     if (expired && route === 'GET /session') {
       return unverified();
     }
-    if (expired && route === 'GET /status') {
+    if (statusFailed && route === 'GET /status') {
       return unavailable();
     }
   });
   const client = page();
   await screen.findByText('Actor ID');
   expired = true;
+  statusFailed = true;
   act(() =>
     client.changeCookie({
       kind: 'password',
@@ -2972,6 +2982,12 @@ it('updates store ID on login when store switched and GET /session fails, and cl
   );
   await screen.findByRole('button', { name: 'Retry' });
   expect(screen.queryByRole('button', { name: 'Sign out' })).toBeNull();
+  await screen.findAllByText(/Your session changed.*Could not verify access/);
+  statusFailed = false;
+  click('Retry');
+  await screen.findByLabelText('Login');
+  await screen.findAllByText(/Your session changed/);
+  expect(passwordCalls.some(({ route }) => route === 'PUT /me/password')).toBe(false);
 });
 
 it('clears pending and stale switched notices on explicit sign-out and preserves server-detected session changes and active-session invitation warnings across 503', async () => {
@@ -3041,26 +3057,41 @@ it('clears pending and stale switched notices on explicit sign-out and preserves
   await screen.findByText(colleague.actorId);
   await screen.findAllByText(/Your session changed/);
 
-  // 3. Active-session invitation warning survives GET /spaces 503 and Retry.
-  cleanup();
-  let failSpaces = false;
-  serve((route) => {
-    if (failSpaces && route === 'GET /spaces') {
-      return unavailable();
+  // 3. Active-session invitation warning survives GET /spaces 503 and adapts if session expires before Retry.
+  for (const expiresBeforeRetry of [false, true]) {
+    cleanup();
+    let failSpaces = false;
+    let sessionExpired = false;
+    serve((route) => {
+      if (failSpaces && route === 'GET /spaces') {
+        return unavailable();
+      }
+      if (sessionExpired && route === 'GET /session') {
+        return unverified();
+      }
+    });
+    const activeClient = page();
+    await screen.findByText(admin.actorId);
+    failSpaces = true;
+    act(() => activeClient.openInvitation(secret));
+    await screen.findByRole('button', { name: 'Retry' });
+    await screen.findAllByText(
+      /Sign out and open the invitation link again.*Could not verify access/,
+    );
+    failSpaces = false;
+    sessionExpired = expiresBeforeRetry;
+    click('Retry');
+    if (expiresBeforeRetry) {
+      await screen.findByLabelText('Login');
+      await screen.findAllByText(
+        /^Open the invitation link again to create a different account\.$/,
+      );
+      expect(screen.queryByText(/Sign out and open/)).toBeNull();
+    } else {
+      await screen.findByText(admin.actorId);
+      await screen.findAllByText(/Sign out and open the invitation link again/);
     }
-  });
-  const activeClient = page();
-  await screen.findByText(admin.actorId);
-  failSpaces = true;
-  act(() => activeClient.openInvitation(secret));
-  await screen.findByRole('button', { name: 'Retry' });
-  await screen.findAllByText(
-    /Sign out and open the invitation link again.*Could not verify access/,
-  );
-  failSpaces = false;
-  click('Retry');
-  await screen.findByText(admin.actorId);
-  await screen.findAllByText(/Sign out and open the invitation link again/);
+  }
 });
 
 it('preserves background logout 503, background login 409 session_active, and a hidden-tab invitation after another tab signs out', async () => {
@@ -3140,11 +3171,70 @@ it('preserves background logout 503, background login 409 session_active, and a 
   act(() => warm.openInvitation(secret));
   hidden(false);
   await screen.findByRole('button', { name: 'Accept invitation' });
+  // 4. Background logout 403 stale_session preserves "Your session changed" on tab return.
+  cleanup();
+  const staleReply = Promise.withResolvers<Response>();
+  let logoutSent = false;
+  serve((route) => {
+    if (route === 'DELETE /session') {
+      logoutSent = true;
+      return staleReply.promise;
+    }
+    if (route === 'GET /session') {
+      return logoutSent ? snapshot(colleague) : snapshot(admin);
+    }
+  });
+  page();
+  await screen.findByText(admin.actorId);
+  click('Sign out');
+  await vi.waitFor(() => expect(logoutSent).toBe(true));
+  hidden(true);
+  staleReply.resolve(Response.json({ error: 'stale_session' }, { status: 403 }));
+  await navigator.locks.request(marker, {}, () => Promise.resolve());
+  hidden(false);
+  await screen.findByText(colleague.actorId);
+  await screen.findAllByText(/Your session changed/);
+
+  // 5. Background login 401, 429 and 503 preserve their explanations on tab return.
+  for (const [response, expected] of [
+    [
+      Response.json({ error: 'invalid_credentials' }, { status: 401 }),
+      /Check your login and password/,
+    ],
+    [Response.json({ error: 'rate_limited' }, { status: 429 }), /Too many requests/],
+    [unavailable(), /Could not confirm sign-in/],
+  ] as const) {
+    cleanup();
+    const bgLogin = Promise.withResolvers<Response>();
+    let sentBgLogin = false;
+    serve((route) => {
+      if (route === 'POST /session') {
+        sentBgLogin = true;
+        return bgLogin.promise;
+      }
+      if (route === 'GET /session') {
+        return unverified();
+      }
+    });
+    page();
+    await screen.findByLabelText('Login');
+    input('Login', admin.login);
+    input('Password', password);
+    click('Sign in');
+    await vi.waitFor(() => expect(sentBgLogin).toBe(true));
+    hidden(true);
+    bgLogin.resolve(response);
+    await navigator.locks.request(marker, {}, () => Promise.resolve());
+    hidden(false);
+    await screen.findByLabelText('Login');
+    await screen.findAllByText(expected);
+  }
 });
 
-it('clears Sign out after 401 before checkStore failure on token reveal and dropped login cookie', async () => {
-  // 1. update() 401 after POST /me/tokens followed by GET /status 503 hides Sign out.
+it('clears Sign out and hides stale dashboard after 401 before checkStore, and keeps login cookie diagnostics across Retry', async () => {
+  // 1. update() 401 after POST /me/tokens hides stale dashboard immediately while GET /status is pending, then hides Sign out on 503.
   let issuedToken = false;
+  const statusGate = Promise.withResolvers<Response>();
   serve((route) => {
     if (route === 'POST /me/tokens') {
       issuedToken = true;
@@ -3157,20 +3247,50 @@ it('clears Sign out after 401 before checkStore failure on token reveal and drop
       return unverified();
     }
     if (issuedToken && route === 'GET /status') {
-      return unavailable();
+      return statusGate.promise;
     }
   });
   page();
   await screen.findByText(admin.actorId);
   input('Token name', token.name);
   click('Create token');
+  await vi.waitFor(() => expect(screen.queryByText(admin.actorId)).toBeNull());
+  expect(screen.queryByRole('button', { name: 'Sign out' })).toBeNull();
+  statusGate.resolve(unavailable());
   await screen.findByRole('button', { name: 'Retry' });
   expect(screen.queryByRole('button', { name: 'Sign out' })).toBeNull();
 
-  // 2. login 201 + GET /session 401 + GET /status 503 hides Sign out; 200 still warns about dropped cookie.
-  for (const statusDown of [true, false]) {
+  // 2. Confirmed 401 unauthenticated from DELETE /session or PUT /me/password clears Sign out before checkStore fails.
+  for (const kind of ['logout', 'password'] as const) {
+    cleanup();
+    let called = false;
+    serve((route) => {
+      if (route === 'DELETE /session' || route === 'PUT /me/password') {
+        called = true;
+        return unverified();
+      }
+      if (called && route === 'GET /status') {
+        return unavailable();
+      }
+    });
+    const client = page();
+    await screen.findByText(admin.actorId);
+    act(() =>
+      client.changeCookie(
+        kind === 'logout'
+          ? { kind: 'logout' }
+          : { kind: 'password', currentPassword: password, newPassword: password + '2' },
+      ),
+    );
+    await screen.findByRole('button', { name: 'Retry' });
+    expect(screen.queryByRole('button', { name: 'Sign out' })).toBeNull();
+  }
+
+  // 3. login 200 + GET /session 401 + GET /status 503 hides Sign out, and Retry still diagnoses cookie drop vs Hub restart.
+  for (const restarted of [false, true]) {
     cleanup();
     let loggedIn = false;
+    let statusDown = true;
     serve((route) => {
       if (route === 'POST /session') {
         loggedIn = true;
@@ -3179,8 +3299,11 @@ it('clears Sign out after 401 before checkStore failure on token reveal and drop
       if (route === 'GET /session') {
         return unverified();
       }
-      if (loggedIn && statusDown && route === 'GET /status') {
-        return unavailable();
+      if (loggedIn && route === 'GET /status') {
+        if (statusDown) {
+          return unavailable();
+        }
+        return Response.json(restarted ? { ...status, runId: 'f'.repeat(32) } : status);
       }
     });
     page();
@@ -3188,16 +3311,17 @@ it('clears Sign out after 401 before checkStore failure on token reveal and drop
     input('Login', admin.login);
     input('Password', password);
     click('Sign in');
-    if (statusDown) {
-      await screen.findByRole('button', { name: 'Retry' });
-      expect(screen.queryByRole('button', { name: 'Sign out' })).toBeNull();
-    } else {
-      await screen.findAllByText(/did not keep the secure session cookie/);
-    }
+    await screen.findByRole('button', { name: 'Retry' });
+    expect(screen.queryByRole('button', { name: 'Sign out' })).toBeNull();
+    statusDown = false;
+    click('Retry');
+    await screen.findAllByText(
+      restarted ? /Hub restarted/ : /did not keep the secure session cookie/,
+    );
   }
 });
 
-it('disambiguates bidi-control and invisible names across spaces, automations and reveal titles, validates current password, and focuses feedback on form conflict', async () => {
+it('disambiguates bidi-control, colliding and invisible names across spaces, automations and reveal titles, validates current password, and focuses feedback across waiting and conflict', async () => {
   const plainSpace = {
     id: '3'.repeat(32),
     membershipId: '5'.repeat(32),
@@ -3205,9 +3329,9 @@ it('disambiguates bidi-control and invisible names across spaces, automations an
     kind: 'shared' as const,
   };
   const bidiSpace = {
-    id: '6'.repeat(32),
+    id: '0123456789abcdef0123456789abcdef',
     membershipId: '7'.repeat(32),
-    name: 'L\u202EBA\u202C',
+    name: 'L\u202EBA',
     kind: 'shared' as const,
   };
   const invisibleAuto = {
@@ -3217,15 +3341,28 @@ it('disambiguates bidi-control and invisible names across spaces, automations an
     name: '\uFEFF',
     createdAt: '2026-01-01T10:00:00Z',
   };
+  const existingTok = {
+    ...token,
+    id: 'e'.repeat(32),
+    spaceId: personal.id,
+    name: 'Deploy QA',
+  };
+  const collidingTok = {
+    ...token,
+    id: '1234567890abcdef1234567890abcdef',
+    spaceId: personal.id,
+    name: 'Deploy  QA',
+  };
   const invisibleTok = {
     ...token,
     id: 'c'.repeat(32),
     spaceId: personal.id,
     name: '\uFEFF',
   };
-  let createdToken = false;
+  let createdTokens: (typeof token)[] = [existingTok];
   let createdAuto = false;
-  const calls = serve((route) => {
+  const passwordReply = Promise.withResolvers<Response>();
+  const calls = serve((route, init) => {
     if (route === 'GET /spaces') {
       return Response.json({ items: [personal, plainSpace, bidiSpace] });
     }
@@ -3233,16 +3370,21 @@ it('disambiguates bidi-control and invisible names across spaces, automations an
       return Response.json(bidiSpace);
     }
     if (route === 'GET /me/tokens') {
-      return Response.json({ items: createdToken ? [invisibleTok] : [] });
+      return Response.json({ items: createdTokens });
     }
     if (route === 'POST /me/tokens') {
-      createdToken = true;
-      return issued({ ...invisibleTok, token: secret });
+      const body = JSON.parse(typeof init.body === 'string' ? init.body : '{}') as {
+        name: string;
+      };
+      const next = body.name === '\uFEFF' ? invisibleTok : collidingTok;
+      createdTokens = [...createdTokens, next];
+      return issued({ ...next, token: secret });
     }
     if (route === 'GET ' + managed + '/access') {
       return Response.json({
         ...access,
-        automations: createdAuto ? [invisibleAuto] : [invisibleAuto],
+        revision: createdAuto ? access.revision + 1 : access.revision,
+        automations: createdAuto ? [invisibleAuto] : [],
       });
     }
     if (route === 'POST ' + managed + '/automations') {
@@ -3252,19 +3394,25 @@ it('disambiguates bidi-control and invisible names across spaces, automations an
     if (route === 'POST /admin/spaces') {
       return Response.json({ error: 'conflict' }, { status: 409 });
     }
+    if (route === 'PUT /me/password') {
+      return passwordReply.promise;
+    }
   });
   page();
   await screen.findByText('Actor ID');
 
-  // 1. Bidi-control space label is disambiguated with ID in sidebar and heading.
+  // 1. Unclosed bidi-control space label strips bidi control and appends non-palindromic ID in sidebar and heading.
   const sidebar = screen.getByRole('navigation', { name: 'Your spaces' });
   const bidiButton = within(sidebar).getByRole('button', { name: new RegExp(bidiSpace.id) });
+  expect(/\p{Bidi_Control}/u.test(bidiButton.textContent ?? '')).toBe(false);
   fireEvent.click(bidiButton);
-  await vi.waitFor(() =>
-    expect(screen.getByRole('heading', { level: 1 }).textContent).toContain(bidiSpace.id),
-  );
+  await vi.waitFor(() => {
+    const h1 = screen.getByRole('heading', { level: 1 }).textContent ?? '';
+    expect(h1.includes(bidiSpace.id)).toBe(true);
+    expect(/\p{Bidi_Control}/u.test(h1)).toBe(false);
+  });
 
-  // 2. Invisible personal token reveal title uses token ID.
+  // 2. Invisible and visually colliding personal token reveal titles include the exact token ID.
   fireEvent.click(within(sidebar).getByRole('button', { name: /Personal/ }));
   await screen.findByLabelText('Token name');
   input('Token name', '\uFEFF');
@@ -3274,14 +3422,21 @@ it('disambiguates bidi-control and invisible names across spaces, automations an
       true,
     ),
   );
-  click('Dismiss');
+  await expectSecretVisible(secret);
+  fireEvent.click(document.querySelector('button[data-dismiss]')!);
 
-  // 3. Invisible automation includes actorId in Revoke label and reveal title, and form 409 focuses feedback.
+  input('Token name', 'Deploy  QA');
+  click('Create token');
+  await vi.waitFor(() =>
+    expect(
+      document.querySelector('h2')?.textContent === 'API token for Deploy  QA · ' + collidingTok.id,
+    ).toBe(true),
+  );
+  fireEvent.click(document.querySelector('button[data-dismiss]')!);
+
+  // 3. Invisible automation uses realistic empty->created list, includes actorId in reveal and Revoke, and form 409 focuses feedback.
   click('Manage spaces');
   await screen.findByLabelText('Automation name');
-  expect(
-    screen.getByRole('button', { name: new RegExp('Revoke automation.*' + invisibleAuto.actorId) }),
-  ).toBeDefined();
   input('Automation name', '\uFEFF');
   click('Create automation');
   await vi.waitFor(() =>
@@ -3289,7 +3444,11 @@ it('disambiguates bidi-control and invisible names across spaces, automations an
       document.querySelector('h2')?.textContent === 'Automation token for ' + invisibleAuto.actorId,
     ).toBe(true),
   );
-  click('Dismiss');
+  await expectSecretVisible(secret);
+  fireEvent.click(document.querySelector('button[data-dismiss]')!);
+  expect(
+    screen.getByRole('button', { name: new RegExp('Revoke automation.*' + invisibleAuto.actorId) }),
+  ).toBeDefined();
 
   input('Space name', 'Duplicate');
   const createSpace = button('Create space');
@@ -3299,7 +3458,7 @@ it('disambiguates bidi-control and invisible names across spaces, automations an
   expect(document.activeElement?.textContent).toContain('That name is already in use.');
   expect(document.activeElement?.getAttribute('tabindex')).toBe('-1');
 
-  // 4. Current password short-length error binds to FormField and prevents PUT /me/password.
+  // 4. Current password short-length error binds to FormField; server 403 invalid_password restores focus across waiting.
   click('Account');
   const currentPass = await screen.findByLabelText<HTMLInputElement>('Current password');
   input('Current password', 'short');
@@ -3312,4 +3471,12 @@ it('disambiguates bidi-control and invisible names across spaces, automations an
   expect(calls.some(({ route }) => route === 'PUT /me/password')).toBe(false);
   input('Current password', password);
   expect(screen.queryByRole('alert')).toBeNull();
+  const changeButton = button('Change password');
+  changeButton.focus();
+  click('Change password');
+  await screen.findByLabelText('Checking access');
+  passwordReply.resolve(Response.json({ error: 'invalid_password' }, { status: 403 }));
+  await screen.findAllByText('The current password is incorrect.');
+  expect(document.activeElement?.textContent).toContain('The current password is incorrect.');
+  expect(document.activeElement?.getAttribute('tabindex')).toBe('-1');
 });

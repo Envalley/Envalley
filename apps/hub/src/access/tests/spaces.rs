@@ -477,5 +477,32 @@ async fn the_web_access_fixture_matches_a_real_team() {
         .unwrap()
         .sort_by(|a, b| field(a, "login").cmp(field(b, "login")));
     assert!(actual == expected);
+    // Revision bounds match schema/OpenAPI (1..=9007199254740991) -> 400; valid mismatch -> 409.
+    for (route, payload) in [
+        (
+            format!("/admin/spaces/{team}/members"),
+            json!({"login": "west"}),
+        ),
+        (
+            format!("/admin/spaces/{team}/invitations"),
+            json!({"login": "west"}),
+        ),
+        (
+            format!("/admin/spaces/{team}/automations"),
+            json!({"name": "CI"}),
+        ),
+    ] {
+        for bad_rev in [0_i64, 9_007_199_254_740_992_i64] {
+            let mut body = payload.clone();
+            body["revision"] = json!(bad_rev);
+            let error = north.call("POST", &route, body, 400).await;
+            assert_eq!(error["error"], "invalid_request");
+        }
+        let mut stale = payload;
+        stale["revision"] = json!(999_i64);
+        let conflict = north.call("POST", &route, stale, 409).await;
+        assert_eq!(conflict["error"], "stale_access");
+    }
+
     hub.shutdown().await.unwrap();
 }

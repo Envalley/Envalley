@@ -819,7 +819,7 @@ async fn a_simultaneous_opening_timeout_still_expires_the_whole_session() {
 #[tokio::test]
 async fn cleanup_survives_full_queues_and_lost_replies_without_another_request() {
     let store = Installation::new();
-    let hub = store.start();
+    let (hub, _time) = store.timed();
     let user = Client::new(&hub).login("admin", &store.password).await;
     let team = user.team("Team").await;
     let target = object(&hub, &team).await;
@@ -1069,7 +1069,9 @@ async fn worker_loss_stops_the_server_and_both_phases_without_unlocking_early() 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let access = hub.access.clone();
-    let server = crate::serve(listener, router(&hub), hub, std::future::pending());
+    let server = crate::serve(listener, router(&hub), hub, std::future::pending(), || {
+        Ok(())
+    });
     tokio::pin!(server);
     tokio::select! {
         result=&mut server=>panic!("Server stopped before the test: {result:?}"),
@@ -1297,7 +1299,9 @@ async fn uncertain_commit_stops_the_owner_and_leaves_one_durable_outcome() {
     let access = hub.access.clone();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let server = crate::serve(listener, router(&hub), hub, std::future::pending());
+    let server = crate::serve(listener, router(&hub), hub, std::future::pending(), || {
+        Ok(())
+    });
     tokio::pin!(server);
     tokio::select! {
         result = &mut server => panic!("Server stopped before the test: {result:?}"),
@@ -1362,8 +1366,7 @@ async fn uncertain_commit_stops_the_owner_and_leaves_one_durable_outcome() {
         .collect::<rusqlite::Result<Vec<_>>>()
         .unwrap();
     assert_eq!(outcomes, ["allowed"]);
-    drop(reopened);
-    let hub = store.start();
+    let hub = Hub::start(reopened, ORIGIN).unwrap();
     let visitor = Client::new(&hub);
     visitor
         .bearer(field(&token, "token"))
@@ -1833,7 +1836,7 @@ async fn buffered_stream_flushes_short_messages_and_stops_during_pending_flush()
 #[tokio::test]
 async fn full_channel_capacity_preserves_audit_attribution_and_auth_precedence() {
     let store = Installation::new();
-    let hub = store.start();
+    let (hub, _time) = store.timed();
     let visitor = Client::new(&hub);
     let admin = visitor.login("admin", &store.password).await;
     let actor = field(&admin.get("/me").await, "actorId").to_owned();
@@ -1935,7 +1938,83 @@ async fn worker_error_shutdown_and_drop_explicitly_unlock_directory_with_cloned_
         }
         // Even while retained_dup still holds the open file description, explicit
         // unlock() must have released the flock so a fresh Store::open succeeds.
-        drop(Store::open(&dir).unwrap());
+        let fresh = Store::open(&dir).unwrap();
+        let _ = fresh.owner.unlock();
+        drop(fresh);
         drop(retained_dup);
     }
+}
+
+#[tokio::test]
+async fn same_iteration_revoke_and_activate_preserves_grant_id_on_open_denial() {
+    let store = Installation::new();
+    let hub = store.start();
+    let visitor = Client::new(&hub);
+    let admin = visitor.login("admin", &store.password).await;
+    let team = admin.team("Team").await;
+    let invite = admin.invite(&team, "member", 1).await;
+    let password = secret();
+    visitor
+        .create(
+            "/invitations/accept",
+            json!({"token": invite_code(&invite), "password": password}),
+        )
+        .await;
+    let member = visitor.login("member", &password).await;
+    let membership_id = field(
+        &member.get(&format!("/spaces/{team}")).await,
+        "membershipId",
+    )
+    .to_owned();
+    let target = object(&hub, &team).await;
+    let ticket = pending(&hub, &member, &target).await.unwrap();
+    let attempt_id = ticket.attempt_id().to_owned();
+
+    // Pause the worker so priority DELETE and ordinary activate arrive in the same iteration.
+    let resume = pause(&hub).await;
+    let (mut peer, hub_end) = tokio::io::duplex(64);
+    let (hub_other, mut other_peer) = tokio::io::duplex(64);
+    let remove_path = format!("/admin/spaces/{team}/members/{membership_id}");
+    let delete_task = enqueue(admin.call("DELETE", &remove_path, Value::Null, 204));
+    let activate_task = enqueue(ticket.activate(
+        &hub.access,
+        target.clone(),
+        [Box::new(hub_end), Box::new(hub_other)],
+    ));
+    resume.send(()).unwrap();
+
+    timeout(DEADLINE, delete_task).await.unwrap();
+    assert!(matches!(
+        timeout(DEADLINE, activate_task).await.unwrap(),
+        Err(NOT_FOUND)
+    ));
+    let mut buf = [0_u8; 8];
+    assert_eq!(
+        timeout(DEADLINE, peer.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        timeout(DEADLINE, other_peer.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+
+    let grant: Option<String> = hub
+        .access
+        .call(false, move |owner| {
+            Ok(owner.db.query_one(
+                "SELECT grant_id FROM access_events WHERE action='open' AND result='denied' AND attempt_id=?1",
+                [&attempt_id],
+                |row| row.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(grant.as_deref(), Some(membership_id.as_str()));
+    hub.shutdown().await.unwrap();
 }

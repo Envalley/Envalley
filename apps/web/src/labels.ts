@@ -7,12 +7,13 @@ const accessibleName = (text: string) =>
     .trim();
 
 const hasBidi = (text: string) => /\p{Bidi_Control}/u.test(text);
+const stripBidi = (text: string) => text.replace(/\p{Bidi_Control}+/gu, '');
 
 export function visibleName(raw: string, id: string) {
   if (accessibleName(raw) === '') {
     return id;
   }
-  return hasBidi(raw) ? raw + ' · ' + id : raw;
+  return hasBidi(raw) ? stripBidi(raw) + ' · ' + id : raw;
 }
 
 export function distinctLabels<T extends { id: string }>(
@@ -21,16 +22,21 @@ export function distinctLabels<T extends { id: string }>(
   identify: (item: T) => string = (item) => item.id,
   rawName?: (item: T) => string,
 ) {
-  const rows = items.map((item) => ({ item, label: describe(item), duplicate: false }));
+  const rows = items.map((item) => {
+    const label = describe(item);
+    const raw = rawName?.(item);
+    const bidi = hasBidi(label) || (raw !== undefined && hasBidi(raw));
+    return {
+      item,
+      label: bidi ? stripBidi(label) : label,
+      duplicate: bidi,
+    };
+  });
   const names = new Map<string, (typeof rows)[number]>();
   for (const row of rows) {
     const key = accessibleName(row.label);
     const raw = rawName?.(row.item);
-    if (
-      key === '' ||
-      hasBidi(row.label) ||
-      (raw !== undefined && (accessibleName(raw) === '' || hasBidi(raw)))
-    ) {
+    if (key === '' || (raw !== undefined && accessibleName(raw) === '')) {
       row.duplicate = true;
     }
     const previous = names.get(key);
@@ -53,4 +59,19 @@ export function distinctLabels<T extends { id: string }>(
     }
   }
   return rows;
+}
+
+export function revealName<T extends { id: string; name: string }>(
+  items: T[],
+  target: T,
+  identify: (item: T) => string = (item) => item.id,
+) {
+  const id = identify(target);
+  if (accessibleName(target.name) === '') {
+    return id;
+  }
+  const row = distinctLabels(items, (item) => item.name, identify).find(
+    ({ item }) => item.id === target.id,
+  );
+  return row ? row.label : visibleName(target.name, id);
 }

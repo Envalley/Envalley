@@ -57,8 +57,11 @@ async fn stalled_response_releases_the_connection_while_serving() {
         default_routes,
         default_hub,
         async move {
-            default_started.send(()).unwrap();
             default_closed.await.unwrap();
+        },
+        move || {
+            default_started.send(()).unwrap();
+            Ok(())
         },
     ));
     default_ready.await.unwrap();
@@ -71,17 +74,17 @@ async fn stalled_response_releases_the_connection_while_serving() {
         .unwrap()
         .unwrap();
 
-    // 2. Short timeout passed directly releases a stalled response slot without extra getsockopt.
+    // 2. Short timeout passed directly releases a stalled response slot even if listener option changes.
     let dir = root.path().join("store");
     Store::init(&dir, "admin", &crate::security::secret()).unwrap();
     let hub = Hub::start(Store::open(&dir).unwrap(), "http://localhost:9000").unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let control = rustix::io::dup(&listener).unwrap();
     let address = listener.local_addr().unwrap();
     let (started, ready) = tokio::sync::oneshot::channel();
     let (stop, closed) = tokio::sync::oneshot::channel();
     let routes = router(&hub).route("/large", get(large_response));
     let stopping = async move {
-        started.send(()).unwrap();
         closed.await.unwrap();
     };
     let task = tokio::spawn(super::serve_with_limit(
@@ -89,11 +92,17 @@ async fn stalled_response_releases_the_connection_while_serving() {
         routes,
         hub,
         stopping,
+        move || {
+            started.send(()).unwrap();
+            Ok(())
+        },
         1,
         Duration::from_secs(5),
         400,
     ));
     ready.await.unwrap();
+    rustix::net::sockopt::set_tcp_user_timeout(&control, 60_000).unwrap();
+    drop(control);
     let mut client = TcpStream::connect(address).await.unwrap();
     client
         .write_all(b"GET /large HTTP/1.1\r\nHost: localhost:9000\r\n\r\n")
@@ -143,9 +152,15 @@ async fn connection_task_panic_during_shutdown_drain_fails_serve() {
         panic!("synthetic drain panic");
     }
     let routes = router(&hub).route("/boom", get(move || boom(entered_route, release_route)));
-    let task = tokio::spawn(super::serve(listener, routes, hub, async move {
-        let _ = closed.await;
-    }));
+    let task = tokio::spawn(super::serve(
+        listener,
+        routes,
+        hub,
+        async move {
+            let _ = closed.await;
+        },
+        || Ok(()),
+    ));
     let mut client = TcpStream::connect(address).await.unwrap();
     client
         .write_all(b"GET /boom HTTP/1.1\r\nHost: localhost:9000\r\n\r\n")
@@ -213,6 +228,7 @@ async fn pre_accept_connection_inherits_tcp_user_timeout_and_abort_panic_fails_s
         async move {
             let _ = closed.await;
         },
+        || Ok(()),
         1,
         Duration::from_secs(5),
         400,
@@ -270,6 +286,7 @@ async fn pre_accept_connection_inherits_tcp_user_timeout_and_abort_panic_fails_s
         async move {
             let _ = closed2.await;
         },
+        || Ok(()),
         4,
         Duration::from_millis(50),
         super::TCP_USER_TIMEOUT_MS,
@@ -317,18 +334,26 @@ async fn server() {
                 next.run(req).await
             },
         ));
-    println!("Listening on http://{address}");
-    super::serve(listener, routes, hub, async move {
-        term.recv().await;
-        println!("Stopping");
-        if env::var("HUB_DRAIN_TEST").as_deref() == Ok("slow") {
-            std::thread::spawn(move || {
-                if std::io::stdin().read_exact(&mut [0]).is_ok() {
-                    release.notify_one();
-                }
-            });
-        }
-    })
+    super::serve(
+        listener,
+        routes,
+        hub,
+        async move {
+            term.recv().await;
+            println!("Stopping");
+            if env::var("HUB_DRAIN_TEST").as_deref() == Ok("slow") {
+                std::thread::spawn(move || {
+                    if std::io::stdin().read_exact(&mut [0]).is_ok() {
+                        release.notify_one();
+                    }
+                });
+            }
+        },
+        move || {
+            println!("Listening on http://{address}");
+            Ok(())
+        },
+    )
     .await
     .unwrap();
 }

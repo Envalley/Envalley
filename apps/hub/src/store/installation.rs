@@ -46,9 +46,16 @@ impl Installation {
             Some(path) if !path.as_os_str().is_empty() => path,
             _ => Path::new("."),
         };
-        let parent = File::open(parent_path).context(
-            "Cannot open parent directory. Choose a new path under a readable and writable directory",
-        )?;
+        let parent = File::from(
+            open(
+                parent_path,
+                OFlags::DIRECTORY | OFlags::RDONLY | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .context(
+                "Cannot open parent directory. Choose a new path under a readable and writable directory",
+            )?,
+        );
         DirBuilder::new().mode(0o700).create(dir).context(
             "Cannot create data directory. Choose a new path under a writable directory",
         )?;

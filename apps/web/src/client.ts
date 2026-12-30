@@ -44,6 +44,10 @@ const changed = warning('Your session changed. Check the account before continui
 const switched = warning(
   'This address now serves a different Hub. Check the Store ID before continuing.',
 );
+const inviteSignedIn = warning(
+  'Sign out and open the invitation link again to create a different account.',
+);
+const inviteSignedOut = warning('Open the invitation link again to create a different account.');
 const removalResult = (resource: Removal['resource'], active: boolean) =>
   active
     ? warning('That access is still active. Review it before trying again.')
@@ -137,7 +141,10 @@ export function watchInvitations(client: Client) {
 }
 
 type Pending =
-  | { kind: 'uncertain'; what: 'password' | 'accept' | 'issue' | 'write' | 'removal' | 'logout' }
+  | {
+      kind: 'uncertain';
+      what: 'password' | 'accept' | 'issue' | 'write' | 'removal' | 'logout' | 'login';
+    }
   | { kind: 'removal'; resource: Removal['resource']; id: string; observed?: Notice }
   | { kind: 'settled'; notice: Notice; scope: 'session' | 'list' };
 
@@ -153,7 +160,8 @@ export class Client {
   private contextNotice: 'switched' | 'changed' | null = null;
   private active = new AbortController();
   // A login reply suffices to sign out. Only a verified GET may open a dashboard.
-  private session: hub.LiveSession | (hub.Session & { runId: string }) | null = null;
+  private session: hub.LiveSession | hub.Session | null = null;
+  private loginRunId: string | null = null;
   private selection: Selection = { kind: 'space' };
   // Only the evidence needed to reconcile a lost reply or carry a confirmed
   // result across a refresh. Never retain a form, secret or replay instruction.
@@ -223,6 +231,8 @@ export class Client {
         return 'The removal could not be confirmed. Check the current list after signing in.';
       case 'logout':
         return 'Could not confirm sign-out. Check your session or sign out again.';
+      case 'login':
+        return 'Could not confirm sign-in. Check your session and try again.';
     }
   }
 
@@ -356,6 +366,7 @@ export class Client {
 
   openInvitation(token: string | null) {
     this.pending = null;
+    this.loginRunId = null;
     if (this.connection) {
       this.recheck({ invitation: token });
     } else {
@@ -399,6 +410,7 @@ export class Client {
     window.clearTimeout(this.expiry);
     this.checkingExpiry = false;
     this.session = null;
+    this.loginRunId = null;
     this.invitation = null;
     this.pending = null;
     this.selection = { kind: 'space' };
@@ -462,15 +474,10 @@ export class Client {
     });
   }
 
-  private install(
-    session: hub.LiveSession | null,
-    notice: Notice | null,
-    login = '',
-    droppedRunId: string | null = null,
-  ) {
+  private install(session: hub.LiveSession | null, notice: Notice | null, login = '') {
     window.clearTimeout(this.expiry);
-    const loginRunId =
-      droppedRunId ?? (this.session && 'runId' in this.session ? this.session.runId : null);
+    const loginRunId = this.loginRunId;
+    this.loginRunId = null;
     if (!notice && !session && loginRunId !== null) {
       notice =
         this.connection?.status.runId !== loginRunId
@@ -496,6 +503,8 @@ export class Client {
       if (this.pending?.kind === 'uncertain' && this.pending.what === 'logout') {
         this.pending = null;
         notice ??= success('There is no active session.');
+      } else if (this.pending?.kind === 'settled' && this.pending.notice === inviteSignedIn) {
+        this.pending = { kind: 'settled', notice: inviteSignedOut, scope: 'session' };
       }
       this.show({
         kind: 'guest',
@@ -510,11 +519,8 @@ export class Client {
     }
     if (this.invitation !== null) {
       this.invitation = null;
-      const inviteWarning = warning(
-        'Sign out and open the invitation link again to create a different account.',
-      );
-      this.pending = { kind: 'settled', notice: inviteWarning, scope: 'session' };
-      notice = inviteWarning;
+      this.pending = { kind: 'settled', notice: inviteSignedIn, scope: 'session' };
+      notice = inviteSignedIn;
     }
     if (this.monitor(session)) {
       this.readPage(session, notice);
@@ -565,6 +571,7 @@ export class Client {
     this.invitation = null;
     this.pending = null;
     this.contextNotice = null;
+    this.loginRunId = null;
     let fallback = unavailable;
     const run = async () => {
       // Sign-out must work even when protected reads cannot be audited, and
@@ -588,6 +595,9 @@ export class Client {
           this.session = null;
         }
         const replaced = !sameSession(before, expected);
+        if (replaced) {
+          this.noteContext('changed');
+        }
         if (
           action.kind !== 'login' &&
           replaced &&
@@ -617,7 +627,8 @@ export class Client {
           // Hiding the view cannot cancel Set-Cookie. Preserve sign-out
           // under this lock, even if a new view is waiting to verify it.
           if (this.sameContext(connection, storeId, generation)) {
-            this.session = { ...issued, runId };
+            this.session = issued;
+            this.loginRunId = runId;
           }
         } else if (expected) {
           if (action.kind === 'logout') {
@@ -645,13 +656,26 @@ export class Client {
           const sessionStale = hub.stale(error) && action.kind !== 'login';
           const explained = sessionStale ? changed : explain(error, fallback);
           if (this.sameContext(connection, storeId, generation)) {
-            if (error.code === 'session_active' || (sessionStale && action.kind !== 'logout')) {
+            if (
+              action.kind !== 'login' &&
+              error.status === 401 &&
+              error.code === 'unauthenticated'
+            ) {
+              this.session = null;
+            }
+            if (
+              error.code === 'session_active' ||
+              error.code === 'stale_session' ||
+              (sessionStale && action.kind !== 'logout')
+            ) {
               this.noteContext('changed');
             }
             if (action.kind === 'password') {
               this.pending = sessionStale
                 ? null
                 : { kind: 'settled', notice: explained, scope: 'session' };
+            } else if (action.kind === 'login' && error.code !== 'session_active') {
+              this.pending = { kind: 'settled', notice: explained, scope: 'session' };
             }
           }
           if (!this.current(signal)) {
@@ -660,6 +684,7 @@ export class Client {
           notice = explained;
           fallback = notice.text + ' ' + unavailable;
           if (action.kind === 'login' && error.code === 'forbidden') {
+            this.pending = null;
             this.recheck({ notice });
             return;
           }
@@ -670,8 +695,11 @@ export class Client {
             storeChecked = true;
           }
         } else {
-          if (action.kind === 'logout' && this.sameContext(connection, storeId, generation)) {
-            this.pending = { kind: 'uncertain', what: 'logout' };
+          if (
+            (action.kind === 'logout' || action.kind === 'login') &&
+            this.sameContext(connection, storeId, generation)
+          ) {
+            this.pending = { kind: 'uncertain', what: action.kind };
           }
           if (!this.current(signal)) {
             return;
@@ -686,7 +714,6 @@ export class Client {
       if (!this.current(signal)) {
         return;
       }
-      const droppedRunId = !after && issued ? runId : null;
       if (!after) {
         this.session = null;
       }
@@ -704,7 +731,7 @@ export class Client {
         this.pending = null;
         notice = success('There is no active session.');
       }
-      this.install(after, notice, action.kind === 'login' ? action.login : '', droppedRunId);
+      this.install(after, notice, action.kind === 'login' ? action.login : '');
     };
     const pending =
       action.kind === 'logout'
@@ -960,6 +987,7 @@ export class Client {
             if (!user) {
               this.session = null;
             }
+            this.show({ kind: 'waiting' });
             if (!(await this.checkStore(signal)) || !this.current(signal)) {
               return;
             }

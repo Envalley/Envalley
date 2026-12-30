@@ -538,6 +538,7 @@ fn corrupted_ssh_key_fingerprint_or_control_char_name_fails_consistency() {
                 params![i64::MAX],
             )
             .unwrap();
+        close(store.db, store.owner).unwrap();
     }
     let (consistent, text) = Store::inspect(&bad_ts_dir).unwrap();
     assert!(!consistent && text.contains("Invalid stored timestamp"));
@@ -566,6 +567,7 @@ fn corrupted_ssh_key_fingerprint_or_control_char_name_fails_consistency() {
                 )
                 .is_err()
         );
+        close(store.db, store.owner).unwrap();
     }
 
     // Invalid UTF-8 in an earlier audit row does not hide subsequent readable events.
@@ -585,6 +587,87 @@ fn corrupted_ssh_key_fingerprint_or_control_char_name_fails_consistency() {
     assert!(text.contains("reason=unknown"));
     assert!(text.contains("action=reset_password"));
     assert!(Store::open(&bad_utf8_dir).is_err());
+
+    // Invalid UTF-8 in a recorded access ID does not abort later grants or audit events.
+    let bad_grant_utf8_dir = root.path().join("bad-grant-utf8");
+    Store::init(&bad_grant_utf8_dir, "admin", ORIGINAL).unwrap();
+    Store::reset_password(&bad_grant_utf8_dir, "admin", REPLACEMENT).unwrap();
+    let invite_id = "11111111111111111111111111111111";
+    {
+        let store = Store::open(&bad_grant_utf8_dir).unwrap();
+        let now = security::now();
+        store
+            .db
+            .execute(
+                "INSERT INTO spaces(id,kind,name,revision) VALUES ('22222222222222222222222222222222','shared','Team',1)",
+                [],
+            )
+            .unwrap();
+        store
+            .db
+            .execute(
+                "INSERT INTO invitations(id,space_id,login,issuer_id,digest,created_at,expires_at)
+                 SELECT ?1,'22222222222222222222222222222222','west',admin_actor_id,randomblob(32),?2,?3 FROM hub_metadata",
+                params![invite_id, now, now + 86_400],
+            )
+            .unwrap();
+        close(store.db, store.owner).unwrap();
+    }
+    {
+        let db = Connection::open(bad_grant_utf8_dir.join(DATABASE)).unwrap();
+        db.execute_batch(
+            "PRAGMA ignore_check_constraints = ON;
+             UPDATE memberships SET id = CAST(X'80' AS TEXT);",
+        )
+        .unwrap();
+    }
+    let (consistent, text) = Store::inspect(&bad_grant_utf8_dir).unwrap();
+    assert!(!consistent);
+    assert!(text.contains("Membership id=unknown"));
+    assert!(text.contains(&format!("Invitation id={invite_id}")));
+    assert!(text.contains("action=reset_password"));
+    assert!(Store::open(&bad_grant_utf8_dir).is_err());
+
+    // Table/index mismatch passes quick_check but is rejected by integrity_check.
+    let bad_index_dir = root.path().join("bad-index");
+    Store::init(&bad_index_dir, "admin", ORIGINAL).unwrap();
+    {
+        let db = Connection::open(bad_index_dir.join(DATABASE)).unwrap();
+        let (rootpage, sql): (i64, String) = db
+            .query_one(
+                "SELECT rootpage, sql FROM sqlite_schema WHERE type='index' AND name='team_names'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        db.execute_batch(
+            "PRAGMA writable_schema = ON;
+             DELETE FROM sqlite_schema WHERE type='index' AND name='team_names';
+             PRAGMA writable_schema = RESET;
+             INSERT INTO spaces(id,kind,name,revision)
+             VALUES ('33333333333333333333333333333333','shared','MissingFromIndex',1);
+             PRAGMA writable_schema = ON;",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO sqlite_schema(type,name,tbl_name,rootpage,sql)
+             VALUES ('index','team_names','spaces',?1,?2)",
+            params![rootpage, sql],
+        )
+        .unwrap();
+        db.execute_batch("PRAGMA writable_schema = RESET;").unwrap();
+        let quick: String = db
+            .query_one("PRAGMA main.quick_check(1)", [], |r| r.get(0))
+            .unwrap();
+        let full: String = db
+            .query_one("PRAGMA main.integrity_check(1)", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(quick, "ok");
+        assert_ne!(full, "ok");
+    }
+    let (consistent, _) = Store::inspect(&bad_index_dir).unwrap();
+    assert!(!consistent);
+    assert!(Store::open(&bad_index_dir).is_err());
 
     // Unreadable 0300 parent directory fails before creating an empty store directory.
     use std::os::unix::fs::PermissionsExt;

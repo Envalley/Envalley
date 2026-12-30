@@ -133,17 +133,25 @@ async fn start(addr: SocketAddr, store: Store) -> Result<()> {
         port => format!("http://localhost:{port}"),
     });
     let hub = Hub::start(store, &origin)?;
-    write_in_background(
-        io::stdout(),
-        format!("Listening on http://{address}\nOpen {origin}/"),
-    )
-    .context("Cannot start listener notification")?;
     let routes = router(&hub);
-    serve(listener, routes, hub, async move {
-        tokio::select! {
-            _ = interrupt.recv() => {},
-            _ = terminate.recv() => {},
-        }
-    })
+    serve(
+        listener,
+        routes,
+        hub,
+        async move {
+            tokio::select! {
+                _ = interrupt.recv() => {},
+                _ = terminate.recv() => {},
+            }
+        },
+        move || {
+            write_in_background(
+                io::stdout(),
+                format!("Listening on http://{address}\nOpen {origin}/"),
+            )
+            .context("Cannot start listener notification")
+            .map(|_| ())
+        },
+    )
     .await
 }

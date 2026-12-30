@@ -1,4 +1,4 @@
-import { visibleName } from './labels.js';
+import { revealName } from './labels.js';
 import {
   check,
   HubError,
@@ -188,14 +188,25 @@ export async function perform(api: Account, pane: Pane, action: Action): Promise
       );
       return {
         kind: 'issued',
-        reveal: (current) =>
-          current.kind === 'space' &&
-          current.space.id === spaceId &&
-          current.space.membershipId === membershipId &&
-          issued.spaceId === spaceId &&
-          current.tokens.some((item) => item.id === issued.id && item.spaceId === spaceId)
-            ? { title: 'API token for ' + visibleName(issued.name, issued.id), value: issued.token }
-            : null,
+        reveal: (current) => {
+          if (
+            current.kind !== 'space' ||
+            current.space.id !== spaceId ||
+            current.space.membershipId !== membershipId ||
+            issued.spaceId !== spaceId
+          ) {
+            return null;
+          }
+          const match = current.tokens.find(
+            (item) => item.id === issued.id && item.spaceId === spaceId,
+          );
+          return match
+            ? {
+                title: 'API token for ' + revealName(current.tokens, match),
+                value: issued.token,
+              }
+            : null;
+        },
       };
     }
     case 'member':
@@ -242,16 +253,20 @@ export async function perform(api: Account, pane: Pane, action: Action): Promise
         kind: 'issued',
         reveal: (current) => {
           const { team: selected, access } = selectedTeam(current);
-          return selected.id === team.id &&
-            issued.spaceId === team.id &&
-            access.automations.some(
-              (item) =>
-                item.id === issued.id &&
-                item.actorId === issued.actorId &&
-                item.spaceId === team.id,
-            )
+          const match =
+            selected.id === team.id && issued.spaceId === team.id
+              ? access.automations.find(
+                  (item) =>
+                    item.id === issued.id &&
+                    item.actorId === issued.actorId &&
+                    item.spaceId === team.id,
+                )
+              : undefined;
+          return match
             ? {
-                title: 'Automation token for ' + visibleName(issued.name, issued.actorId),
+                title:
+                  'Automation token for ' +
+                  revealName(access.automations, match, (item) => item.actorId),
                 value: issued.token,
               }
             : null;

@@ -319,14 +319,14 @@ fn recorded_access(db: &Connection, expected_history: &str, output: &mut String)
         while let Some(row) = rows.next()? {
             output.push_str(label);
             for (index, field) in row.as_ref().column_names().enumerate() {
-                let value: String = row.get(index)?;
-                let valid = security::valid_id(&value);
-                complete &= valid;
-                write!(
-                    output,
-                    " {field}={}",
-                    if valid { &value } else { "unknown" }
-                )?;
+                let value = match row.get_ref(index)? {
+                    rusqlite::types::ValueRef::Text(bytes) => std::str::from_utf8(bytes)
+                        .ok()
+                        .filter(|v| security::valid_id(v)),
+                    _ => None,
+                };
+                complete &= value.is_some();
+                write!(output, " {field}={}", value.unwrap_or("unknown"))?;
             }
             output.push('\n');
         }
