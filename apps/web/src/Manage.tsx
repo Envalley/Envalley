@@ -177,7 +177,7 @@ export function Manage({
           />
         </fieldset>
       ) : (
-        busy && <Text role="status">Loading members…</Text>
+        busy && <Text>Loading members…</Text>
       )}
     </>
   );

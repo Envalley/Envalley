@@ -528,6 +528,7 @@ export class Client {
     }
     if (changedHub) {
       this.resetContext();
+      this.syncInvalidated = false;
       this.noteContext('switched');
     } else if (restarted && hadSession) {
       this.staleSession = true;
@@ -1338,7 +1339,11 @@ export class Client {
           : this.pending.notice
         : this.pending?.kind === 'removal'
           ? (this.pending.observed ?? removalUncertain)
-          : this.pending?.kind === 'uncertain' && this.pending.what === 'write'
+          : this.pending?.kind === 'uncertain' &&
+              (this.pending.what === 'write' ||
+                (this.pending.what === 'issue' &&
+                  view.pane.kind === 'manage' &&
+                  selection.kind === 'manage'))
             ? writeUncertain
             : null;
     this.selection = selection;
@@ -1409,6 +1414,9 @@ export class Client {
         this.resetContext(owns);
       }
       this.staleSession = true;
+      if (recheck) {
+        this.noteContext('changed');
+      }
       if (owns && (recheck || !this.syncInvalidated)) {
         const connection = this.connection;
         const marker = this.generation;

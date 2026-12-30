@@ -70,8 +70,9 @@ function Access({
   const feedback = useRef<HTMLDivElement>(null);
   const heading = useRef<HTMLHeadingElement>(null);
   useLayoutEffect(() => {
+    const missing = view.kind === 'dashboard' && view.pane.kind === 'missing';
     if (
-      restoreFocus.current === 'none' ||
+      (restoreFocus.current === 'none' && !missing) ||
       view.kind === 'waiting' ||
       (view.kind === 'dashboard' && view.busy)
     ) {

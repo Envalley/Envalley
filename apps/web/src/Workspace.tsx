@@ -286,7 +286,9 @@ export function Workspace({
               ? pane.available
                 ? 'Your access to that space changed. Select it again or choose another space.'
                 : 'You no longer have access to that space. Select another one.'
-              : '')}
+              : pane.kind === 'manage' && !pane.selected && busy
+                ? 'Loading members…'
+                : '')}
         </span>
         {secret && <Reveal client={client} secret={secret} />}
         {pane.kind === 'manage' ? (

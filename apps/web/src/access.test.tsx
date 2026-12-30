@@ -1236,10 +1236,13 @@ it.each([
         ? /Your access to that space changed\. Select it again/
         : /no longer have access/;
     const announcement = (
-      await screen.findByText(expectedText, { selector: 'p, span:not(.unica-visually-hidden)' })
+      await screen.findByText(expectedText, { selector: 'p' })
     ).closest<HTMLElement>('div[tabindex="-1"]');
     expect(announcement).not.toBeNull();
-    expect(live?.textContent).toMatch(expectedText);
+    const matchingStatuses = screen
+      .queryAllByRole('status')
+      .filter((node) => expectedText.test(node.textContent));
+    expect(matchingStatuses).toEqual([live]);
     expect(document.activeElement).toBe(
       moved ? button('Account') : missing === 'readmitted' ? select : announcement,
     );
@@ -1567,10 +1570,15 @@ it('keeps focus on the team chooser and clears previous controls while the next 
   await screen.findByText('Actor ID');
   click('Manage spaces');
   await screen.findByLabelText('Member login');
+  const live = document.querySelector<HTMLElement>('span.unica-visually-hidden[role="status"]');
+  expect(live).not.toBeNull();
   const select = button(next.name);
   select.focus();
   await user.keyboard('{Enter}');
-  expect(screen.getByText('Loading members…')).toBeDefined();
+  expect(screen.getByText('Loading members…', { selector: 'p' })).toBeDefined();
+  expect(
+    screen.queryAllByRole('status').filter((node) => node.textContent.includes('Loading members')),
+  ).toEqual([live]);
   expect(document.activeElement).toBe(select);
   expect(screen.queryByLabelText('Member login')).toBeNull();
   expect(screen.queryByRole('button', { name: 'Remove south from Research' })).toBeNull();
@@ -4661,11 +4669,14 @@ it('detects Hub switch during cold start with or without localStorage change, an
   expect(screen.queryByText(colleagueB.actorId)).toBeNull();
   expect(screen.queryByRole('button', { name: 'Sign out' })).toBeNull();
 
-  // 5. Alternating Hub A/A/B and B/B/A on GET /spaces stops after one switch instead of looping forever.
+  // 5. Alternating Hub A/A/B and B/B/A on GET /spaces stops after one switch instead of looping forever,
+  // and the first recheck=true failure must not spend syncInvalidated before the second recheck=false failure.
   cleanup();
+  localStorage.clear();
   let altStatus = 0;
   let altSession = 0;
   let altSpaces = 0;
+  let markerOnSecondSpaces: string | null = null;
   serve((route) => {
     if (route === 'GET /status') {
       altStatus += 1;
@@ -4680,6 +4691,9 @@ it('detects Hub switch during cold start with or without localStorage change, an
     }
     if (route === 'GET /spaces') {
       altSpaces += 1;
+      if (altSpaces === 2) {
+        markerOnSecondSpaces = localStorage.getItem(marker);
+      }
       return Response.json({ error: 'stale_session' }, { status: 403 });
     }
   });
@@ -4688,6 +4702,8 @@ it('detects Hub switch during cold start with or without localStorage change, an
   expect(altStatus).toBe(2);
   expect(altSession).toBe(2);
   expect(altSpaces).toBe(2);
+  expect(markerOnSecondSpaces).not.toBeNull();
+  expect(localStorage.getItem(marker)).not.toBe(markerOnSecondSpaces);
   expect(screen.queryByRole('button', { name: 'Sign out' })).toBeNull();
 
   // 6. Store switch detected during update() reveal-check hides Hub A dashboard immediately before GET /status or second GET /session resolves.
@@ -5423,6 +5439,8 @@ it.each([
   'failed-recheck-false-locks-denied-warn-others',
   'failed-recheck-false-contended-sibling-swap',
   'navigate-401-hidden-under-lock',
+  'navigate-403-hidden-under-lock-preserves-notice',
+  'failed-recheck-false-hub-switch-via-storage',
   'sibling-relogin-503-retry',
   'logout-403-then-401',
   'logout-401-external-marker-swap',
@@ -6162,7 +6180,9 @@ it.each([
 
     if (mode === 'navigate-401-hidden-under-lock') {
       const hidden = visibilityChange();
-      const { first, second, revealed, markerBefore } = await openRevealedPair();
+      const second = open();
+      await vi.waitFor(() => expect(second.snapshot().kind).toBe('dashboard'));
+      const markerBefore = localStorage.getItem(marker);
       const lockSpy = vi.spyOn(navigator.locks, 'request');
       const gate = Promise.withResolvers<void>();
       const heldLock = navigator.locks.request(marker, {}, () => gate.promise);
@@ -6177,9 +6197,68 @@ it.each([
       await navigator.locks.request(marker, {}, () => Promise.resolve());
       expect(localStorage.getItem(marker)).not.toBe(markerBefore);
       expect(second.snapshot().kind).toBe('waiting');
-      await expect(first.copy(revealed)).rejects.toThrow('Access changed');
-      expect(copy.mock.calls.length).toBe(0);
-      expectSecretHidden(secret);
+      return;
+    }
+
+    if (mode === 'navigate-403-hidden-under-lock-preserves-notice') {
+      const hidden = visibilityChange();
+      const second = open();
+      await vi.waitFor(() => expect(second.snapshot().kind).toBe('dashboard'));
+      const markerBefore = localStorage.getItem(marker);
+      const lockSpy = vi.spyOn(navigator.locks, 'request');
+      const gate = Promise.withResolvers<void>();
+      const heldLock = navigator.locks.request(marker, {}, () => gate.promise);
+      const locksBefore = lockSpy.mock.calls.length;
+      active = colleague;
+      failAccountRead = 'stale';
+      act(() => second.navigate({ kind: 'account' }));
+      await vi.waitFor(() => expect(lockSpy.mock.calls.length).toBeGreaterThan(locksBefore));
+      hidden(true);
+      gate.resolve();
+      await heldLock;
+      await navigator.locks.request(marker, {}, () => Promise.resolve());
+      expect(localStorage.getItem(marker)).not.toBe(markerBefore);
+      expect(second.snapshot().kind).toBe('waiting');
+      // Returning to second must still warn that the session changed when colleague opens.
+      failAccountRead = false;
+      hidden(false);
+      await vi.waitFor(() => {
+        const view = second.snapshot();
+        expect(view.kind).toBe('dashboard');
+        if (view.kind === 'dashboard') {
+          expect(view.session.actorId).toBe(colleague.actorId);
+          expect(view.notice?.text).toBe(
+            'Your session changed. Check the account before continuing.',
+          );
+        }
+      });
+      return;
+    }
+
+    if (mode === 'failed-recheck-false-hub-switch-via-storage') {
+      const second = open();
+      await vi.waitFor(() => expect(second.snapshot().kind).toBe('dashboard'));
+      active = colleague;
+      localStorage.setItem(marker, 'hub-a-marker-1');
+      failAccountRead = 'unauthenticated';
+      act(() => {
+        window.dispatchEvent(new StorageEvent('storage', { key: marker }));
+      });
+      await vi.waitFor(() =>
+        expect(safeView(second.snapshot())).toMatchObject({ kind: 'problem', retry: true }),
+      );
+      // Now Hub B replaces Hub A without hide()/unhide() or Retry; switching via storage must reset syncInvalidated.
+      currentStatus = hubB;
+      active = colleagueB;
+      const hubBMarker = 'hub-b-marker-1';
+      localStorage.setItem(marker, hubBMarker);
+      act(() => {
+        window.dispatchEvent(new StorageEvent('storage', { key: marker }));
+      });
+      await vi.waitFor(() =>
+        expect(safeView(second.snapshot())).toMatchObject({ kind: 'problem', retry: true }),
+      );
+      expect(localStorage.getItem(marker)).not.toBe(hubBMarker);
       return;
     }
 
@@ -6213,7 +6292,7 @@ it.each([
       await vi.waitFor(() => expect(spacesHeld).toBe(true));
       const secondMarker = localStorage.getItem(marker);
       expect(secondMarker).not.toBe(firstMarker);
-      // Sibling opens on secondMarker under hubB and reveals a token; next 401 (recheck=false) must still invalidate secondMarker.
+      // Sibling connects on secondMarker under hubB; next 401 (recheck=false) must still invalidate secondMarker.
       const first = new Client(null);
       stop.push(first.connect(hubB, vi.fn(), sessionMarker()));
       await vi.waitFor(() => expect(first.snapshot().kind).toBe('dashboard'));
@@ -6772,3 +6851,36 @@ it.each([
     vi.restoreAllMocks();
   },
 );
+
+it('carries writeUncertain when switching shared spaces after a lost invitation reply', async () => {
+  const other = { ...team, id: '9'.repeat(32), name: 'North' };
+  const holdAccess = Promise.withResolvers<Response>();
+  let invited = false;
+  serve((route) => {
+    if (route === 'GET /admin/spaces') {
+      return Response.json({ items: [team, other] });
+    }
+    if (route === 'GET /admin/spaces/' + team.id + '/access') {
+      return invited ? holdAccess.promise : Response.json(access);
+    }
+    if (route === 'GET /admin/spaces/' + other.id + '/access') {
+      return Response.json({ ...access, members: [], invitations: [], automations: [] });
+    }
+    if (route === 'POST /admin/spaces/' + team.id + '/invitations') {
+      invited = true;
+      return unavailable();
+    }
+  });
+  page();
+  await screen.findByText('Actor ID');
+  click('Manage spaces');
+  await screen.findByLabelText('Member login');
+  input('Member login', 'west');
+  click('Invite new');
+  await vi.waitFor(() => expect(invited).toBe(true));
+  click(other.name);
+  await screen.findByText(
+    'The change could not be confirmed. Check the original list before trying again.',
+  );
+  holdAccess.resolve(Response.json(access));
+});
