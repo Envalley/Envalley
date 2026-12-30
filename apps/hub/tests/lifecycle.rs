@@ -193,16 +193,17 @@ fn bad_arguments_and_bind_failures_are_distinct_and_release_the_lock() {
     ] {
         fail(hub().args(args), "Usage:");
     }
-    for (name, value) in [
-        ("HOST", ""),
-        ("HOST", "localhost"),
-        ("PORT", ""),
-        ("PORT", "-1"),
-        ("PORT", "+1"),
-        ("PORT", "65536"),
-        ("PORT", "xyz"),
-    ] {
-        fail(hub().arg("serve").arg(&dir).env(name, value), name);
+    for host in ["", "localhost"] {
+        fail(
+            hub().arg("serve").arg(&dir).env("HOST", host),
+            "Set HOST to an IP address",
+        );
+    }
+    for port in ["", "-1", "+1", "65536", "xyz"] {
+        fail(
+            hub().arg("serve").arg(&dir).env("PORT", port),
+            "Set PORT to a decimal number in 0..65535",
+        );
     }
     let busy = TcpListener::bind("127.0.0.1:0").unwrap();
     fail(
