@@ -67,6 +67,7 @@ function Access({
   const restoreFocus = useRef<'none' | 'control' | 'form'>(
     restoreInitialFocus ? 'control' : 'none',
   );
+  const pointerSubmit = useRef(false);
   const feedback = useRef<HTMLDivElement>(null);
   const heading = useRef<HTMLHeadingElement>(null);
   useLayoutEffect(() => {
@@ -95,6 +96,9 @@ function Access({
   }, [view]);
   const onClickCapture = (event: MouseEvent) => {
     const target = event.target instanceof Element ? event.target : null;
+    pointerSubmit.current =
+      event.detail !== 0 &&
+      Boolean(target?.closest('button[type="submit"], button:not([type]), input[type="submit"]'));
     restoreFocus.current =
       Boolean(target?.closest('button[data-dismiss]')) ||
       (event.detail === 0 &&
@@ -104,8 +108,14 @@ function Access({
         ? 'control'
         : 'none';
   };
+  const onKeyDownCapture = () => {
+    pointerSubmit.current = false;
+  };
   const onSubmitCapture = (event: FormEvent) => {
-    restoreFocus.current = event.target instanceof HTMLFormElement ? 'form' : 'none';
+    const fromPointer = pointerSubmit.current;
+    pointerSubmit.current = false;
+    restoreFocus.current =
+      !fromPointer && event.target instanceof HTMLFormElement ? 'form' : 'none';
   };
   const signOut = (
     <Button
@@ -119,7 +129,12 @@ function Access({
   );
   if (view.kind === 'dashboard') {
     return (
-      <div className="signed-in" onClickCapture={onClickCapture} onSubmitCapture={onSubmitCapture}>
+      <div
+        className="signed-in"
+        onKeyDownCapture={onKeyDownCapture}
+        onClickCapture={onClickCapture}
+        onSubmitCapture={onSubmitCapture}
+      >
         <header className="heading">
           <Wordmark />
           <div className="actions">
@@ -133,7 +148,12 @@ function Access({
     );
   }
   return (
-    <div className="entry-area" onClickCapture={onClickCapture} onSubmitCapture={onSubmitCapture}>
+    <div
+      className="entry-area"
+      onKeyDownCapture={onKeyDownCapture}
+      onClickCapture={onClickCapture}
+      onSubmitCapture={onSubmitCapture}
+    >
       <Wordmark />
       {view.kind === 'waiting' && <Spinner size="s" tone="accent" aria-label="Checking access" />}
       {view.kind === 'problem' && (

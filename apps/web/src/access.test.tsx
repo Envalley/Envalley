@@ -6956,3 +6956,58 @@ it('does not force focus onto an error alert when a mouse Revoke turns into a mi
   await screen.findByText(/no longer have access to that space/, { selector: 'p' });
   expect(document.activeElement).toBe(document.body);
 });
+
+it.each([1, 0])(
+  'focuses the error alert only on keyboard Create token when the space disappears, detail %s',
+  async (detail) => {
+    let denied = false;
+    serve((route) => {
+      if (route === 'POST /me/tokens') {
+        denied = true;
+        return Response.json({ error: 'not_found' }, { status: 404 });
+      }
+      if (route === 'GET /spaces' && denied) {
+        return Response.json({ items: [personal] });
+      }
+      if (route === 'GET /spaces/' + team.id && denied) {
+        return Response.json({ error: 'not_found' }, { status: 404 });
+      }
+    });
+    page();
+    await screen.findByText('Actor ID');
+    click('Research (shared)');
+    await screen.findByLabelText('Token name');
+    input('Token name', 'Laptop');
+    const create = button('Create token');
+    create.focus();
+    fireEvent.click(create, { detail });
+    await screen.findByText(/no longer have access to that space/, { selector: 'p' });
+    if (detail === 1) {
+      expect(document.activeElement).toBe(document.body);
+    } else {
+      const container = screen.getByRole('alert').closest<HTMLElement>('div[tabindex="-1"]');
+      expect(container).not.toBeNull();
+      expect(document.activeElement).toBe(container);
+    }
+  },
+);
+
+it('does not pull focus onto an error alert on mouse Add key conflict', async () => {
+  serve((route) => {
+    if (route === 'POST /me/ssh-keys') {
+      return Response.json({ error: 'key_unavailable' }, { status: 409 });
+    }
+  });
+  page();
+  await screen.findByText('Actor ID');
+  click('Account');
+  await screen.findByLabelText('SSH public key');
+  input('SSH public key', 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKey');
+  const addKey = button('Add key');
+  addKey.focus();
+  fireEvent.click(addKey, { detail: 1 });
+  const notice = await screen.findByText('This SSH public key is already registered.');
+  const container = notice.closest<HTMLElement>('div[tabindex="-1"]');
+  expect(container).not.toBeNull();
+  expect(document.activeElement).not.toBe(container);
+});
