@@ -5411,7 +5411,10 @@ it.each([
   'logout-403-forbidden-401-status-503',
   'logout-403-session-swap',
   'logout-403-null-marker-restores-marker',
+  'logout-403-null-marker-hub-switch',
   'failed-recheck-false-invalidates-sibling',
+  'failed-recheck-false-hidden-under-lock',
+  'failed-recheck-false-contended-sibling-swap',
   'sibling-relogin-503-retry',
   'logout-403-then-401',
   'logout-401-external-marker-swap',
@@ -5435,6 +5438,8 @@ it.each([
     let failAccountRead: 'unauthenticated' | 'stale' | false = false;
     let holdAccountRead = false;
     let accountReadHeld = false;
+    let holdNextSpaces = false;
+    let spacesHeld = false;
     let holdNextTokenPost = false;
     let tokenPostHeld = false;
     let statusUnavailable = false;
@@ -5452,6 +5457,7 @@ it.each([
     const pendingDelete = Promise.withResolvers<Response>();
     const pendingSession = Promise.withResolvers<Response>();
     const pendingStatus = Promise.withResolvers<Response>();
+    let pendingSpaces = Promise.withResolvers<Response>();
     const pendingAccountRead = Promise.withResolvers<Response>();
     const pendingTokenPost = Promise.withResolvers<Response>();
     serve((route, init) => {
@@ -5528,6 +5534,10 @@ it.each([
         });
       }
       if (route === 'GET /spaces') {
+        if (holdNextSpaces && !spacesHeld) {
+          spacesHeld = true;
+          return pendingSpaces.promise;
+        }
         if (failAccountRead === 'unauthenticated') {
           return unverified();
         }
@@ -6086,6 +6096,105 @@ it.each([
       const first = open();
       await vi.waitFor(() => expect(first.snapshot().kind).toBe('dashboard'));
       expect(localStorage.getItem(marker)).toBe(restoredMarker);
+      return;
+    }
+
+    if (mode === 'logout-403-null-marker-hub-switch') {
+      const second = page();
+      await screen.findByText(admin.actorId);
+      localStorage.removeItem(marker);
+      currentStatus = hubB;
+      active = colleagueB;
+      failDelete = 'stale';
+      act(() => second.changeCookie({ kind: 'logout' }));
+      await vi.waitFor(() => {
+        const view = second.snapshot();
+        expect(view.kind).toBe('dashboard');
+        if (view.kind === 'dashboard') {
+          expect(view.session.actorId).toBe(colleagueB.actorId);
+        }
+      });
+      const restoredMarker = localStorage.getItem(marker);
+      expect(restoredMarker).not.toBeNull();
+      const first = new Client(null);
+      stop.push(first.connect(hubB, vi.fn(), sessionMarker()));
+      await vi.waitFor(() => expect(first.snapshot().kind).toBe('dashboard'));
+      expect(localStorage.getItem(marker)).toBe(restoredMarker);
+      return;
+    }
+
+    if (mode === 'failed-recheck-false-hidden-under-lock') {
+      const hidden = visibilityChange();
+      const second = open();
+      await vi.waitFor(() => expect(second.snapshot().kind).toBe('dashboard'));
+      active = colleague;
+      const colleagueMarker = 'colleague-hidden-lock-marker';
+      localStorage.setItem(marker, colleagueMarker);
+      holdNextSpaces = true;
+      act(() => {
+        window.dispatchEvent(new StorageEvent('storage', { key: marker }));
+      });
+      await vi.waitFor(() => expect(spacesHeld).toBe(true));
+      const lockSpy = vi.spyOn(navigator.locks, 'request');
+      const gate = Promise.withResolvers<void>();
+      const heldLock = navigator.locks.request(marker, {}, () => gate.promise);
+      const locksBefore = lockSpy.mock.calls.length;
+      pendingSpaces.resolve(unverified());
+      await vi.waitFor(() => expect(lockSpy.mock.calls.length).toBeGreaterThan(locksBefore));
+      // Hiding second while waiting for the Web Lock must NOT cancel the required marker invalidation.
+      hidden(true);
+      gate.resolve();
+      await heldLock;
+      await navigator.locks.request(marker, {}, () => Promise.resolve());
+      expect(localStorage.getItem(marker)).not.toBe(colleagueMarker);
+      expect(second.snapshot().kind).toBe('waiting');
+      hidden(false);
+      return;
+    }
+
+    if (mode === 'failed-recheck-false-contended-sibling-swap') {
+      const second = open();
+      await vi.waitFor(() => expect(second.snapshot().kind).toBe('dashboard'));
+      active = colleague;
+      const firstMarker = 'colleague-contended-1';
+      localStorage.setItem(marker, firstMarker);
+      holdNextSpaces = true;
+      act(() => {
+        window.dispatchEvent(new StorageEvent('storage', { key: marker }));
+      });
+      await vi.waitFor(() => expect(spacesHeld).toBe(true));
+      const lockSpy = vi.spyOn(navigator.locks, 'request');
+      const gate = Promise.withResolvers<void>();
+      const heldLock = navigator.locks.request(marker, {}, () => gate.promise);
+      const locksBefore = lockSpy.mock.calls.length;
+      pendingSpaces.resolve(unverified());
+      await vi.waitFor(() => expect(lockSpy.mock.calls.length).toBeGreaterThan(locksBefore));
+      // Sibling rotates the marker while second waits for the lock; second must NOT spend syncInvalidated.
+      const secondMarker = 'colleague-contended-2';
+      localStorage.setItem(marker, secondMarker);
+      pendingSpaces = Promise.withResolvers<Response>();
+      spacesHeld = false;
+      gate.resolve();
+      await heldLock;
+      await vi.waitFor(() => expect(spacesHeld).toBe(true));
+      // While second's GET /spaces on secondMarker is held, first opens on secondMarker and reveals a token.
+      const first = page();
+      await screen.findByText(colleague.actorId);
+      input('Token name', token.name);
+      click('Create token');
+      await expectSecretVisible(secret);
+      const revealed = first.snapshot();
+      if (revealed.kind !== 'dashboard' || !revealed.secret) {
+        throw new Error('Expected revealed secret');
+      }
+      pendingSpaces.resolve(unverified());
+      await vi.waitFor(() =>
+        expect(safeView(second.snapshot())).toMatchObject({ kind: 'problem', retry: true }),
+      );
+      expect(localStorage.getItem(marker)).not.toBe(secondMarker);
+      await expect(first.copy(revealed.secret)).rejects.toThrow('Access changed');
+      expect(copy.mock.calls.length).toBe(0);
+      expectSecretHidden(secret);
       return;
     }
 

@@ -485,7 +485,7 @@ export class Client {
     }
   }
 
-  private async locked(signal: AbortSignal, work: () => Promise<void> | void) {
+  private async locked(signal: AbortSignal, work: () => Promise<void>) {
     let entered = false;
     try {
       await navigator.locks.request(sessionKey, { signal }, async () => {
@@ -538,6 +538,9 @@ export class Client {
     }
     const read = await this.readSession(signal, false);
     if (read.ok && this.current(signal)) {
+      if (this.generation === null && !this.rotate()) {
+        return false;
+      }
       this.install(read.session, switched);
     }
     return false;
@@ -1404,18 +1407,50 @@ export class Client {
       if (recheck) {
         this.recheck({ notice: changed });
       } else if (owns && !this.syncInvalidated) {
-        this.syncInvalidated = true;
+        const connection = this.connection;
+        const marker = this.generation;
         const lockSignal = this.begin();
-        this.locked(lockSignal, () => {
-          if (this.staleSession && this.ownsMarker() && !this.invalidateMarker()) {
-            return;
-          }
-          this.problem(unavailable);
-        }).catch((lockError: unknown) => {
-          if (this.current(lockSignal)) {
-            this.problem(explain(lockError, unavailable).text);
-          }
-        });
+        navigator.locks
+          .request(sessionKey, {}, () => {
+            if (this.connection !== connection || this.generation !== marker) {
+              return;
+            }
+            if (this.staleSession && this.ownsMarker()) {
+              try {
+                if (localStorage.getItem(sessionKey) !== marker) {
+                  if (!lockSignal.aborted) {
+                    this.recheck({ notice: changed });
+                  }
+                  return;
+                }
+              } catch {
+                if (this.connection === connection) {
+                  this.storageBlocked();
+                }
+                return;
+              }
+              this.syncInvalidated = true;
+              if (!this.invalidateMarker()) {
+                return;
+              }
+            }
+            if (this.current(lockSignal)) {
+              this.problem(unavailable);
+            }
+          })
+          .catch((lockError: unknown) => {
+            if (
+              lockError instanceof DOMException &&
+              lockError.name === 'SecurityError' &&
+              this.connection === connection
+            ) {
+              this.locksBlocked();
+              return;
+            }
+            if (this.current(lockSignal)) {
+              this.problem(explain(lockError, unavailable).text);
+            }
+          });
       } else {
         this.problem(unavailable);
       }
