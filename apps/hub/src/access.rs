@@ -135,9 +135,14 @@ impl Owner {
             let tx = self.db.unchecked_transaction()?;
             self.check_installation()?;
             let result = decide(self, &mut event, &mut revoke)?;
+            // Capture this before appending the event. An audit-only
+            // transaction cannot leave durable permissions in doubt.
+            let changed =
+                tx.transaction_state(Some(rusqlite::MAIN_DB))? == rusqlite::TransactionState::Write;
             self.record(&event)?;
             if tx.commit().is_err() {
-                uncertain = true;
+                audit_failure();
+                uncertain = changed;
                 return Err(UNAVAILABLE);
             }
             Ok(result)
