@@ -21,8 +21,10 @@ use rustix::{
 use support::{Process, status};
 use tempfile::tempdir;
 
+const HUB: &str = env!("CARGO_BIN_EXE_app-hub");
+
 fn hub() -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_app-hub"));
+    let mut cmd = Command::new(HUB);
     cmd.env_remove("HOST").env("PORT", "0");
     cmd
 }
@@ -80,8 +82,26 @@ fn read_id(dir: &Path) -> String {
 fn init_has_one_winner_and_never_replaces_a_directory() {
     let root = tempdir().unwrap();
     let dir = root.path().join("store");
-    let mut first = Process::spawn(hub().arg("init").arg(&dir).stderr(Stdio::piped()));
-    let mut second = Process::spawn(hub().arg("init").arg(&dir).stderr(Stdio::piped()));
+    // EOF on one shared pipe releases both children to exec the real Hub.
+    let (gate, start) = io::pipe().unwrap();
+    let contender = || {
+        Process::spawn_with_io(
+            Command::new("sh")
+                .args(["-c", r#"echo ready; read -r line; exec "$@""#, "sh"])
+                .args([HUB, "init"])
+                .arg(&dir)
+                .stderr(Stdio::piped()),
+            gate.try_clone().unwrap(),
+            Stdio::piped(),
+        )
+    };
+    let mut first = contender();
+    let mut second = contender();
+    first.after("ready");
+    second.after("ready");
+    assert!(!dir.try_exists().unwrap());
+    drop(start);
+
     let loser = if first.wait().success() {
         second
     } else {
@@ -123,11 +143,12 @@ fn a_full_output_pipe_cannot_hold_up_init_or_a_competing_server() {
     fcntl_setfl(&writer, flags).unwrap();
 
     let run = |action: &str| {
-        Process::spawn_with_stdout(
+        Process::spawn_with_io(
             hub()
                 .arg(action)
                 .arg(&dir)
                 .stderr(writer.try_clone().unwrap()),
+            Stdio::null(),
             writer.try_clone().unwrap(),
         )
         .wait()
