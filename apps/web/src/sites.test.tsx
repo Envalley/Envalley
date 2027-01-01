@@ -1325,3 +1325,72 @@ it('avoids recomputing labels and formatting detail timestamps on 1s age ticks',
     localeSpy.mockRestore();
   }
 });
+
+it('updates memoized details on background refresh and preserves previous label on out-of-order GET', async () => {
+  const initialAttemptAt = '2026-03-01T04:05:25Z';
+  let reply: unknown = {
+    ...list,
+    items: [
+      {
+        ...first,
+        name: 'Builder v2',
+        sequence: 3,
+        lastAttemptAt: initialAttemptAt,
+        snapshot: { ...first.snapshot, sequence: 3 },
+      },
+    ],
+  };
+  serve((path) => (path === sites ? json(reply) : undefined));
+  await open();
+  await interact(() => {
+    fireEvent.click(screen.getByRole('radio', { name: 'Builder v2' }));
+  });
+  expect(has('Selected site · Builder v2')).toBe(true);
+  expect(screen.getByRole('button', { name: 'Copy site ID for Builder v2' })).toBeTruthy();
+
+  const initialAttempt = new Date(initialAttemptAt).toLocaleString();
+  expect(has(initialAttempt)).toBe(true);
+
+  // An out-of-order GET (sequence 2 < 3) must keep previous's label and details.
+  const olderAttemptAt = '2026-03-01T04:05:00Z';
+  reply = {
+    ...list,
+    items: [
+      {
+        ...first,
+        name: 'Builder v1',
+        sequence: 2,
+        lastAttemptAt: olderAttemptAt,
+        snapshot: { ...first.snapshot, sequence: 2 },
+      },
+    ],
+  };
+  await advance(15_000);
+  expect(screen.getByRole('radio', { name: 'Builder v2' })).toBeTruthy();
+  expect(screen.queryByRole('radio', { name: 'Builder v1' })).toBeNull();
+  expect(screen.getByRole('button', { name: 'Copy site ID for Builder v2' })).toBeTruthy();
+  expect(has('Selected site · Builder v2')).toBe(true);
+  expect(has(initialAttempt)).toBe(true);
+  expect(has(new Date(olderAttemptAt).toLocaleString())).toBe(false);
+
+  // A newer background GET transitioning online -> offline keeps the old snapshot
+  // data while updating SiteDetails with the new lastAttemptAt.
+  const attemptAt = '2026-03-01T04:06:30Z';
+  reply = {
+    ...list,
+    items: [
+      {
+        ...first,
+        name: 'Builder v2',
+        state: 'offline',
+        sequence: 4,
+        lastAttemptAt: attemptAt,
+        blockers: ['offline'],
+        snapshot: { ...first.snapshot, sequence: 3 },
+      },
+    ],
+  };
+  await advance(15_000);
+  expect(has(new Date(attemptAt).toLocaleString())).toBe(true);
+  expect(has(initialAttempt)).toBe(false);
+});

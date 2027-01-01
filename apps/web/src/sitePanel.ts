@@ -349,7 +349,7 @@ export class SitePanel {
     this.show({
       kind: 'ready',
       items,
-      sourceItems: list.items,
+      sourceItems: items,
       release: list.release,
       preset: list.preset,
       draft: this.memory.draft,
