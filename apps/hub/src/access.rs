@@ -7,11 +7,12 @@
     )
 )]
 mod channels;
-mod clock;
+pub(crate) mod clock;
 pub(crate) mod contract;
 mod credentials;
 mod identity;
 mod passwords;
+mod sites;
 mod spaces;
 mod worker;
 
@@ -35,6 +36,7 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 use crate::{
     audit::{Denials, Event},
     security::Hash,
+    sites::Fleet,
 };
 
 use self::{
@@ -72,6 +74,7 @@ struct Owner {
     limits: Limits,
     anonymous: Denials,
     channels: Arc<Registry>,
+    sites: Fleet,
     maintenance: Duration,
     failed: bool,
     #[cfg(test)]
@@ -90,6 +93,7 @@ impl Owner {
         origin: String,
         clock: Clock,
         channels: Arc<Registry>,
+        sites: Fleet,
     ) -> Self {
         Self {
             db,
@@ -101,6 +105,7 @@ impl Owner {
             limits: Limits::default(),
             anonymous: Denials::default(),
             channels,
+            sites,
             maintenance: Duration::ZERO,
             failed: false,
             #[cfg(test)]
@@ -248,6 +253,10 @@ impl Owner {
                 )),
                 Command::Spaces => spaces::list(&owner.db, &user),
                 Command::Read(space) => spaces::read(&owner.db, &user, &space, event),
+                Command::ListSites(space) => owner.list_sites(&user, space, event),
+                Command::ValidateSite(space, site, request) => {
+                    owner.validate_site(&user, &space, &site, request, event)
+                }
                 Command::Teams | Command::Create(_) | Command::Team(_, _) => {
                     spaces::manage(owner, &user, command, event, now)
                 }

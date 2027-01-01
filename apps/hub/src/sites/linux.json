@@ -1,0 +1,44 @@
+{
+  "release": {
+    "name": "Linux workspace",
+    "image": "docker.io/library/debian@sha256:89752e4ca018819124905ecbc6990f385c0e2aab3b7cf7ccb104d7ad3fc5ab5b",
+    "recipe": "linux-workspace-1",
+    "os": "linux",
+    "architecture": "amd64",
+    "parameters": {
+      "cpu": { "allowed": [1, 2, 4], "default": 1, "unit": "logicalCpu" },
+      "memoryMiB": { "allowed": [512, 1024, 2048, 4096], "default": 1024, "unit": "MiB" }
+    },
+    "requirements": {
+      "cpuPeriod": true,
+      "cpuQuota": true,
+      "memoryLimit": true,
+      "guestRouteProvided": true,
+      "privileged": false,
+      "gpu": false
+    },
+    "storage": { "type": "newNamedVolume", "mount": "/home/dev", "preservedOnRebuild": [] },
+    "network": "default",
+    "access": {
+      "user": "dev",
+      "fileRoots": ["/home/dev"],
+      "requires": ["guestRoute", "preparedGuest", "verifiedRun", "trustedHostKey", "readyService"],
+      "sshRequires": ["memberKey"]
+    },
+    "lifecycle": {
+      "available": ["validate"],
+      "unavailable": {
+        "create": "notImplemented",
+        "start": "notImplemented",
+        "stop": "notImplemented",
+        "restart": "notImplemented",
+        "rebuild": "notImplemented",
+        "delete": "notImplemented",
+        "webTerminal": "requiresGuest",
+        "ssh": "requiresGuest",
+        "files": "requiresGuest"
+      }
+    }
+  },
+  "preset": { "id": "development", "values": { "cpu": 2, "memoryMiB": 2048 } }
+}

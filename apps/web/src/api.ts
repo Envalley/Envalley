@@ -1,40 +1,18 @@
-type Check<T> = (value: unknown) => value is T;
-type Checked<C> = C extends Check<infer T> ? T : never;
+import {
+  array,
+  id,
+  matches,
+  name,
+  nonempty,
+  object,
+  record,
+  timestamp,
+  type Check,
+  type Checked,
+} from './wire.js';
 
-function record(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-// Validate the wire shape before an ID can enter a URL or a value can reach the UI.
-function object<F extends Record<string, Check<unknown>>>(fields: F) {
-  const keys = Object.keys(fields);
-  return (value: unknown): value is { [K in keyof F]: Checked<F[K]> } =>
-    record(value) &&
-    Object.keys(value).length === keys.length &&
-    keys.every((key) => fields[key]?.(value[key]));
-}
-
-function array<T>(check: Check<T>) {
-  return (value: unknown): value is T[] => Array.isArray(value) && value.every(check);
-}
-
-function nonempty<T>(check: Check<T>) {
-  return (value: unknown): value is T[] =>
-    Array.isArray(value) && value.length > 0 && value.every(check);
-}
-
-function matches(pattern: RegExp): Check<string> {
-  return (value): value is string => typeof value === 'string' && pattern.test(value);
-}
-
-const id = matches(/^[0-9a-f]{32}$/);
 const login = matches(/^[a-z0-9][a-z0-9._-]{0,63}$/);
 const secret = matches(/^[a-zA-Z0-9_-]{43}$/);
-const name = matches(/^[^\p{Cc}\p{Cs}]{1,80}$/u);
-const timestamp = (value: unknown): value is string =>
-  typeof value === 'string' &&
-  /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z$/.test(value) &&
-  Number.isFinite(Date.parse(value));
 const inviteUrl = (value: unknown): value is string => {
   const prefix = window.location.origin + '/#invite=';
   return (
@@ -263,6 +241,9 @@ export function account(session: Session, signal: AbortSignal) {
     },
     async create<T>(path: string, body: object, validate: Check<T>) {
       return json(await request(path, { method: 'POST', session, signal, body }), 201, validate);
+    },
+    async validate<T>(path: string, body: object, checkResult: Check<T>) {
+      return json(await request(path, { method: 'POST', session, signal, body }), 200, checkResult);
     },
     revoke(path: string) {
       return change(path, { method: 'DELETE', session, signal });

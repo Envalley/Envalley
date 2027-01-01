@@ -87,6 +87,8 @@ pub(super) fn consistent(db: &Connection, record: &Record, wal_header: bool) -> 
          UNION ALL
          SELECT 1 FROM spaces WHERE octet_length(id) != 32
          UNION ALL
+         SELECT 1 FROM sites WHERE octet_length(id) != 32
+         UNION ALL
          SELECT 1 FROM memberships m JOIN spaces s ON s.id = m.space_id
           WHERE octet_length(m.id) != 32
              OR (s.kind = 'personal' AND (s.owner_id != m.actor_id OR m.revoked_at IS NOT NULL))
@@ -106,8 +108,31 @@ pub(super) fn consistent(db: &Connection, record: &Record, wal_header: bool) -> 
              OR (i.outcome IS NULL AND EXISTS (SELECT 1 FROM accounts a WHERE a.login = i.login))",
     )?;
     ensure!(!invalid.exists([])?, "Inconsistent access records");
+    // Each binding must have exactly one matching operator decision, even
+    // when it is older than the inspection report. Check both directions.
+    let mut registrations = db.prepare(
+        "WITH changes AS (
+            SELECT id, space_id, 1 AS delta FROM sites
+            UNION ALL
+            SELECT target_id, space_id, -1 FROM access_events
+             WHERE action='register_site' AND result='allowed'
+         )
+         SELECT 1 FROM changes GROUP BY id, space_id HAVING sum(delta) != 0
+         UNION ALL
+         SELECT 1 FROM access_events WHERE action='register_site'
+           AND (initiator != 'local_operator' OR (result='allowed' AND reason != 'ok')
+                OR (result='denied' AND (space_id IS NOT NULL OR target_id IS NOT NULL
+                    OR reason NOT IN ('invalid_request', 'conflict', 'unavailable')))
+                OR credential_kind IS NOT NULL OR credential_id IS NOT NULL OR subject_id IS NOT NULL
+                OR grant_id IS NOT NULL OR attempt_id IS NOT NULL OR suppressed != 0)",
+    )?;
+    ensure!(
+        !registrations.exists([])?,
+        "Inconsistent site registrations"
+    );
     let mut names = db.prepare(
         "SELECT name FROM spaces
+         UNION ALL SELECT name FROM sites
          UNION ALL SELECT name FROM tokens
          UNION ALL SELECT name FROM automations",
     )?;

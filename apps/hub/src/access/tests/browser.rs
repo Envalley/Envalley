@@ -17,6 +17,8 @@ async fn each_private_route_advertises_its_methods_and_challenges_anonymous_read
         ("/me/ssh-keys/id", "DELETE"),
         ("/spaces", "GET HEAD"),
         ("/spaces/id", "GET HEAD"),
+        ("/spaces/id/sites", "GET HEAD"),
+        ("/spaces/id/sites/id/validate", "POST"),
         ("/admin/spaces", "GET HEAD POST"),
         ("/admin/spaces/id/access", "GET HEAD"),
         ("/admin/spaces/id/members", "POST"),

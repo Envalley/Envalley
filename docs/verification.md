@@ -186,6 +186,156 @@ hide private data and the operator should receive a storage diagnostic.
 successful preliminary read and return 204. Free the test space and verify
 that the first session is gone and the second still works.
 
+## Site selection
+
+Use a fresh copy of the executable and a disposable installation outside
+the checkout. Run [the registration steps](sites.md#register-a-site) as
+the installation owner. For an automated run without Docker access,
+`make test` covers private Unix and mutual TLS simulators, controlled time,
+authorization, snapshot order and the browser. The following independent
+check also needs three live test Engines.
+
+### Prepare and measure
+
+- Use two browser profiles on the same trusted Hub origin. Create **Studio**
+  and admit a second person. Obtain a Studio token for that member, an
+  independent Studio automation token and a token for the first person's
+  **Personal** space. Keep them separate. Use the
+  [Python client](sites.md#check-a-selection-by-api) in a separate process.
+- Provide **Builder** and **Runner** for Studio and **Private** for Personal.
+  Use three distinct Docker Engines supporting API v1.53, including at least
+  one independently managed VM. Verify each Engine ID directly with the
+  machine operator and confirm ownership from the VM console. Check each
+  is Linux amd64 with at least two logical CPUs, 2048 MiB total memory,
+  CPU period, CPU quota and memory limit support. Record versions, platform,
+  transport and verification method without host identifiers.
+- Provide a dedicated Unix socket for Builder and a separate route to the
+  same Engine over mutual TLS. Use private mutual TLS routes for the other
+  two. Verify each server rejects clients without the intended credentials.
+  Use a separate observer connection for each Engine. Declare guest routing
+  only for the two Studio sites. The test only checks the declaration.
+- Before taking a baseline, designate one disposable running Linux container
+  on Builder. It must be safe to run one busy CPU thread there. For example,
+  use an operator-prepared BusyBox container with `sh` and `timeout`.
+  Include its full ID as `statsContainerId` only on Builder. Never borrow
+  another tenant's workload or interrupt a shared daemon.
+- From the independent observer take a private, in-memory inventory on each
+  Engine. Read `GET /v1.53/containers/json?all=true`, `/v1.53/images/json?all=true`,
+  `/v1.53/volumes` and `/v1.53/networks`. Compare by object ID or volume
+  name including container state, mounts and network attachments. Exclude
+  human-readable elapsed uptime. Confirm the test container is running.
+
+Instrument each dedicated Hub route at a trusted, authenticated endpoint
+or a test relay. Preserve the verified upstream identity and keep both
+requests of a cycle on one connection. A local relay may accept connections
+on a protected Unix socket and forward them over verified mutual TLS.
+Disable request logs, packet capture and traces. Count **every** request by
+site and 15-second cycle. Exclude the operator and observer by using separate
+routes. Classify requests before forwarding with this rule, using the
+private authorized ID as `container` on Builder and `None` elsewhere.
+
+```python
+def category(method, target, container):
+    if method == "GET" and target == "/v1.53/info":
+        return "info"
+    if container and method == "GET" and target == (
+        f"/v1.53/containers/{container}/stats?stream=false&one-shot=true"
+    ):
+        return "stats"
+    return "other"
+```
+
+Before connecting, exercise the counter with synthetic requests for both
+accepted paths, a changed ID, changed query and wrong method. Verify the
+last three increment **other**. Reset counters. Retain only aggregate counts.
+
+### Bind and check access
+
+1. Stop the Hub. Prepare one profile per route as in
+   [Connection files](sites.md#connection-files). Run `register-site` once
+   per Engine using the correct space IDs. Register Builder through its Unix
+   socket. Expect three different site IDs. Try its other profile in Studio
+   and Personal. Repeat both attempts with only its Unix route disconnected.
+   For each attempt confirm one successful `info` on the alternate route
+   and the error `Registration not permitted` without the existing binding.
+   A profile or connection error does not establish a conflict. Use
+   `inspect DIR --site` to verify the three pairs and `not_registered` for
+   the alternate profile. Restore the route.
+2. Reset counters, start `serve` and leave a complete cycle without site
+   readers. Expect one `info` per site, one `stats` on Builder alone and
+   zero **other**. Sign in again in both profiles. Match the names and IDs
+   of both Studio sites in both windows and with both Studio tokens. The
+   first person's browser and personal token see only Private in Personal.
+   The second person's Personal is empty. Check that public status, browser
+   data and diagnostics contain no connection material or container IDs.
+3. Compare `GET` and `HEAD` on the list and POST checks from multiple
+   readers within another full cycle. Include valid and incompatible
+   settings, an extra parameter (400), an unknown well-formed release
+   digest (409), a site from another space and an unknown site (both 404).
+   Use the same headers as the Python example. A request using the wrong
+   Origin must fail with 403. Confirm identical Docker counts for complete
+   successful cycles with and without readers.
+4. Save the second person's current membership ID. Delay a successful list
+   reply in their browser. Remove the member. Expect 401 with the old
+   token and 404 for Studio from the signed-in former member. Refresh the
+   browser and release the reply. The old cards must stay hidden. Readmit
+   the person. The old ID on a cookie check still gives 404 and the old
+   token gives 401. The new ID works. Check the automation throughout.
+
+### Compare observations and choices
+
+- Sample the authorized container independently using the same single-shot
+  stats path. Keep the two `read` timestamps and `cpu_stats.cpu_usage.total_usage`
+  counters in memory for each interval. Subtract the integer counters first.
+  Compute `100 × delta usage / elapsed time` with both in nanoseconds.
+  Compare two full idle intervals with at least two full loaded intervals.
+  For example, on the **operator's** Builder connection, run the following
+  once using the test container name. Confirm the timed process exits.
+
+```sh
+docker exec busybox-sample timeout -s KILL 55 sh -c 'while :; do :; done'
+```
+
+- Match Web and API by run, site and snapshot sequence. Confirm the loaded
+  readings move toward 100% of one CPU and that the time intervals agree
+  with the observer. Allow for different sampling boundaries. Runner has
+  unknown container CPU. Host load, free CPU and memory, storage availability
+  and GPU readings remain unknown. Check the labels for an actual zero.
+- At 360 CSS px use the keyboard to select Runner, open the details,
+  check the defaults, select Development and then edit CPU to 1. Compare
+  both clients with the same settings. Expect (1, 1024), (2, 2048) and
+  (1, 2048) in logical CPUs and MiB. Verify the focus survives a poll.
+  Check Private on defaults. Expect only `guestRouteMissing`.
+- Choose Builder and check Development. Disconnect only its dedicated Unix
+  route. After the first failed poll, verify **Offline** and an aging last
+  snapshot. Both clients must return only `offline`. Check Runner explicitly
+  using the same settings. Expect `compatible: true` with 2 CPU and 2048 MiB.
+  Restore the Builder route. Verify a fresh snapshot there, Runner still
+  selected and the next explicit API check still addressed to Runner.
+- On a **simulator** serving verified info, set `NCPU` to 1 with ample
+  memory, then 2 with `MemTotal` set to 1073741824. Defaults must pass in
+  both clients. Development must fail only with `cpuExceedsTotal`, then
+  only with `memoryExceedsTotal`. Delay an info reply beyond five seconds,
+  then supply a different Engine ID. Confirm **Offline**, then **Unverified**
+  and no stats for an untrusted Engine. Restore the expected ID. Check that
+  only a fresh verified reply recovers the site.
+- Block list access with a test 503. Confirm the cards and result disappear.
+  Restore access and use **Retry**. Repeat and sign out directly. On two
+  visible tabs, return persistent 401 only on the list. After storage events
+  settle, confirm no further polling or marker rotation until manual retry.
+  The Web tests also cover delayed checks, local expiry, 400 and 409,
+  tab hiding, page restoration and readmission.
+
+### Reconcile and stop
+
+On all three Engines repeat the independent inventory. Only the operator's
+temporary CPU work should have occurred. Confirm no new or changed resources,
+no unauthorized requests and no reservation. Stop the Hub and compare
+`inspect`, the three exact lookups and the access audit. Restart and check
+the same bindings, a new run ID and fresh observations. Stop the test Hub
+and relays, revoke test credentials and retire only the dedicated test
+resources after reconciliation.
+
 ## Rebuild and failure checks
 
 Use a single disposable checkout throughout, with no manual cache or build

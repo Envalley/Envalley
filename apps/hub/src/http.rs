@@ -37,12 +37,7 @@ struct Input<'a> {
 
 impl Input<'_> {
     fn json<T: DeserializeOwned>(&self) -> Result<T> {
-        // Serde structs also accept positional sequences. This API only
-        // admits objects and decodes directly to reject duplicate fields.
-        if self.bytes.trim_ascii_start().first() != Some(&b'{') {
-            return Err(BAD_REQUEST);
-        }
-        serde_json::from_slice(self.bytes).map_err(|_| BAD_REQUEST)
+        crate::json_object(self.bytes).ok_or(BAD_REQUEST)
     }
 
     fn id(&self) -> String {
@@ -104,6 +99,27 @@ pub(crate) fn routes(hub: &Hub) -> Router {
         .route(
             "/api/spaces/{space}",
             get("read_space", |r| Ok(Command::Read(r.id()))),
+        )
+        .route(
+            "/api/spaces/{space}/sites",
+            get("list_sites", |r| {
+                Ok(Command::ListSites(
+                    r.path.split('/').nth(3).unwrap().to_owned(),
+                ))
+            }),
+        )
+        .route(
+            "/api/spaces/{space}/sites/{site}/validate",
+            post("validate_site", |r| {
+                let mut segments = r.path.split('/');
+                let space = segments.nth(3).unwrap();
+                let site = segments.nth(1).unwrap();
+                Ok(Command::ValidateSite(
+                    space.to_owned(),
+                    site.to_owned(),
+                    r.json()?,
+                ))
+            }),
         )
         .route(
             "/api/admin/spaces",
@@ -270,6 +286,8 @@ impl App {
         };
         match result {
             Ok(api::Response::Ok(value)) => Json(value).into_response(),
+            Ok(api::Response::Sites(list)) => Json(list).into_response(),
+            Ok(api::Response::Validation(result)) => Json(result).into_response(),
             Ok(api::Response::Done) => StatusCode::NO_CONTENT.into_response(),
             Ok(api::Response::Created(value)) => (StatusCode::CREATED, Json(value)).into_response(),
             Ok(api::Response::Session {

@@ -1,4 +1,5 @@
 import * as hub from './api.js';
+import { SitePanel, type SiteMemory } from './sitePanel.js';
 import {
   IncompleteAccount,
   isActive,
@@ -24,6 +25,7 @@ export type Dashboard = Workspace & {
   busy: boolean;
   notice: Notice | null;
   secret: Disclosure | null;
+  sites: SitePanel | null;
 };
 
 type View =
@@ -201,6 +203,13 @@ export class Client {
   private staleSession = false;
   private syncInvalidated = false;
   private selection: Selection = { kind: 'space' };
+  private readonly siteMemory: SiteMemory = { draft: null };
+  private siteRecovery:
+    | { kind: 'ready' }
+    | {
+        kind: 'retryPending' | 'stopped';
+        session: { storeId: string; runId: string; actorId: string; csrfToken: string };
+      } = { kind: 'ready' };
   // Only the evidence needed to reconcile a lost reply or carry a confirmed
   // result across a refresh. Never retain a form, secret or replay instruction.
   private pending: Pending | null = null;
@@ -319,11 +328,29 @@ export class Client {
         : null;
   }
 
+  private sameRecoverySession(session: hub.Session) {
+    if (this.siteRecovery.kind === 'ready' || this.connection === null) {
+      return false;
+    }
+    const bound = this.siteRecovery.session;
+    return (
+      bound.storeId === session.storeId &&
+      bound.runId === this.connection.status.runId &&
+      bound.actorId === session.actorId &&
+      bound.csrfToken === session.csrfToken
+    );
+  }
+
+  private resetSiteRecovery() {
+    this.siteRecovery = { kind: 'ready' };
+  }
+
   private problem(message: string, retry = true) {
     window.clearTimeout(this.expiry);
     this.checkingExpiry = false;
     if (!retry) {
       this.resetContext();
+      this.resetSiteRecovery();
       this.syncInvalidated = false;
       this.contextNotice = null;
     } else if (this.pending) {
@@ -461,6 +488,7 @@ export class Client {
       window.clearTimeout(this.hideSecret);
       this.active.abort();
       this.resetContext();
+      this.resetSiteRecovery();
       this.syncInvalidated = false;
       this.contextNotice = null;
       this.blockedBy = null;
@@ -523,6 +551,7 @@ export class Client {
     const changedHub = previous.storeId !== status.storeId;
     const restarted = !changedHub && previous.runId !== status.runId;
     if (changedHub || restarted) {
+      this.resetSiteRecovery();
       this.connection.status = status;
       this.connection.publish(status);
     }
@@ -588,6 +617,7 @@ export class Client {
   }
 
   private resetContext(keepOwner = false) {
+    this.siteMemory.draft = null;
     window.clearTimeout(this.expiry);
     this.checkingExpiry = false;
     this.session = null;
@@ -599,6 +629,11 @@ export class Client {
     this.invitation = null;
     this.pending = null;
     this.selection = { kind: 'space' };
+  }
+
+  retry() {
+    this.resetSiteRecovery();
+    this.refresh();
   }
 
   refresh() {
@@ -699,6 +734,12 @@ export class Client {
             );
     }
     const replaced = !sameSession(session, this.session);
+    // A confirmed sign-out or a confirmed different session ends the Sites
+    // retry budget even if this.session was cleared earlier. The same session
+    // after an unconfirmed invalidation keeps its budget intact.
+    if (!session || !this.sameRecoverySession(session)) {
+      this.resetSiteRecovery();
+    }
     if (replaced) {
       this.checkingExpiry = false;
       if (session) {
@@ -711,6 +752,7 @@ export class Client {
       }
     }
     if (!session || replaced) {
+      this.siteMemory.draft = null;
       this.selection = { kind: 'space' };
     }
     this.session = session;
@@ -840,6 +882,7 @@ export class Client {
     if (action.kind === 'logout' && !expected) {
       return;
     }
+    this.siteMemory.draft = null;
     const beforeStore = connection.status.storeId;
     const beforeGeneration = this.generation;
     const verifiedSession = this.view.kind === 'dashboard';
@@ -1018,6 +1061,7 @@ export class Client {
             return;
           }
           if (state === 'same') {
+            this.resetSiteRecovery();
             this.session = issued;
             this.sessionGeneration = this.generation;
             this.loginRunId = runId;
@@ -1034,6 +1078,9 @@ export class Client {
             this.pending = { kind: 'uncertain', what: 'password' };
             await hub.changePassword(expected, action.currentPassword, action.newPassword);
             notice = passwordChanged;
+          }
+          if (this.sameRecoverySession(expected)) {
+            this.resetSiteRecovery();
           }
           const state = storageFailed ? 'storage' : contextState();
           if (state === 'storage') {
@@ -1111,6 +1158,9 @@ export class Client {
             ) {
               this.session = null;
               this.sessionGeneration = null;
+              if (expected && this.sameRecoverySession(expected)) {
+                this.resetSiteRecovery();
+              }
             }
             if (
               error.code === 'session_active' ||
@@ -1346,6 +1396,9 @@ export class Client {
                   selection.kind === 'manage'))
             ? writeUncertain
             : null;
+    if (!sameSelection(this.selection, selection)) {
+      this.siteMemory.draft = null;
+    }
     this.selection = selection;
     if (!keepRemoval) {
       this.pending = carry ? { kind: 'settled', notice: carry, scope: 'list' } : null;
@@ -1365,7 +1418,7 @@ export class Client {
         : { kind: 'loading' };
     const signal = this.begin(
       view.kind === 'dashboard' && sameSession(view.session, session)
-        ? { ...view, pane, busy: true, notice: null, secret: null }
+        ? { ...view, pane, busy: true, notice: null, secret: null, sites: null }
         : { kind: 'waiting' },
     );
     load(hub.account(session, signal), selection)
@@ -1478,6 +1531,95 @@ export class Client {
     }
   }
 
+  private sitePanel(signal: AbortSignal, session: hub.LiveSession, pane: Pane) {
+    if (pane.kind !== 'space' || !this.connection || !this.generation) {
+      this.siteMemory.draft = null;
+      return null;
+    }
+    const { id: spaceId, membershipId } = pane.space;
+    const scope = { ...this.connection.status, generation: this.generation, spaceId, membershipId };
+    let startFailed = false;
+    if (this.siteRecovery.kind === 'stopped') {
+      startFailed = true;
+    } else if (this.siteRecovery.kind === 'retryPending') {
+      // Spend the single automatic retry once when constructing the panel so
+      // SitePanel.open() stays idempotent across React StrictMode/effect replays.
+      this.siteRecovery = { kind: 'stopped', session: this.siteRecovery.session };
+    }
+    return new SitePanel(
+      {
+        scope,
+        session,
+        signal,
+        startFailed,
+        current: (stale) => {
+          if (!this.current(signal, stale && this.ownsMarker()) || document.hidden) {
+            return false;
+          }
+          if (session.remaining() <= 0) {
+            this.refresh();
+            return false;
+          }
+          return true;
+        },
+        recovered: () => {
+          this.resetSiteRecovery();
+        },
+        recheck: (error) => {
+          // This budget belongs to the window and confirmed session. Session,
+          // token and space reads can succeed even when Sites always returns 401.
+          if (this.siteRecovery.kind !== 'ready') {
+            this.siteRecovery = { kind: 'stopped', session: this.siteRecovery.session };
+            this.problem(unavailable);
+            return;
+          }
+          this.siteRecovery = {
+            kind: 'retryPending',
+            session: {
+              storeId: scope.storeId,
+              runId: scope.runId,
+              actorId: session.actorId,
+              csrfToken: session.csrfToken,
+            },
+          };
+          if (error) {
+            this.failed(signal, error, unavailable);
+          } else {
+            this.refresh();
+          }
+        },
+        denied: (offerRetry) => {
+          hub
+            .account(session, signal)
+            .read('/spaces', hub.check.spaces)
+            .then(({ items }) => {
+              if (!this.current(signal) || this.view.kind !== 'dashboard') {
+                return;
+              }
+              const current = items.find((item) => item.id === spaceId);
+              if (current?.membershipId === membershipId) {
+                this.show({ ...this.view, spaces: items });
+                offerRetry();
+                return;
+              }
+              return this.display(
+                signal,
+                session,
+                {
+                  spaces: items,
+                  pane: { kind: 'missing', available: !!current },
+                },
+                null,
+                null,
+              );
+            })
+            .catch((error: unknown) => this.failed(signal, error, unavailable));
+        },
+      },
+      this.siteMemory,
+    );
+  }
+
   private async display(
     signal: AbortSignal,
     session: hub.LiveSession,
@@ -1526,6 +1668,7 @@ export class Client {
     this.show({
       kind: 'dashboard',
       ...page,
+      sites: this.sitePanel(signal, session, pane),
       session,
       notice: this.finishNotice(notice, active),
       secret,
@@ -1538,7 +1681,7 @@ export class Client {
     if (view.kind !== 'dashboard' || view.busy || !this.current(this.active.signal)) {
       return;
     }
-    const signal = this.begin({ ...view, busy: true, notice: null, secret: null });
+    const signal = this.begin({ ...view, busy: true, notice: null, secret: null, sites: null });
     const tokenSpaceId =
       action.kind === 'remove' && action.resource === 'tokens'
         ? view.pane.kind === 'space'

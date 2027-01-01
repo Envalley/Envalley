@@ -1,0 +1,220 @@
+{
+  "list": {
+    "spaceId": "11111111111111111111111111111111",
+    "membershipId": "22222222222222222222222222222222",
+    "runId": "33333333333333333333333333333333",
+    "release": {
+      "releaseId": "sha256:03abbe6e81de161740520d9f9be6761ee2987a8705085c4642a20beb0f91531b",
+      "name": "Linux workspace",
+      "image": "docker.io/library/debian@sha256:89752e4ca018819124905ecbc6990f385c0e2aab3b7cf7ccb104d7ad3fc5ab5b",
+      "recipe": "linux-workspace-1",
+      "os": "linux",
+      "architecture": "amd64",
+      "parameters": {
+        "cpu": {
+          "allowed": [
+            1,
+            2,
+            4
+          ],
+          "default": 1,
+          "unit": "logicalCpu"
+        },
+        "memoryMiB": {
+          "allowed": [
+            512,
+            1024,
+            2048,
+            4096
+          ],
+          "default": 1024,
+          "unit": "MiB"
+        }
+      },
+      "requirements": {
+        "cpuPeriod": true,
+        "cpuQuota": true,
+        "memoryLimit": true,
+        "guestRouteProvided": true,
+        "privileged": false,
+        "gpu": false
+      },
+      "storage": {
+        "type": "newNamedVolume",
+        "mount": "/home/dev",
+        "preservedOnRebuild": []
+      },
+      "network": "default",
+      "access": {
+        "user": "dev",
+        "fileRoots": [
+          "/home/dev"
+        ],
+        "requires": [
+          "guestRoute",
+          "preparedGuest",
+          "verifiedRun",
+          "trustedHostKey",
+          "readyService"
+        ],
+        "sshRequires": [
+          "memberKey"
+        ]
+      },
+      "lifecycle": {
+        "available": [
+          "validate"
+        ],
+        "unavailable": {
+          "create": "notImplemented",
+          "start": "notImplemented",
+          "stop": "notImplemented",
+          "restart": "notImplemented",
+          "rebuild": "notImplemented",
+          "delete": "notImplemented",
+          "webTerminal": "requiresGuest",
+          "ssh": "requiresGuest",
+          "files": "requiresGuest"
+        }
+      }
+    },
+    "preset": {
+      "id": "development",
+      "values": {
+        "cpu": 2,
+        "memoryMiB": 2048
+      }
+    },
+    "items": [
+      {
+        "id": "44444444444444444444444444444444",
+        "name": "Builder",
+        "sequence": 2,
+        "state": "online",
+        "lastAttemptAt": "2026-03-01T04:05:22Z",
+        "snapshot": {
+          "sequence": 2,
+          "receivedAt": "2026-03-01T04:05:21Z",
+          "ageMs": 3000,
+          "capabilities": {
+            "os": "linux",
+            "architecture": "amd64",
+            "cpuPeriod": true,
+            "cpuQuota": true,
+            "memoryLimit": true,
+            "guestRouteProvided": true
+          },
+          "readings": {
+            "cpuTotal": {
+              "source": "dockerInfo",
+              "scope": "engine",
+              "unit": "logicalCpu",
+              "value": 2,
+              "measuredAt": null,
+              "receivedAt": "2026-03-01T04:05:21Z",
+              "ageMs": 3000,
+              "intervalMs": null
+            },
+            "memoryTotal": {
+              "source": "dockerInfo",
+              "scope": "engine",
+              "unit": "byte",
+              "value": 2147483648,
+              "measuredAt": null,
+              "receivedAt": "2026-03-01T04:05:21Z",
+              "ageMs": 3000,
+              "intervalMs": null
+            },
+            "cpuAvailable": {
+              "source": "unavailable",
+              "scope": "host",
+              "unit": "logicalCpu",
+              "value": null,
+              "measuredAt": null,
+              "receivedAt": null,
+              "ageMs": null,
+              "intervalMs": null
+            },
+            "memoryAvailable": {
+              "source": "unavailable",
+              "scope": "host",
+              "unit": "byte",
+              "value": null,
+              "measuredAt": null,
+              "receivedAt": null,
+              "ageMs": null,
+              "intervalMs": null
+            },
+            "cpuLoad": {
+              "source": "unavailable",
+              "scope": "host",
+              "unit": "percent",
+              "value": null,
+              "measuredAt": null,
+              "receivedAt": null,
+              "ageMs": null,
+              "intervalMs": null
+            },
+            "diskAvailable": {
+              "source": "unavailable",
+              "scope": "storage",
+              "unit": "byte",
+              "value": null,
+              "measuredAt": null,
+              "receivedAt": null,
+              "ageMs": null,
+              "intervalMs": null
+            },
+            "gpuPresent": {
+              "source": "unavailable",
+              "scope": "host",
+              "unit": "boolean",
+              "value": null,
+              "measuredAt": null,
+              "receivedAt": null,
+              "ageMs": null,
+              "intervalMs": null
+            },
+            "gpuAssignable": {
+              "source": "unavailable",
+              "scope": "engine",
+              "unit": "device",
+              "value": null,
+              "measuredAt": null,
+              "receivedAt": null,
+              "ageMs": null,
+              "intervalMs": null
+            },
+            "containerCpu": {
+              "source": "dockerStats",
+              "scope": "container",
+              "unit": "percentOfOneCpu",
+              "value": 50.0,
+              "measuredAt": "2026-03-01T04:05:21Z",
+              "receivedAt": "2026-03-01T04:05:22Z",
+              "ageMs": 2000,
+              "intervalMs": 15000.0
+            }
+          }
+        },
+        "blockers": []
+      }
+    ]
+  },
+  "validation": {
+    "spaceId": "11111111111111111111111111111111",
+    "membershipId": "22222222222222222222222222222222",
+    "runId": "33333333333333333333333333333333",
+    "siteId": "44444444444444444444444444444444",
+    "releaseId": "sha256:03abbe6e81de161740520d9f9be6761ee2987a8705085c4642a20beb0f91531b",
+    "presetId": "development",
+    "effective": {
+      "cpu": 1,
+      "memoryMiB": 2048
+    },
+    "sequence": 2,
+    "checkedAt": "2026-03-01T04:05:24Z",
+    "compatible": true,
+    "blockers": []
+  }
+}

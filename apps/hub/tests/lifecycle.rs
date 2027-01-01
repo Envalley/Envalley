@@ -1,3 +1,5 @@
+#[path = "lifecycle/sites.rs"]
+mod sites;
 mod support;
 
 use std::{

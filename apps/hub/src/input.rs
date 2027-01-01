@@ -19,6 +19,16 @@ const LIMIT: usize = 4096;
 const RESET: &str = "Reset revokes this user's personal tokens and SSH registrations, and cancels \
                      unused invitations they issued. Independent automations keep working.\n";
 
+pub fn site() -> Result<Vec<u8>> {
+    ensure!(
+        !io::stdin().is_terminal(),
+        "Supply one JSON object over private standard input"
+    );
+    let mut bytes = Vec::new();
+    io::stdin().take(16 * 1024 + 1).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
 pub async fn init() -> Result<(String, String)> {
     read_credentials(true).await
 }

@@ -17,6 +17,7 @@ use super::{
 };
 use crate::{
     Status,
+    sites::Collector,
     store::{DirectoryLock, Store},
 };
 
@@ -75,6 +76,7 @@ pub struct Hub {
     pub(crate) origin: String,
     status: Status,
     handle: Option<JoinHandle<anyhow::Result<()>>>,
+    collector: Collector,
     directory: DirectoryLock,
     channels: Arc<Registry>,
 }
@@ -93,15 +95,18 @@ impl Hub {
                     || (url.scheme() == "http" && url.host_str() == Some("localhost"))),
             "Use a canonical HTTPS origin or http://localhost with an optional port"
         );
+        let (life, stopped) = watch::channel(());
+        let monitoring = Collector::start(&store, clock.clone(), stopped.clone())?;
         let Store {
             db,
             owner: directory,
             status,
             history_id,
         } = store;
+        // Also join before unlock if spawning the access worker fails.
+        let (sites, collector) = monitoring;
         let queue = Arc::new(Mutex::new(Queue::default()));
         let requests = queue.clone();
-        let (life, stopped) = watch::channel(());
         let channels = Arc::new(Registry::default());
         let registry = channels.clone();
         let public = origin.to_owned();
@@ -109,7 +114,7 @@ impl Hub {
         let handle = thread::Builder::new()
             .name("access".into())
             .spawn(move || {
-                let owner = Owner::new(db, store_id, history_id, public, clock, registry);
+                let owner = Owner::new(db, store_id, history_id, public, clock, registry, sites);
                 run(requests, owner, life)
             })?;
         let access = Access {
@@ -126,6 +131,7 @@ impl Hub {
             status,
             handle: Some(handle),
             directory,
+            collector,
             channels,
         })
     }
@@ -134,11 +140,17 @@ impl Hub {
         &self.status
     }
 
+    #[cfg(test)]
+    pub(super) fn freeze_sites(&mut self) {
+        self.collector.join().unwrap();
+    }
+
     pub(crate) fn stop(&self) {
         // Never wait on an in-flight database operation to stop forwarding.
         let mut queue = self.access.queue.lock().unwrap();
         queue.stopping = true;
         self.channels.stop();
+        self.collector.stop();
         drop(queue);
         self.access.worker.unpark();
     }
@@ -158,12 +170,13 @@ impl Hub {
     }
 
     fn join(&mut self) -> anyhow::Result<()> {
+        let stopped = self.collector.join();
         if let Some(handle) = self.handle.take() {
             handle
                 .join()
                 .map_err(|_| anyhow::anyhow!("Access worker failed"))??;
         }
-        Ok(())
+        stopped
     }
 }
 

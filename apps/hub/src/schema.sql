@@ -28,6 +28,15 @@ CREATE TABLE spaces (
 ) STRICT;
 CREATE UNIQUE INDEX team_names ON spaces(name) WHERE kind = 'shared';
 
+CREATE TABLE sites (
+    id TEXT PRIMARY KEY CHECK(length(id) = 32 AND octet_length(id) = 32 AND id NOT GLOB '*[^0-9a-f]*'),
+    space_id TEXT NOT NULL REFERENCES spaces(id),
+    name TEXT NOT NULL CHECK(length(name) BETWEEN 1 AND 80),
+    profile TEXT NOT NULL UNIQUE CHECK(length(profile) BETWEEN 1 AND 48 AND octet_length(profile) = length(profile) AND profile GLOB '[a-z]*' AND profile NOT GLOB '*[^a-z0-9-]*'),
+    engine_fingerprint BLOB NOT NULL UNIQUE CHECK(length(engine_fingerprint) = 32)
+) STRICT;
+CREATE INDEX space_sites ON sites(space_id, id);
+
 CREATE TABLE memberships (
     id TEXT PRIMARY KEY CHECK(length(id) = 32 AND octet_length(id) = 32 AND id NOT GLOB '*[^0-9a-f]*'),
     space_id TEXT NOT NULL REFERENCES spaces(id),

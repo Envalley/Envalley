@@ -62,6 +62,62 @@ impl Drop for DirectoryLock {
     }
 }
 
+pub(crate) struct ProfileDir(File);
+
+impl DirectoryLock {
+    pub(crate) fn profile(&self, name: &str) -> Option<ProfileDir> {
+        if !crate::sites::valid_profile(name) {
+            return None;
+        }
+        fn open_dir(dir: &File, component: &str) -> Option<File> {
+            let opened = File::from(
+                openat2(
+                    dir,
+                    component,
+                    OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                    Mode::empty(),
+                    ResolveFlags::NO_XDEV | ResolveFlags::NO_SYMLINKS,
+                )
+                .ok()?,
+            );
+            let meta = opened.metadata().ok()?;
+            if meta.uid() != geteuid().as_raw() || meta.mode() & 0o7777 != 0o700 {
+                return None;
+            }
+            Some(opened)
+        }
+        let connections = open_dir(self, "connections")?;
+        open_dir(&connections, name).map(ProfileDir)
+    }
+}
+
+impl ProfileDir {
+    pub(crate) fn read(&self, name: &'static str, limit: u64) -> Option<Vec<u8>> {
+        let file = File::from(
+            openat2(
+                &self.0,
+                name,
+                OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOCTTY,
+                Mode::empty(),
+                ResolveFlags::NO_XDEV | ResolveFlags::NO_SYMLINKS | ResolveFlags::BENEATH,
+            )
+            .ok()?,
+        );
+        let meta = file.metadata().ok()?;
+        if !meta.is_file()
+            || meta.nlink() != 1
+            || meta.uid() != geteuid().as_raw()
+            || meta.mode() & 0o7777 != 0o600
+            || meta.len() > limit
+        {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        file.take(limit + 1).read_to_end(&mut bytes).ok()?;
+        (bytes.len() as u64 <= limit).then_some(bytes)
+    }
+}
+
 pub(super) struct Installation {
     pub owner: DirectoryLock,
     pub database: PathBuf,
@@ -290,9 +346,7 @@ fn read_record(owner: &File) -> Result<Record> {
         "Expected a JSON object in installation.json"
     );
     // Parse errors may contain arbitrary text from an invalid local record.
-    let record: Record = serde_json::from_slice(&bytes)
-        .ok()
-        .context("Invalid installation.json")?;
+    let record: Record = crate::json_object(&bytes).context("Invalid installation.json")?;
     ensure!(
         security::valid_id(&record.store_id) && security::valid_id(&record.history_id),
         "Invalid installation identifiers"

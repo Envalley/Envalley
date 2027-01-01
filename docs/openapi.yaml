@@ -8,15 +8,17 @@ info:
   description: |
     Use the Hub's configured Web origin for API calls. Except for public status,
     Host must match its authority. If present, Origin must match exactly.
-    Writes require Origin and X-Envalley-Request, each exactly once. The Hub
+    Every POST, PUT and DELETE requires Origin and X-Envalley-Request, each exactly once. The Hub
     offers no cross-origin access. Use HTTPS for network access.
 
     Sign in to obtain a session cookie and a CSRF token. Send both on every
     private request, including reads, except that GET and HEAD /session need
     only the cookie. On stale_session, discard the old view and fetch the
     current session before taking a new action. Alternatively, a personal
-    or automation bearer token allows only GET and HEAD on /me, /spaces
-    and /spaces/{spaceId}. Send it alone in Authorization. Combining it with
+    or automation bearer token allows GET and HEAD on /me, /spaces,
+    /spaces/{spaceId} and /spaces/{spaceId}/sites plus POST on
+    /spaces/{spaceId}/sites/{siteId}/validate. Send it alone in
+    Authorization. Combining it with
     this installation's session cookie gives 400 ambiguous_credentials.
 
     POST and PUT require a JSON object. Send GET, HEAD and DELETE without a
@@ -44,6 +46,8 @@ tags:
     description: Local sign-in, session lifetime and invited registration.
   - name: Spaces
     description: Identity and spaces accessible with the presented credential.
+  - name: Sites
+    description: Compare observed Docker capabilities and check an explicit selection.
   - name: Account
     description: A signed-in person's own password, personal tokens and SSH keys.
   - name: Administration
@@ -333,6 +337,97 @@ paths:
         '404': { $ref: '#/components/responses/HeadError' }
         '413': { $ref: '#/components/responses/HeadError' }
         '503': { $ref: '#/components/responses/HeadError' }
+  /spaces/{spaceId}/sites:
+    parameters:
+      - { $ref: '#/components/parameters/SpaceId' }
+    get:
+      operationId: listSites
+      tags: [Sites]
+      summary: Compare sites in a space using the release defaults
+      description: |
+        Returns the current run's last observations in site ID order. An empty
+        list is valid. Only a Web session receives membershipId. Fetching the
+        list does not initiate a connection to Docker.
+      security:
+        - Session: []
+          CSRF: []
+        - Bearer: []
+      responses:
+        '200':
+          description: The release, preset and visible sites.
+          headers:
+            Cache-Control: { $ref: '#/components/headers/NoStore' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SiteList' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/BearerRequired' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '413': { $ref: '#/components/responses/TooLarge' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+    head:
+      operationId: headSites
+      tags: [Sites]
+      summary: Check access to a site's space
+      security:
+        - Session: []
+          CSRF: []
+        - Bearer: []
+      responses:
+        '200': { $ref: '#/components/responses/Head' }
+        '400': { $ref: '#/components/responses/HeadError' }
+        '401': { $ref: '#/components/responses/HeadBearerRequired' }
+        '403': { $ref: '#/components/responses/HeadError' }
+        '404': { $ref: '#/components/responses/HeadError' }
+        '413': { $ref: '#/components/responses/HeadError' }
+        '503': { $ref: '#/components/responses/HeadError' }
+  /spaces/{spaceId}/sites/{siteId}/validate:
+    post:
+      operationId: validateSite
+      tags: [Sites]
+      summary: Check a selection without reserving or creating resources
+      description: |
+        The Hub consults one observation under the caller's current grant.
+        Supply membershipId with the session cookie and CSRF token. Omit
+        membershipId for bearer authorization. Both forms require Origin
+        and X-Envalley-Request. A former membership or mismatched parent and
+        site gives 404. On release_changed fetch the list and choose again.
+        Compare sequence numbers only for the same run and site. A positive
+        result describes the instant of the decision and confers no authority.
+      security:
+        - Session: []
+          CSRF: []
+        - Bearer: []
+      parameters:
+        - { $ref: '#/components/parameters/SpaceId' }
+        - name: siteId
+          in: path
+          required: true
+          schema: { $ref: '#/components/schemas/Id' }
+        - { $ref: '#/components/parameters/Origin' }
+        - { $ref: '#/components/parameters/WebRequest' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/Selection' }
+      responses:
+        '200':
+          description: Effective settings and compatibility, including a negative result.
+          headers:
+            Cache-Control: { $ref: '#/components/headers/NoStore' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SelectionResult' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/BearerRequired' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '413': { $ref: '#/components/responses/TooLarge' }
+        '415': { $ref: '#/components/responses/NotJson' }
+        '503': { $ref: '#/components/responses/Unavailable' }
   /me/password:
     put:
       tags: [Account]
@@ -1032,6 +1127,7 @@ components:
         A duplicate name gives conflict and an active session on a guest write
         gives session_active. Access changes can give stale_access,
         already_member, account_exists, login_reserved or key_unavailable.
+        A selection for a different release gives release_changed.
         Refresh before acting again.
       headers:
         Cache-Control: { $ref: '#/components/headers/NoStore' }
@@ -1133,6 +1229,7 @@ components:
             - conflict
             - session_active
             - stale_access
+            - release_changed
             - already_member
             - account_exists
             - login_reserved
@@ -1397,3 +1494,293 @@ components:
         spaceId: { $ref: '#/components/schemas/Id' }
         createdAt: { $ref: '#/components/schemas/Timestamp' }
         token: { $ref: '#/components/schemas/Secret' }
+    SiteList:
+      type: object
+      additionalProperties: false
+      required: [spaceId, runId, release, preset, items]
+      properties:
+        spaceId: { $ref: '#/components/schemas/Id' }
+        membershipId:
+          description: Present exactly for browser sessions.
+          $ref: '#/components/schemas/Id'
+        runId: { $ref: '#/components/schemas/Id' }
+        release: { $ref: '#/components/schemas/LinuxRelease' }
+        preset:
+          type: object
+          const: { id: development, values: { cpu: 2, memoryMiB: 2048 } }
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/Site' }
+    ReleaseId:
+      type: string
+      pattern: '^sha256:[0-9a-f]{64}$'
+      minLength: 71
+      maxLength: 71
+      description: Digest of the embedded description, including the preset.
+    LinuxRelease:
+      type: object
+      description: |
+        The image is pinned by manifest digest. Limits are requested upper
+        bounds. One MiB is 1048576 bytes. No step prepares or contacts a guest.
+      additionalProperties: false
+      required: [releaseId, name, image, recipe, os, architecture, parameters, requirements, storage, network, access, lifecycle]
+      properties:
+        releaseId: { $ref: '#/components/schemas/ReleaseId' }
+        name: { const: Linux workspace }
+        image: { const: 'docker.io/library/debian@sha256:89752e4ca018819124905ecbc6990f385c0e2aab3b7cf7ccb104d7ad3fc5ab5b' }
+        recipe: { const: linux-workspace-1 }
+        os: { const: linux }
+        architecture: { const: amd64 }
+        parameters:
+          const:
+            cpu: { allowed: [1, 2, 4], default: 1, unit: logicalCpu }
+            memoryMiB: { allowed: [512, 1024, 2048, 4096], default: 1024, unit: MiB }
+        requirements:
+          const: { cpuPeriod: true, cpuQuota: true, memoryLimit: true, guestRouteProvided: true, privileged: false, gpu: false }
+        storage:
+          const: { type: newNamedVolume, mount: /home/dev, preservedOnRebuild: [] }
+        network: { const: default }
+        access:
+          const:
+            user: dev
+            fileRoots: [/home/dev]
+            requires: [guestRoute, preparedGuest, verifiedRun, trustedHostKey, readyService]
+            sshRequires: [memberKey]
+        lifecycle:
+          const:
+            available: [validate]
+            unavailable:
+              create: notImplemented
+              start: notImplemented
+              stop: notImplemented
+              restart: notImplemented
+              rebuild: notImplemented
+              delete: notImplemented
+              webTerminal: requiresGuest
+              ssh: requiresGuest
+              files: requiresGuest
+    Sequence:
+      type: integer
+      minimum: 0
+      maximum: 9007199254740991
+      description: Last completed attempt in this run for this site, or zero while pending.
+    Site:
+      type: object
+      additionalProperties: false
+      required: [id, name, sequence, state, lastAttemptAt, snapshot, blockers]
+      properties:
+        id: { $ref: '#/components/schemas/Id' }
+        name: { $ref: '#/components/schemas/Name' }
+        sequence: { $ref: '#/components/schemas/Sequence' }
+        state:
+          enum: [pending, online, offline, unverified, stale]
+          description: |
+            Pending until the first result. An info failure immediately marks
+            the site offline or unverified. Online expires at 45000 ms without
+            confirmation. A known failure takes precedence over expiry.
+            Only online observations can support a positive check.
+        lastAttemptAt:
+          oneOf:
+            - { type: 'null' }
+            - { $ref: '#/components/schemas/Timestamp' }
+        snapshot:
+          description: Last verified observation, stale outside online. Null before the first success of this run.
+          oneOf:
+            - { type: 'null' }
+            - { $ref: '#/components/schemas/SiteSnapshot' }
+        blockers:
+          description: Reasons for the release defaults, before applying a preset or edits.
+          $ref: '#/components/schemas/Blockers'
+    SiteSnapshot:
+      type: object
+      additionalProperties: false
+      required: [sequence, receivedAt, ageMs, capabilities, readings]
+      properties:
+        sequence:
+          $ref: '#/components/schemas/Sequence'
+          minimum: 1
+        receivedAt: { $ref: '#/components/schemas/Timestamp' }
+        ageMs:
+          type: integer
+          minimum: 0
+          maximum: 9007199254740991
+          description: Elapsed milliseconds since the Hub received info, including suspend time.
+        capabilities:
+          type: object
+          additionalProperties: false
+          required: [os, architecture, cpuPeriod, cpuQuota, memoryLimit, guestRouteProvided]
+          description: |
+            Normalized Docker info fields and the operator's declaration of a
+            guest route. These cannot confirm actual enforcement or guest access.
+          properties:
+            os: { enum: [linux, windows, other, null] }
+            architecture: { enum: [amd64, arm64, other, null] }
+            cpuPeriod: { type: [boolean, 'null'] }
+            cpuQuota: { type: [boolean, 'null'] }
+            memoryLimit: { type: [boolean, 'null'] }
+            guestRouteProvided: { type: boolean }
+        readings: { $ref: '#/components/schemas/Readings' }
+    Reading:
+      type: object
+      additionalProperties: false
+      required: [source, scope, unit, value, measuredAt, receivedAt, ageMs, intervalMs]
+      description: |
+        Missing observations have unavailable source, null value and null times.
+        Age is elapsed time at the Hub since receipt. Only the container sample
+        has a source timestamp and interval. 100 percent represents one CPU.
+      properties:
+        source: { enum: [dockerInfo, dockerStats, unavailable] }
+        scope: { enum: [host, engine, storage, container] }
+        unit: { enum: [logicalCpu, byte, percent, percentOfOneCpu, boolean, device] }
+        value: { type: [number, boolean, 'null'], minimum: 0, maximum: 9007199254740991 }
+        measuredAt:
+          oneOf:
+            - { type: 'null' }
+            - { $ref: '#/components/schemas/Timestamp' }
+        receivedAt:
+          oneOf:
+            - { type: 'null' }
+            - { $ref: '#/components/schemas/Timestamp' }
+        ageMs: { type: [integer, 'null'], minimum: 0, maximum: 9007199254740991 }
+        intervalMs: { type: [number, 'null'], minimum: 1, exclusiveMaximum: 45000 }
+      oneOf:
+        - properties:
+            source: { const: unavailable }
+            value: { type: 'null' }
+            measuredAt: { type: 'null' }
+            receivedAt: { type: 'null' }
+            ageMs: { type: 'null' }
+            intervalMs: { type: 'null' }
+        - properties:
+            source: { const: dockerInfo }
+            value: { type: integer, minimum: 1 }
+            measuredAt: { type: 'null' }
+            receivedAt: { type: string }
+            ageMs: { type: integer }
+            intervalMs: { type: 'null' }
+        - properties:
+            source: { const: dockerStats }
+            value: { type: number }
+            measuredAt: { type: string }
+            receivedAt: { type: string }
+            ageMs: { type: integer }
+            intervalMs: { type: number }
+    Readings:
+      type: object
+      additionalProperties: false
+      description: |
+        Engine totals describe visible capacity. Host availability and load,
+        storage free space, GPU presence and assignable GPU count are unknown.
+        Only the explicitly authorized container can supply containerCpu.
+      required: [cpuTotal, memoryTotal, cpuAvailable, memoryAvailable, cpuLoad, diskAvailable, gpuPresent, gpuAssignable, containerCpu]
+      properties:
+        cpuTotal:
+          $ref: '#/components/schemas/Reading'
+          properties:
+            scope: { const: engine }
+            unit: { const: logicalCpu }
+            source: { enum: [unavailable, dockerInfo] }
+        memoryTotal:
+          $ref: '#/components/schemas/Reading'
+          properties:
+            scope: { const: engine }
+            unit: { const: byte }
+            source: { enum: [unavailable, dockerInfo] }
+        cpuAvailable:
+          $ref: '#/components/schemas/Reading'
+          properties:
+            scope: { const: host }
+            unit: { const: logicalCpu }
+            source: { const: unavailable }
+        memoryAvailable:
+          $ref: '#/components/schemas/Reading'
+          properties:
+            scope: { const: host }
+            unit: { const: byte }
+            source: { const: unavailable }
+        cpuLoad:
+          $ref: '#/components/schemas/Reading'
+          properties:
+            scope: { const: host }
+            unit: { const: percent }
+            source: { const: unavailable }
+        diskAvailable:
+          $ref: '#/components/schemas/Reading'
+          properties:
+            scope: { const: storage }
+            unit: { const: byte }
+            source: { const: unavailable }
+        gpuPresent:
+          $ref: '#/components/schemas/Reading'
+          properties:
+            scope: { const: host }
+            unit: { const: boolean }
+            source: { const: unavailable }
+        gpuAssignable:
+          $ref: '#/components/schemas/Reading'
+          properties:
+            scope: { const: engine }
+            unit: { const: device }
+            source: { const: unavailable }
+        containerCpu:
+          $ref: '#/components/schemas/Reading'
+          properties:
+            scope: { const: container }
+            unit: { const: percentOfOneCpu }
+            source: { enum: [unavailable, dockerStats] }
+    Blockers:
+      type: array
+      uniqueItems: true
+      description: |
+        A non-online state is the sole blocker. Otherwise the Hub reports all
+        unmet requirements in the order below. Optional readings never block.
+        Total limits include equality. Availability and workload are advisory.
+      items:
+        enum: [pending, offline, unverified, stale, requirementsUnknown, platformUnsupported, cpuLimitUnsupported, memoryLimitUnsupported, cpuExceedsTotal, memoryExceedsTotal, guestRouteMissing]
+    Settings:
+      type: object
+      additionalProperties: false
+      description: Use integer JSON literals without decimal points or exponents.
+      properties:
+        cpu: { type: integer, enum: [1, 2, 4] }
+        memoryMiB: { type: integer, enum: [512, 1024, 2048, 4096] }
+    Selection:
+      type: object
+      additionalProperties: false
+      required: [releaseId, presetId, parameters]
+      properties:
+        releaseId: { $ref: '#/components/schemas/ReleaseId' }
+        presetId: { enum: [null, development] }
+        parameters:
+          description: Start with defaults, apply the optional preset, then override either or both values.
+          $ref: '#/components/schemas/Settings'
+        membershipId:
+          description: Required for Web sessions and forbidden with bearer authorization.
+          $ref: '#/components/schemas/Id'
+    SelectionResult:
+      type: object
+      additionalProperties: false
+      required: [spaceId, siteId, runId, releaseId, presetId, effective, sequence, checkedAt, compatible, blockers]
+      properties:
+        spaceId: { $ref: '#/components/schemas/Id' }
+        siteId: { $ref: '#/components/schemas/Id' }
+        membershipId:
+          description: Present exactly for browser sessions.
+          $ref: '#/components/schemas/Id'
+        runId: { $ref: '#/components/schemas/Id' }
+        releaseId: { $ref: '#/components/schemas/ReleaseId' }
+        presetId: { enum: [null, development] }
+        effective:
+          $ref: '#/components/schemas/Settings'
+          required: [cpu, memoryMiB]
+        sequence: { $ref: '#/components/schemas/Sequence' }
+        checkedAt: { $ref: '#/components/schemas/Timestamp' }
+        compatible: { type: boolean }
+        blockers: { $ref: '#/components/schemas/Blockers' }
+      oneOf:
+        - properties:
+            compatible: { const: true }
+            blockers: { maxItems: 0 }
+        - properties:
+            compatible: { const: false }
+            blockers: { minItems: 1 }

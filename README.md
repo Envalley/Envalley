@@ -2,8 +2,10 @@
 
 Run one Linux executable to manage personal and shared spaces. It contains
 the Web client, HTTP API and SQLite. You can sign in, invite a teammate and
-grant an automated client access to one space. No external account service,
-mail server, JavaScript runtime or separate database is required.
+grant an automated client access to one space. Members can compare existing
+Docker Engines and check whether a site meets the requirements of a Linux
+workspace. No external account service, mail server, JavaScript runtime or
+separate database is required.
 
 ## Run the Hub
 
@@ -32,6 +34,14 @@ support. The kernel and container policy must allow `openat2` (Linux 5.6+).
    another person. For access from another machine, set up
    [HTTPS before creating the invitation](docs/access.md#network-access).
    A localhost link points to the recipient's own computer.
+4. To compare sites, copy the **Space ID** and stop the Hub. Follow
+   [Register a site](docs/sites.md#register-a-site) to bind an existing
+   Engine over a private Unix socket or mutual TLS. Restart the Hub and
+   select that space. Under **Sites**, choose a target and review the release.
+   Try **Defaults**, **Development**, then edit a limit. **Check selection**
+   verifies the visible values without creating a workspace or reserving
+   capacity. The [same check by API](docs/sites.md#check-a-selection-by-api)
+   accepts a personal or automation token for that space.
 
 Use a current browser with secure cookies, Web Locks and site storage enabled.
 Use plain HTTP only on a trusted local machine with trusted localhost services.
@@ -68,16 +78,17 @@ HTTP connections plus time to finish accepted changes on disk.
   copy. Never use a record supplied with a copy as proof of the installation.
   Matching IDs cannot distinguish an older copy of the same history.
 
-Stop the Hub before either operator command.
+Stop the Hub before inspection, site registration or password reset.
 
 ```sh
 ./envalley-hub inspect ./hub-data
 ```
 
 `inspect` uses the operating-system owner and local record, without signing in.
-It reports installation and history IDs, recorded active grants and the last
-100 access events by ID when readable. Exit 0 means the read-only consistency
-checks passed (write access is still required for `serve` and `reset-password`).
+It reports installation and history IDs, recorded active grants, registered
+sites and the last 100 access events by ID when readable. Exit 0 means the
+read-only consistency checks passed (write access is still required for
+`serve`, `register-site` and `reset-password`).
 Exit 2 means **inspection only**: the database is missing, inconsistent, or
 unreadable for normal use. Exit 1 means the command failed, for example
 because the directory is busy, the local record could not be verified, or
@@ -253,4 +264,5 @@ instructions](#start-and-recovery-problems) and keep the development mount
 name `.local-data`.
 
 See the [verification guide](docs/verification.md) for runtime and rebuild
-checks, and the [DevKit workflow](.devkit/runtime/GUIDE.md) for tooling.
+checks, including [site selection on independent Engines](docs/verification.md#site-selection),
+and the [DevKit workflow](.devkit/runtime/GUIDE.md) for tooling.

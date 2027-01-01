@@ -16,6 +16,7 @@ mod browser;
 mod credentials;
 mod passwords;
 mod recovery;
+mod sites;
 mod spaces;
 mod streams;
 
@@ -214,6 +215,7 @@ impl Client {
                             | "account_exists"
                             | "login_reserved"
                             | "already_member"
+                            | "release_changed"
                             | "key_unavailable"
                     ),
                     413 => code == "payload_too_large",
