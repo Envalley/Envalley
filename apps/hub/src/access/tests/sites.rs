@@ -41,6 +41,12 @@ async fn answer(conn: &mut UnixStream, engine: &str) {
     .unwrap();
 }
 
+async fn complete_info(engine: &UnixListener, name: &str) {
+    let mut socket = info(engine).await;
+    answer(&mut socket, name).await;
+    assert_eq!(socket.read(&mut [0]).await.unwrap(), 0);
+}
+
 async fn register(store: &Installation, space: &str, profile: &str) -> (String, UnixListener) {
     let dir = store.root.path().join("data");
     let socket = store.root.path().join(profile);
@@ -181,11 +187,8 @@ async fn validation_checks_exact_scope_and_current_membership_without_polling() 
     // The test clock controls freshness, not the collector's I/O deadlines.
     timeout(LIMIT, async {
         let mut hanging = info(&second).await;
-        for (engine, name) in [(&first, "first"), (&private, "private")] {
-            let mut socket = info(engine).await;
-            answer(&mut socket, name).await;
-            assert_eq!(socket.read(&mut [0]).await.unwrap(), 0);
-        }
+        complete_info(&first, "first").await;
+        complete_info(&private, "private").await;
         hub.freeze_sites();
         assert_eq!(hanging.read(&mut [0]).await.unwrap(), 0);
     })
@@ -350,8 +353,11 @@ async fn strict_validation_requests_and_audit_outcomes() {
         .query_one("SELECT id FROM spaces", [], |row| row.get(0))
         .unwrap();
     let (site, engine) = register(&store, &space, "engine").await;
-    let hub = store.start();
-    answer(&mut info(&engine).await, "engine").await;
+    let (mut hub, _clock) = store.timed();
+    timeout(LIMIT, complete_info(&engine, "engine"))
+        .await
+        .unwrap();
+    hub.freeze_sites();
     let admin = Client::new(&hub).login("admin", &store.password).await;
     let list = format!("/spaces/{space}/sites");
     let path = format!("{list}/{site}/validate");
