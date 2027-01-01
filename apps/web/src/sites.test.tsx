@@ -1,3 +1,4 @@
+import { StrictMode } from 'react';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { list, validation } from '../../../fixtures/site-selection.json';
@@ -1172,5 +1173,155 @@ it('advances age monotonically after suspend and backwards UTC step without 1ms 
     timers.mockRestore();
     dateSpy.mockRestore();
     perfSpy.mockRestore();
+  }
+});
+
+it('does not trigger a catch-up GET when a late stale POST arrives after a newer online GET', async () => {
+  const response = held();
+  let reads = 0;
+  const api = serve((path) => {
+    if (path === sites && ++reads > 1) {
+      return json(attempt(4));
+    }
+    if (path === validate) {
+      return response.reply;
+    }
+  });
+  await open();
+  await choose();
+  await check();
+  await advance(15_000);
+  await interact(() =>
+    response.finish(json({ ...valid, sequence: 3, compatible: false, blockers: ['stale'] })),
+  );
+  expect(approved()).toBe(false);
+  expect(has('Site information changed')).toBe(true);
+  expect(has('Snapshot 4')).toBe(true);
+  expect(api.reads()).toHaveLength(2);
+});
+
+it('fails closed on non-release_changed 409 from POST /validate without reloading as release change', async () => {
+  const api = serve((path) => (path === validate ? error(409, 'conflict') : undefined));
+  await open();
+  await choose();
+  await check();
+  expect(failed()).toBe(true);
+  expect(has('The release changed')).toBe(false);
+  expect(api.reads()).toHaveLength(1);
+});
+
+it('rejects capacity blockers on unknown totals and contradictory GET cards', async () => {
+  const { readings } = first.snapshot;
+  const unknownCpu = {
+    source: 'unavailable',
+    scope: 'engine',
+    unit: 'logicalCpu',
+    value: null,
+    measuredAt: null,
+    receivedAt: null,
+    ageMs: null,
+    intervalMs: null,
+  };
+  serve((path) => {
+    if (path === sites) {
+      return json({
+        ...list,
+        items: [
+          {
+            ...first,
+            blockers: ['requirementsUnknown'],
+            snapshot: { ...first.snapshot, readings: { ...readings, cpuTotal: unknownCpu } },
+          },
+        ],
+      });
+    }
+    if (path === validate) {
+      return json({
+        ...valid,
+        effective: { cpu: 2, memoryMiB: 1024 },
+        compatible: false,
+        blockers: ['requirementsUnknown', 'cpuExceedsTotal'],
+      });
+    }
+  });
+  await open();
+  await choose();
+  await click(radio('2'));
+  await check();
+  expect(failed()).toBe(true);
+});
+
+it('rejects memoryExceedsTotal when requested memory equals memoryTotal', async () => {
+  serve((path) => {
+    if (path === validate) {
+      return json({
+        ...validation,
+        effective: { cpu: 2, memoryMiB: 2048 },
+        compatible: false,
+        blockers: ['memoryExceedsTotal'],
+      });
+    }
+  });
+  await open();
+  await choose();
+  await click(radio('Development'));
+  await check();
+  expect(failed()).toBe(true);
+});
+
+it('keeps the single automatic retry working under React StrictMode and stops on persistent 401', async () => {
+  let delivered = 0;
+  let persist = false;
+  const api = serve((path, init) => {
+    if (path === sites) {
+      return Promise.resolve().then(() => {
+        if (init.signal?.aborted) {
+          return json(list);
+        }
+        delivered += 1;
+        if (persist || delivered === 1) {
+          return error(401, 'unauthenticated');
+        }
+        return json(list);
+      });
+    }
+  });
+  const client = new Client(null);
+  await interact(() => {
+    render(
+      <StrictMode>
+        <ClientApp client={client} />
+      </StrictMode>,
+    );
+  });
+  expect(delivered).toBe(2);
+  expect(has(first.name)).toBe(true);
+  // Persistent 401 under StrictMode still stops after the single automatic retry.
+  persist = true;
+  await advance(15_000);
+  const afterStop = delivered;
+  const callsAfterStop = api.calls.length;
+  expect(has(first.name)).toBe(false);
+  expect(afterStop).toBe(4);
+  await advance(60_000);
+  expect(delivered).toBe(afterStop);
+  expect(api.calls).toHaveLength(callsAfterStop);
+});
+
+it('avoids recomputing labels and formatting detail timestamps on 1s age ticks', async () => {
+  serve();
+  await open();
+  const localeSpy = vi.spyOn(Date.prototype, 'toLocaleString');
+  const normSpy = vi.spyOn(String.prototype, 'normalize');
+  try {
+    await advance(1_000);
+    await advance(1_000);
+    await advance(1_000);
+    expect(localeSpy).not.toHaveBeenCalled();
+    expect(normSpy).not.toHaveBeenCalled();
+    expect(has('6 s ago')).toBe(true);
+  } finally {
+    normSpy.mockRestore();
+    localeSpy.mockRestore();
   }
 });

@@ -203,13 +203,13 @@ export class Client {
   private staleSession = false;
   private syncInvalidated = false;
   private selection: Selection = { kind: 'space' };
-  private readonly siteMemory: SiteMemory = { draft: null, recovery: 'ready' };
-  private recoverySession: {
-    storeId: string;
-    runId: string;
-    actorId: string;
-    csrfToken: string;
-  } | null = null;
+  private readonly siteMemory: SiteMemory = { draft: null };
+  private siteRecovery:
+    | { kind: 'ready' }
+    | {
+        kind: 'retryPending' | 'stopped';
+        session: { storeId: string; runId: string; actorId: string; csrfToken: string };
+      } = { kind: 'ready' };
   // Only the evidence needed to reconcile a lost reply or carry a confirmed
   // result across a refresh. Never retain a form, secret or replay instruction.
   private pending: Pending | null = null;
@@ -329,19 +329,20 @@ export class Client {
   }
 
   private sameRecoverySession(session: hub.Session) {
+    if (this.siteRecovery.kind === 'ready' || this.connection === null) {
+      return false;
+    }
+    const bound = this.siteRecovery.session;
     return (
-      this.recoverySession !== null &&
-      this.connection !== null &&
-      this.recoverySession.storeId === session.storeId &&
-      this.recoverySession.runId === this.connection.status.runId &&
-      this.recoverySession.actorId === session.actorId &&
-      this.recoverySession.csrfToken === session.csrfToken
+      bound.storeId === session.storeId &&
+      bound.runId === this.connection.status.runId &&
+      bound.actorId === session.actorId &&
+      bound.csrfToken === session.csrfToken
     );
   }
 
   private resetSiteRecovery() {
-    this.siteMemory.recovery = 'ready';
-    this.recoverySession = null;
+    this.siteRecovery = { kind: 'ready' };
   }
 
   private problem(message: string, retry = true) {
@@ -1537,11 +1538,20 @@ export class Client {
     }
     const { id: spaceId, membershipId } = pane.space;
     const scope = { ...this.connection.status, generation: this.generation, spaceId, membershipId };
+    let startFailed = false;
+    if (this.siteRecovery.kind === 'stopped') {
+      startFailed = true;
+    } else if (this.siteRecovery.kind === 'retryPending') {
+      // Spend the single automatic retry once when constructing the panel so
+      // SitePanel.open() stays idempotent across React StrictMode/effect replays.
+      this.siteRecovery = { kind: 'stopped', session: this.siteRecovery.session };
+    }
     return new SitePanel(
       {
         scope,
         session,
         signal,
+        startFailed,
         current: (stale) => {
           if (!this.current(signal, stale && this.ownsMarker()) || document.hidden) {
             return false;
@@ -1558,17 +1568,19 @@ export class Client {
         recheck: (error) => {
           // This budget belongs to the window and confirmed session. Session,
           // token and space reads can succeed even when Sites always returns 401.
-          if (this.siteMemory.recovery !== 'ready') {
-            this.siteMemory.recovery = 'stopped';
+          if (this.siteRecovery.kind !== 'ready') {
+            this.siteRecovery = { kind: 'stopped', session: this.siteRecovery.session };
             this.problem(unavailable);
             return;
           }
-          this.siteMemory.recovery = 'retryPending';
-          this.recoverySession = {
-            storeId: scope.storeId,
-            runId: scope.runId,
-            actorId: session.actorId,
-            csrfToken: session.csrfToken,
+          this.siteRecovery = {
+            kind: 'retryPending',
+            session: {
+              storeId: scope.storeId,
+              runId: scope.runId,
+              actorId: session.actorId,
+              csrfToken: session.csrfToken,
+            },
           };
           if (error) {
             this.failed(signal, error, unavailable);

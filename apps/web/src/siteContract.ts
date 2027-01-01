@@ -1,6 +1,8 @@
 import { array, id, matches, name, object, timestamp, type Check, type Checked } from './wire.js';
 
 export const freshMs = 45_000;
+const defaultCpu = 1;
+const defaultMemoryMiB = 1024;
 
 function oneOf<const T extends string | number | boolean | null>(...allowed: T[]): Check<T> {
   return (value): value is T => allowed.some((choice) => value === choice);
@@ -38,10 +40,14 @@ const release = object({
   os: oneOf('linux'),
   architecture: oneOf('amd64'),
   parameters: object({
-    cpu: object({ allowed: exactly(1, 2, 4), default: oneOf(1), unit: oneOf('logicalCpu') }),
+    cpu: object({
+      allowed: exactly(1, 2, 4),
+      default: oneOf(defaultCpu),
+      unit: oneOf('logicalCpu'),
+    }),
     memoryMiB: object({
       allowed: exactly(512, 1024, 2048, 4096),
-      default: oneOf(1024),
+      default: oneOf(defaultMemoryMiB),
       unit: oneOf('MiB'),
     }),
   }),
@@ -220,12 +226,21 @@ function validCard(value: unknown): value is Site {
       return false;
     }
   }
-  if (state === 'online' || state === 'stale') {
+  if (state === 'online') {
+    if (snapshot === null || snapshot.sequence !== sequence || snapshot.ageMs >= freshMs) {
+      return false;
+    }
+    const has = (reason: Blocker) => blockers.includes(reason);
+    const cpuTotal = snapshot.readings.cpuTotal.value;
+    const memoryTotal = snapshot.readings.memoryTotal.value;
     return (
-      snapshot !== null &&
-      snapshot.sequence === sequence &&
-      snapshot.ageMs < freshMs === (state === 'online')
+      has('cpuExceedsTotal') === (cpuTotal !== null && defaultCpu > cpuTotal) &&
+      has('memoryExceedsTotal') ===
+        (memoryTotal !== null && defaultMemoryMiB * 1_048_576 > memoryTotal)
     );
+  }
+  if (state === 'stale') {
+    return snapshot !== null && snapshot.sequence === sequence && snapshot.ageMs >= freshMs;
   }
   return !snapshot || snapshot.sequence < sequence;
 }

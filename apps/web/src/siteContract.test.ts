@@ -76,6 +76,28 @@ it.each([
   withReadings({ cpuTotal: { ...readings.cpuTotal, ageMs: 18000 } }),
   withReadings({ memoryTotal: { ...readings.memoryTotal, value: 2 ** 53 } }),
   withReadings({ memoryTotal: { ...readings.memoryTotal, unit: 'MiB' } }),
+  withSite({ blockers: ['cpuExceedsTotal'] }),
+  withSite({
+    blockers: ['requirementsUnknown', 'cpuExceedsTotal'],
+    snapshot: {
+      ...snapshot,
+      readings: {
+        ...readings,
+        cpuTotal: {
+          source: 'unavailable',
+          scope: 'engine',
+          unit: 'logicalCpu',
+          value: null,
+          measuredAt: null,
+          receivedAt: null,
+          ageMs: null,
+          intervalMs: null,
+        },
+      },
+    },
+  }),
+  withReadings({ memoryTotal: { ...readings.memoryTotal, value: 512 * 1_048_576 } }),
+  withSite({ blockers: ['memoryExceedsTotal'] }),
   ...[
     { source: 'dockerInfo' },
     { scope: 'host' },

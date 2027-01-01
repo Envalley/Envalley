@@ -1,4 +1,12 @@
-import { useEffect, useId, useLayoutEffect, useRef, useSyncExternalStore } from 'react';
+import {
+  memo,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useSyncExternalStore,
+} from 'react';
 import { Badge, Button, CopyButton, Radio, RadioGroup, Text, Title } from '@docouno/unica';
 import { Section, When } from './Controls.js';
 import { distinctLabels } from './labels.js';
@@ -63,6 +71,49 @@ export function GpuReadings({
   );
 }
 
+const SiteDetails = memo(function SiteDetails({
+  snapshot,
+  lastAttemptAt,
+}: {
+  snapshot: NonNullable<TimedSite['snapshot']>;
+  lastAttemptAt: string | null;
+}) {
+  const { capabilities: c, readings } = snapshot;
+  const memory = readings.memoryTotal.value;
+  const { containerCpu } = readings;
+  return (
+    <details>
+      <summary>Capabilities and measurements</summary>
+      <div className="site-details">
+        <p>
+          Engine · {c.os ?? 'Unknown OS'} / {c.architecture ?? 'Unknown architecture'}. CPU period
+          support · {flag(c.cpuPeriod)}. CPU quota · {flag(c.cpuQuota)}. Memory limits ·{' '}
+          {flag(c.memoryLimit)}.{memory !== null && <> Total memory · {memory} bytes.</>}
+        </p>
+        <p>
+          Host · Free CPU, CPU load and free memory are unknown. Storage · Free disk space is
+          unknown.
+        </p>
+        <p>Operator · Guest route declared · {flag(c.guestRouteProvided)}.</p>
+        <p>
+          Docker info received <When at={snapshot.receivedAt} />.
+        </p>
+        {containerCpu.value !== null && (
+          <p>
+            Docker stats measured <When at={containerCpu.measuredAt} />, received{' '}
+            <When at={containerCpu.receivedAt} />. Interval · {containerCpu.intervalMs} ms.
+          </p>
+        )}
+        {lastAttemptAt && (
+          <p>
+            Last attempt · <When at={lastAttemptAt} />.
+          </p>
+        )}
+      </div>
+    </details>
+  );
+});
+
 function Measurements({ site }: { site: TimedSite }) {
   const snapshot = site.snapshot;
   if (!snapshot) {
@@ -72,7 +123,7 @@ function Measurements({ site }: { site: TimedSite }) {
       </Text>
     );
   }
-  const { capabilities: c, readings } = snapshot;
+  const { readings } = snapshot;
   const { cpuTotal, memoryTotal, containerCpu } = readings;
   const { elapsed } = site;
   const memory = memoryTotal.value;
@@ -110,35 +161,7 @@ function Measurements({ site }: { site: TimedSite }) {
           </>
         )}
       </Text>
-      <details>
-        <summary>Capabilities and measurements</summary>
-        <div className="site-details">
-          <p>
-            Engine · {c.os ?? 'Unknown OS'} / {c.architecture ?? 'Unknown architecture'}. CPU period
-            support · {flag(c.cpuPeriod)}. CPU quota · {flag(c.cpuQuota)}. Memory limits ·{' '}
-            {flag(c.memoryLimit)}.{memory !== null && <> Total memory · {memory} bytes.</>}
-          </p>
-          <p>
-            Host · Free CPU, CPU load and free memory are unknown. Storage · Free disk space is
-            unknown.
-          </p>
-          <p>Operator · Guest route declared · {flag(c.guestRouteProvided)}.</p>
-          <p>
-            Docker info received <When at={snapshot.receivedAt} />.
-          </p>
-          {containerCpu.value !== null && (
-            <p>
-              Docker stats measured <When at={containerCpu.measuredAt} />, received{' '}
-              <When at={containerCpu.receivedAt} />. Interval · {containerCpu.intervalMs} ms.
-            </p>
-          )}
-          {site.lastAttemptAt && (
-            <p>
-              Last attempt · <When at={site.lastAttemptAt} />.
-            </p>
-          )}
-        </div>
-      </details>
+      <SiteDetails snapshot={snapshot} lastAttemptAt={site.lastAttemptAt} />
     </>
   );
 }
@@ -174,7 +197,7 @@ function SiteCard({ site, label }: { site: TimedSite; label: string }) {
   );
 }
 
-function Release({ release }: { release: SiteList['release'] }) {
+const Release = memo(function Release({ release }: { release: SiteList['release'] }) {
   return (
     <div className="site-release">
       <div className="actions">
@@ -212,7 +235,7 @@ function Release({ release }: { release: SiteList['release'] }) {
       </details>
     </div>
   );
-}
+});
 
 function Result({ result }: { result: Validation }) {
   const { effective, sequence, compatible, checkedAt } = result;
@@ -301,7 +324,23 @@ export function Sites({ panel }: { panel: SitePanel }) {
   }, [view]);
   const draft = view.kind === 'ready' ? view.draft : null;
   const parameters = draft?.parameters;
-  const rows = view.kind === 'ready' ? distinctLabels(view.items, (site) => site.name) : [];
+  const sourceItems = view.kind === 'ready' ? view.sourceItems : null;
+  const labels = useMemo(
+    () =>
+      sourceItems
+        ? new Map(
+            distinctLabels(sourceItems, (site) => site.name).map(({ item, label }) => [
+              item.id,
+              label,
+            ]),
+          )
+        : null,
+    [sourceItems],
+  );
+  const rows =
+    view.kind === 'ready' && labels
+      ? view.items.map((item) => ({ item, label: labels.get(item.id) ?? item.name }))
+      : [];
   return (
     <div
       ref={section}

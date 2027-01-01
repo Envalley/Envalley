@@ -29,13 +29,13 @@ interface Draft extends Scope {
 // a page refresh, even in memory.
 export interface SiteMemory {
   draft: Draft | null;
-  recovery: 'ready' | 'retryPending' | 'stopped';
 }
 
 interface Binding {
   scope: Scope;
   session: LiveSession;
   signal: AbortSignal;
+  readonly startFailed: boolean;
   current: (stale: boolean) => boolean;
   recovered: () => void;
   recheck: (error?: unknown) => void;
@@ -46,6 +46,7 @@ export type TimedSite = Site & { elapsed: number; measure: (now: Instant) => num
 interface Ready {
   kind: 'ready';
   items: TimedSite[];
+  sourceItems: Site[];
   release: SiteList['release'];
   preset: SiteList['preset'];
   draft: Draft | null;
@@ -136,13 +137,7 @@ function consistent(result: Validation, site: Site, release: Ready['release']) {
     if (total === null) {
       return !inResult && !inDefaults;
     }
-    if (inResult !== requested * scale > total) {
-      return false;
-    }
-    if (requested === baseline) {
-      return inResult === inDefaults;
-    }
-    return requested > baseline ? !inDefaults || inResult : inDefaults || !inResult;
+    return inResult === requested * scale > total && inDefaults === baseline * scale > total;
   };
   if (
     !checkLimit(
@@ -178,6 +173,7 @@ export class SitePanel {
   private checking: AbortController | null = null;
   private poll?: number;
   private tick?: number;
+  private retried = false;
   private readonly path: string;
 
   constructor(
@@ -196,19 +192,14 @@ export class SitePanel {
   };
 
   open = () => {
-    const { signal } = this.binding;
+    const { signal, startFailed } = this.binding;
     if (signal.aborted) {
       return;
     }
     signal.addEventListener('abort', this.stop, { once: true });
-    if (this.memory.recovery === 'stopped') {
+    if (startFailed && !this.retried) {
       this.show({ kind: 'failed' });
     } else {
-      // A marker change can cancel this attempt before its response arrives.
-      // Only a successful list read or an explicit retry can renew it here.
-      if (this.memory.recovery === 'retryPending') {
-        this.memory.recovery = 'stopped';
-      }
       this.start();
     }
     return () => {
@@ -245,6 +236,7 @@ export class SitePanel {
     if (this.view.kind !== 'failed' || !this.binding.current(false)) {
       return;
     }
+    this.retried = true;
     this.binding.recovered();
     this.start();
   }
@@ -357,6 +349,7 @@ export class SitePanel {
     this.show({
       kind: 'ready',
       items,
+      sourceItems: list.items,
       release: list.release,
       preset: list.preset,
       draft: this.memory.draft,
@@ -458,7 +451,11 @@ export class SitePanel {
           checking: false,
           message: 'Check the preset and limits, then try again.',
         });
-      } else if (error instanceof HubError && error.status === 409) {
+      } else if (
+        error instanceof HubError &&
+        error.status === 409 &&
+        error.code === 'release_changed'
+      ) {
         this.releaseChanged();
       } else {
         this.failed(error);
@@ -486,7 +483,9 @@ export class SitePanel {
     if (
       current &&
       (result.sequence > current.sequence ||
-        (result.blockers[0] === 'stale' && stateOf(current) === 'online'))
+        (result.sequence === current.sequence &&
+          result.blockers[0] === 'stale' &&
+          stateOf(current) === 'online'))
     ) {
       await this.load();
     }
