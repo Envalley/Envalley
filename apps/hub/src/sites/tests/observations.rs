@@ -1,0 +1,405 @@
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+use time::OffsetDateTime;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{UnixListener, UnixStream},
+    task::{JoinSet, yield_now},
+    time::{Instant, advance, sleep},
+};
+
+use crate::{
+    access::clock::{Clock, Time},
+    sites::{
+        collector::poll,
+        engine::Failure,
+        observation::{Info, Point, Sample, Slot, State},
+        profile::{Endpoint, Profile, fingerprint},
+    },
+};
+
+fn at(ms: u64) -> Time {
+    Time {
+        boot: Duration::from_millis(ms),
+        utc: 1_800_000_000 + (ms / 1000) as i64,
+    }
+}
+
+fn point(ms: u64, usage: u64) -> Point {
+    Point {
+        received: at(ms),
+        measured: OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap()
+            + Duration::from_millis(ms),
+        usage,
+    }
+}
+
+fn sample(ms: u64, usage: u64) -> Sample {
+    Sample {
+        info: Info::parse(br#"{"OSType":"linux","NCPU":2}"#, true).unwrap(),
+        received: at(ms),
+        point: Some(point(ms, usage)),
+    }
+}
+
+#[test]
+fn cpu_uses_source_intervals_integer_deltas_and_only_authorized_linux_points() {
+    let high = u64::MAX - 30_000_000_000;
+    for (delta, expected) in [(0, 0.0), (7_500_000_000, 50.0), (30_000_000_000, 200.0)] {
+        let slot = Slot::default();
+        let clock = Clock::default();
+        slot.start().finish(Ok(sample(0, high)), at(100));
+        assert!(slot.read(&clock).0.snapshot.unwrap().cpu.is_none());
+        let mut next = sample(15_000, high + delta);
+        next.point.as_mut().unwrap().received = at(16_700);
+        slot.start().finish(Ok(next), at(16_701));
+        let cpu = slot.read(&clock).0.snapshot.unwrap().cpu.unwrap();
+        assert_eq!((cpu.interval_ms, cpu.percent), (15000.0, expected));
+        assert_eq!(cpu.received.boot, at(16_700).boot);
+        assert_eq!(cpu.measured, point(15_000, 0).measured);
+    }
+    for (end, usage) in [(0, 15), (10, 15), (45_010, 15), (16, 9)] {
+        let slot = Slot::default();
+        slot.start().finish(Ok(sample(10, 10)), at(10));
+        slot.start().finish(Ok(sample(end, usage)), at(end));
+        assert!(
+            slot.read(&Clock::default())
+                .0
+                .snapshot
+                .unwrap()
+                .cpu
+                .is_none()
+        );
+    }
+    let body = r#"{"id":"expected","read":"2026-03-01T04:05:06.123456789Z","os_type":"linux","cpu_stats":{"cpu_usage":{"total_usage":150000000}}}"#;
+    let parse = |v: &str| Point::parse(v.as_bytes(), "expected", at(0));
+    assert_eq!(parse(body).unwrap().measured.nanosecond(), 123456789);
+    for invalid in [
+        body.replace("expected", "neighbor"),
+        body.replace("linux", "windows"),
+        body.replace(r#""os_type":"linux","#, ""),
+        body.replace("150000000", "1.5"),
+        body.replace("150000000", "-1"),
+        body.replace("2026", "0001"),
+        body.replace("read", "preread"),
+        body.replace(r#"{"total_usage":150000000}"#, "[150000000]"),
+    ] {
+        assert!(parse(&invalid).is_none());
+    }
+}
+
+#[test]
+fn freshness_failure_recovery_and_late_results_follow_the_slot_not_calendar_time() {
+    let slot = Slot::default();
+    let clock = Clock::default();
+    let last = || slot.read(&clock).0;
+    assert_eq!(last().state(at(0)), State::Pending);
+    let late = slot.start();
+    slot.start().finish(Ok(sample(0, 100)), at(0));
+    late.finish(Err(Failure::Offline), at(1));
+    let mut before = at(44_999);
+    before.utc -= 86_400;
+    assert_eq!(last().state(before), State::Online);
+    assert_eq!(last().state(at(45_000)), State::Stale);
+    let late = slot.start();
+    slot.start().finish(Err(Failure::Offline), at(5_000));
+    late.finish(Ok(sample(5_001, 400)), at(5_001));
+    assert_eq!(last().sequence, 4);
+    assert_eq!(last().state(at(5_001)), State::Offline);
+    assert_eq!(last().state(at(45_000)), State::Offline);
+    let old = last().snapshot.unwrap();
+    assert_eq!(old.sequence, 2);
+    assert_eq!(old.received.boot, Duration::ZERO);
+    let late = slot.start();
+    slot.start().finish(Ok(sample(15_000, 1000)), at(15_000));
+    assert!(last().snapshot.unwrap().cpu.is_none());
+    late.finish(Ok(sample(16_000, 2000)), at(16_000));
+    slot.start().finish(Ok(sample(30_000, 1000)), at(30_000));
+    assert_eq!(last().snapshot.unwrap().cpu.unwrap().percent, 0.0);
+    slot.start().finish(Err(Failure::Unverified), at(31_000));
+    assert_eq!(last().state(at(31_000)), State::Unverified);
+    assert_eq!(last().snapshot.unwrap().sequence, 7);
+    let restarted = Slot::default();
+    assert!(restarted.read(&clock).0.snapshot.is_none());
+    let mut partial = sample(32_000, 2000);
+    partial.point = None;
+    partial.info = Info::parse(
+        br#"{"NCPU":-1,"CpuCfsPeriod":"yes","CpuCfsQuota":false,"MemTotal":9007199254740992}"#,
+        false,
+    )
+    .unwrap();
+    slot.start().finish(Ok(partial), at(32_000));
+    let fresh = last().snapshot.unwrap();
+    assert_eq!(last().state(at(32_000)), State::Online);
+    assert!(
+        fresh.cpu.is_none() && fresh.info.cpu_total.is_none() && fresh.info.memory_total.is_none()
+    );
+    assert_eq!(fresh.info.capabilities.cpu_period, None);
+    assert_eq!(fresh.info.capabilities.cpu_quota, Some(false));
+}
+
+fn unix(path: &str, container: Option<String>) -> Profile {
+    Profile {
+        endpoint: Endpoint::Unix(path.to_owned()),
+        expected: fingerprint("test-engine").unwrap(),
+        guest_route: true,
+        container,
+    }
+}
+
+async fn request(connection: &mut UnixStream, path: &str) {
+    let mut request = Vec::new();
+    while !request.ends_with(b"\r\n\r\n") {
+        request.push(connection.read_u8().await.unwrap());
+    }
+    assert!(request.starts_with(format!("GET {path} HTTP/1.1\r\n").as_bytes()));
+}
+
+async fn reply(connection: &mut UnixStream, status: &str, body: &str) {
+    connection
+        .write_all(
+            format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+}
+
+const INFO: &str = r#"{"ID":"test-engine","OSType":"linux","Architecture":"x86_64"}"#;
+
+#[tokio::test]
+async fn stats_never_reconnect_or_precede_a_verified_linux_info() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("socket");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let id = "b".repeat(64);
+    let profile = unix(socket.to_str().unwrap(), Some(id.clone()));
+    let clock = Clock::default();
+    for mode in ["wrong", "windows", "closed", "missing", "invalid", "ok"] {
+        let server = async {
+            let (mut connection, _) = listener.accept().await.unwrap();
+            request(&mut connection, "/v1.53/info").await;
+            let info = match mode {
+                "wrong" => INFO.replace("test-engine", "other"),
+                "windows" => INFO.replace("linux", "windows"),
+                _ => INFO.into(),
+            };
+            reply(&mut connection, "200 OK", &info).await;
+            match mode {
+                "wrong" | "windows" => assert_eq!(connection.read(&mut [0]).await.unwrap(), 0),
+                "closed" => return,
+                _ => {
+                    request(
+                        &mut connection,
+                        &format!("/v1.53/containers/{id}/stats?stream=false&one-shot=true"),
+                    )
+                    .await;
+                    let stats = serde_json::json!({"id":id,"read":"2026-05-01T05:30:00Z",
+                        "os_type":if mode=="invalid" {"windows"} else {"linux"},
+                        "cpu_stats":{"cpu_usage":{"total_usage":150_000_000}}});
+                    reply(
+                        &mut connection,
+                        if mode == "missing" {
+                            "404 Missing"
+                        } else {
+                            "200 OK"
+                        },
+                        &stats.to_string(),
+                    )
+                    .await;
+                }
+            }
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(profile.observe(&clock), server)
+        })
+        .await
+        .unwrap();
+        if mode == "wrong" {
+            assert_eq!(result.err(), Some(Failure::Unverified));
+        } else {
+            assert_eq!(result.unwrap().point.is_some(), mode == "ok");
+        }
+    }
+}
+
+async fn until(mut condition: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(4);
+    while !condition() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no progress at fixed time"
+        );
+        yield_now().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn independent_slow_engines_skip_missed_ticks_and_do_not_queue_behind_each_other() {
+    for count in [25, 80] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tasks = JoinSet::new();
+        let mut slots = Vec::new();
+        let current = Arc::new(Mutex::new(at(0)));
+        let clock = Clock {
+            controlled: Some(current.clone()),
+        };
+        let starts = Arc::new(AtomicUsize::new(0));
+        let begin = Instant::now();
+        for n in 0..count {
+            let socket = dir.path().join(format!("{n}"));
+            let listener = UnixListener::bind(&socket).unwrap();
+            let slot = Arc::new(Slot::default());
+            slots.push(slot.clone());
+            tasks.spawn(poll(
+                slot,
+                Some(unix(socket.to_str().unwrap(), None)),
+                clock.clone(),
+            ));
+            let arrivals = starts.clone();
+            tasks.spawn(async move {
+                for ms in [0, 15_000, 30_000, 95_000] {
+                    let (mut connection, _) = listener.accept().await.unwrap();
+                    request(&mut connection, "/v1.53/info").await;
+                    assert_eq!(begin.elapsed(), Duration::from_millis(ms));
+                    arrivals.fetch_add(1, Ordering::Relaxed);
+                    sleep(Duration::from_millis(4900)).await;
+                    reply(&mut connection, "200 OK", INFO).await;
+                }
+            });
+        }
+        let mut previous = 0;
+        for (index, ms) in [0, 15_000, 30_000, 95_000].into_iter().enumerate() {
+            if index == 3 {
+                assert!(
+                    slots
+                        .iter()
+                        .all(|slot| slot.read(&clock).0.state(at(45_000)) == State::Online)
+                );
+            }
+            *current.lock().unwrap() = at(ms);
+            advance(Duration::from_millis(ms - previous)).await;
+            until(|| starts.load(Ordering::Relaxed) == (index + 1) * count).await;
+            for _ in 0..[0, 1, 10, 1][index] {
+                for slot in &slots {
+                    assert_eq!(slot.read(&clock).0.sequence, index as u64);
+                }
+            }
+            previous = ms + 4900;
+            *current.lock().unwrap() = at(previous);
+            advance(Duration::from_millis(4900)).await;
+            until(|| {
+                slots
+                    .iter()
+                    .all(|slot| slot.read(&clock).0.sequence == index as u64 + 1)
+            })
+            .await;
+            assert!(
+                slots
+                    .iter()
+                    .all(|slot| slot.read(&clock).0.state(at(previous)) == State::Online)
+            );
+        }
+        tasks.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn bounded_headers_and_body_reject_even_a_valid_id_beyond_the_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("socket");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let profile = unix(socket.to_str().unwrap(), None);
+    let clock = Clock::default();
+    for (length, header, allowed) in [
+        (1 << 20, 0, true),
+        ((1 << 20) + 1, 0, false),
+        (128, 65536, false),
+    ] {
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nX-Field: {}\r\nContent-Length: {length}\r\n\r\n{INFO}{}",
+            "a".repeat(header),
+            " ".repeat(length - INFO.len())
+        );
+        let server = async {
+            let (mut connection, _) = listener.accept().await.unwrap();
+            request(&mut connection, "/v1.53/info").await;
+            let _ = connection.write_all(response.as_bytes()).await;
+        };
+        let (result, ()) = tokio::join!(profile.observe(&clock), server);
+        assert_eq!(result.is_ok(), allowed);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn incomplete_responses_expire_and_optional_timeout_keeps_only_info() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("socket");
+    let listener = UnixListener::bind(&socket).unwrap();
+    for mode in ["header", "body", "stats", "suspend"] {
+        let time = Arc::new(Mutex::new(at(0)));
+        let clock = Clock {
+            controlled: Some(time.clone()),
+        };
+        let profile = unix(socket.to_str().unwrap(), Some("a".repeat(64)));
+        let seen = Arc::new(AtomicUsize::new(0));
+        let sent = seen.clone();
+        let server = async {
+            let (mut connection, _) = listener.accept().await.unwrap();
+            request(&mut connection, "/v1.53/info").await;
+            match mode {
+                "header" => connection.write_all(b"HTTP/1.1 200 OK\r\n").await.unwrap(),
+                "body" => connection
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{")
+                    .await
+                    .unwrap(),
+                "stats" => {
+                    reply(&mut connection, "200 OK", INFO).await;
+                    request(
+                        &mut connection,
+                        &format!(
+                            "/v1.53/containers/{}/stats?stream=false&one-shot=true",
+                            "a".repeat(64)
+                        ),
+                    )
+                    .await;
+                }
+                _ => {
+                    *time.lock().unwrap() = at(5001);
+                    reply(&mut connection, "200 OK", INFO).await;
+                }
+            }
+            sent.store(1, Ordering::Relaxed);
+            // Dropping a socket with unread bytes can signal reset instead of EOF.
+            match connection.read(&mut [0]).await {
+                Ok(n) => assert_eq!(n, 0),
+                Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::ConnectionReset),
+            }
+        };
+        let wait = async {
+            until(|| seen.load(Ordering::Relaxed) > 0).await;
+            let duration = match mode {
+                "stats" => 2001,
+                "suspend" => 0,
+                _ => 5001,
+            };
+            advance(Duration::from_millis(duration)).await;
+        };
+        let begin = Instant::now();
+        let (result, (), ()) = tokio::join!(profile.observe(&clock), server, wait);
+        if mode == "stats" {
+            assert!(result.unwrap().point.is_none());
+            assert!(begin.elapsed() < Duration::from_secs(3));
+        } else {
+            assert_eq!(result.err(), Some(Failure::Offline));
+        }
+    }
+}

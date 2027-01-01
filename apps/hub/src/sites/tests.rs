@@ -1,3 +1,5 @@
+mod observations;
+
 use std::{
     fs::{self, DirBuilder, Permissions},
     os::unix::fs::{DirBuilderExt, PermissionsExt},
@@ -161,6 +163,21 @@ async fn each_tls_connection_requires_both_certificates_before_http() {
         .unwrap();
         assert_eq!((verified, saw_request), (allowed, allowed));
     }
+    tokio::time::pause();
+    let stalled = async {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        socket.read_u8().await.unwrap();
+        tokio::time::advance(Duration::from_secs(5)).await;
+        let mut bytes = [0; 512];
+        while let Ok(n) = socket.read(&mut bytes).await {
+            if n == 0 {
+                break;
+            }
+        }
+    };
+    let (verified, ()) = tokio::join!(profile.verified(), stalled);
+    assert!(!verified);
+    tokio::time::resume();
     let wrong = tls_server(&files, "other.invalid", true);
     let profile = Profile::load(&store.owner, "alpha").unwrap();
     let result = tokio::join!(profile.verified(), peer(&listener, wrong));

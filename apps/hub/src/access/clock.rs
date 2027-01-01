@@ -12,14 +12,14 @@ use crate::security;
 
 // Session expiry has two independent bounds. CLOCK_BOOTTIME includes
 // suspend time and is unaffected by changes to the wall clock.
-#[derive(Clone, Copy)]
-pub(super) struct Time {
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Time {
     pub utc: i64,
     pub boot: Duration,
 }
 
 #[derive(Default, Clone)]
-pub(super) struct Clock {
+pub(crate) struct Clock {
     #[cfg(test)]
     pub controlled: Option<Arc<std::sync::Mutex<Time>>>,
 }

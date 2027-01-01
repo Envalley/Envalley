@@ -16,6 +16,7 @@ mod browser;
 mod credentials;
 mod passwords;
 mod recovery;
+mod sites;
 mod spaces;
 mod streams;
 

@@ -1,0 +1,266 @@
+use std::{sync::Mutex, time::Duration};
+
+use serde::{Deserialize, Serialize, de::IgnoredAny};
+use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
+
+use super::engine::Failure;
+use crate::access::clock::{Clock, Time};
+
+pub(super) const FRESH: Duration = Duration::from_secs(45);
+pub(super) const MAX_SAFE: u64 = (1 << 53) - 1;
+
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Capabilities {
+    pub os: Option<&'static str>,
+    pub architecture: Option<&'static str>,
+    pub cpu_period: Option<bool>,
+    pub cpu_quota: Option<bool>,
+    pub memory_limit: Option<bool>,
+    pub guest_route_provided: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Info {
+    pub capabilities: Capabilities,
+    pub cpu_total: Option<u64>,
+    pub memory_total: Option<u64>,
+}
+
+// Malformed optional fields cannot invalidate an unrelated reading or
+// turn into a plausible zero. Ignore all other provider data.
+fn field<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Field<T> {
+        Known(T),
+        Unknown(IgnoredAny),
+    }
+    Ok(match Field::deserialize(d)? {
+        Field::Known(v) => Some(v),
+        Field::Unknown(_) => None,
+    })
+}
+
+impl Info {
+    pub fn parse(bytes: &[u8], guest_route_provided: bool) -> Option<Self> {
+        #[derive(Deserialize)]
+        struct Fields {
+            #[serde(rename = "OSType", default, deserialize_with = "field")]
+            os: Option<String>,
+            #[serde(rename = "Architecture", default, deserialize_with = "field")]
+            arch: Option<String>,
+            #[serde(rename = "CpuCfsPeriod", default, deserialize_with = "field")]
+            period: Option<bool>,
+            #[serde(rename = "CpuCfsQuota", default, deserialize_with = "field")]
+            quota: Option<bool>,
+            #[serde(rename = "MemoryLimit", default, deserialize_with = "field")]
+            memory: Option<bool>,
+            #[serde(rename = "NCPU", default, deserialize_with = "field")]
+            cpus: Option<u64>,
+            #[serde(rename = "MemTotal", default, deserialize_with = "field")]
+            bytes: Option<u64>,
+        }
+        let fields: Fields = serde_json::from_slice(bytes).ok()?;
+        let known = |v: &u64| (1..=MAX_SAFE).contains(v);
+        Some(Self {
+            capabilities: Capabilities {
+                os: match fields.os.as_deref() {
+                    Some("linux") => Some("linux"),
+                    Some("windows") => Some("windows"),
+                    Some("") | None => None,
+                    _ => Some("other"),
+                },
+                architecture: match fields.arch.as_deref() {
+                    Some("x86_64" | "amd64") => Some("amd64"),
+                    Some("arm64" | "aarch64") => Some("arm64"),
+                    Some("") | None => None,
+                    _ => Some("other"),
+                },
+                cpu_period: fields.period,
+                cpu_quota: fields.quota,
+                memory_limit: fields.memory,
+                guest_route_provided,
+            },
+            cpu_total: fields.cpus.filter(known),
+            memory_total: fields.bytes.filter(known),
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Point {
+    pub measured: OffsetDateTime,
+    pub received: Time,
+    pub usage: u64,
+}
+
+impl Point {
+    pub fn parse(bytes: &[u8], id: &str, received: Time) -> Option<Self> {
+        #[derive(Deserialize)]
+        struct Stats {
+            id: String,
+            os_type: String,
+            read: String,
+            #[serde(deserialize_with = "super::object")]
+            cpu_stats: CpuStats,
+        }
+        #[derive(Deserialize)]
+        struct CpuStats {
+            #[serde(deserialize_with = "super::object")]
+            cpu_usage: Usage,
+        }
+        #[derive(Deserialize)]
+        struct Usage {
+            total_usage: u64,
+        }
+        let stats: Stats = serde_json::from_slice(bytes).ok()?;
+        if stats.id != id || stats.os_type != "linux" {
+            return None;
+        }
+        let measured = OffsetDateTime::parse(&stats.read, &Rfc3339)
+            .ok()?
+            .checked_to_offset(UtcOffset::UTC)?;
+        if measured.year() <= 1 {
+            return None;
+        }
+        Some(Self {
+            measured,
+            received,
+            usage: stats.cpu_stats.cpu_usage.total_usage,
+        })
+    }
+
+    fn since(self, before: Self) -> Option<Cpu> {
+        let ns = u64::try_from((self.measured - before.measured).whole_nanoseconds()).ok()?;
+        if !(1_000_000..45_000_000_000).contains(&ns)
+            || self.received.boot.saturating_sub(before.received.boot) >= FRESH
+        {
+            return None;
+        }
+        let delta = self.usage.checked_sub(before.usage)?;
+        Some(Cpu {
+            percent: 100.0 * delta as f64 / ns as f64,
+            interval_ms: ns as f64 / 1_000_000.0,
+            measured: self.measured,
+            received: self.received,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Cpu {
+    pub percent: f64,
+    pub interval_ms: f64,
+    pub measured: OffsetDateTime,
+    pub received: Time,
+}
+
+pub(super) struct Sample {
+    pub info: Info,
+    pub received: Time,
+    pub point: Option<Point>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Snapshot {
+    pub sequence: u64,
+    pub received: Time,
+    pub info: Info,
+    pub cpu: Option<Cpu>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) enum State {
+    Pending,
+    Online,
+    Offline,
+    Unverified,
+    Stale,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct Observation {
+    pub sequence: u64,
+    pub last_attempt: Option<Time>,
+    pub snapshot: Option<Snapshot>,
+    failure: Option<Failure>,
+}
+
+impl Observation {
+    pub fn state(&self, now: Time) -> State {
+        match (self.failure, self.snapshot) {
+            (Some(Failure::Offline), _) => State::Offline,
+            (Some(Failure::Unverified), _) => State::Unverified,
+            (None, None) => State::Pending,
+            (None, Some(snapshot)) if now.boot.saturating_sub(snapshot.received.boot) >= FRESH => {
+                State::Stale
+            }
+            _ => State::Online,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Entry {
+    issued: u64,
+    last: Observation,
+    previous: Option<Point>,
+}
+
+// One slot per immutable binding per run. A ticket borrows its particular
+// slot and is consumed on completion. It cannot be replayed or redirected.
+#[derive(Default)]
+pub(super) struct Slot(Mutex<Entry>);
+
+pub(super) struct Ticket<'a> {
+    slot: &'a Slot,
+    number: u64,
+}
+
+impl Slot {
+    pub fn start(&self) -> Ticket<'_> {
+        let mut entry = self.0.lock().unwrap();
+        entry.issued += 1;
+        Ticket {
+            slot: self,
+            number: entry.issued,
+        }
+    }
+
+    pub fn read(&self, clock: &Clock) -> (Observation, Time) {
+        let entry = self.0.lock().unwrap();
+        (entry.last, clock.read())
+    }
+}
+
+impl Ticket<'_> {
+    pub fn finish(self, result: Result<Sample, Failure>, now: Time) {
+        let mut entry = self.slot.0.lock().unwrap();
+        if self.number != entry.issued {
+            return;
+        }
+        entry.last.sequence = self.number;
+        entry.last.last_attempt = Some(now);
+        entry.last.failure = result.as_ref().err().copied();
+        let before = entry.previous.take();
+        if let Ok(sample) = result {
+            let cpu = sample
+                .point
+                .zip(before)
+                .and_then(|(point, previous)| point.since(previous));
+            entry.previous = sample
+                .point
+                .filter(|point| before.is_none_or(|old| point.measured > old.measured));
+            entry.last.snapshot = Some(Snapshot {
+                sequence: self.number,
+                received: sample.received,
+                info: sample.info,
+                cpu,
+            });
+        }
+    }
+}

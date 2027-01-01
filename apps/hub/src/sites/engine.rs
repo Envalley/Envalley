@@ -9,10 +9,14 @@ use serde::Deserialize;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::UnixStream,
-    time::timeout,
+    time::{Instant, timeout_at},
 };
 
-use super::profile::{Endpoint, Profile, fingerprint};
+use super::{
+    observation::{Info, Point, Sample},
+    profile::{Endpoint, Profile, fingerprint},
+};
+use crate::access::clock::Clock;
 
 const BUDGET: Duration = Duration::from_secs(5);
 const BODY_LIMIT: usize = 1024 * 1024;
@@ -26,27 +30,52 @@ pub(super) enum Failure {
 type Result<T> = std::result::Result<T, Failure>;
 type Sender = http1::SendRequest<Empty<Bytes>>;
 
+struct Cycle<'a> {
+    clock: &'a Clock,
+    started: Duration,
+    deadline: Instant,
+    stats: Option<&'a str>,
+}
+
 impl Profile {
     pub(crate) async fn verified(&self) -> bool {
-        matches!(timeout(BUDGET, self.connect()).await, Ok(Ok(())))
+        self.probe(&Clock::default(), None).await.is_ok()
     }
 
-    async fn connect(&self) -> Result<()> {
+    pub(super) async fn observe(&self, clock: &Clock) -> Result<Sample> {
+        self.probe(clock, self.container.as_deref()).await
+    }
+
+    async fn probe(&self, clock: &Clock, stats: Option<&str>) -> Result<Sample> {
+        let cycle = Cycle {
+            clock,
+            started: clock.read().boot,
+            deadline: Instant::now() + BUDGET,
+            stats,
+        };
         match &self.endpoint {
             Endpoint::Unix(path) => {
-                let io = UnixStream::connect(path)
+                let io = timeout_at(cycle.deadline, UnixStream::connect(path))
                     .await
+                    .map_err(|_| Failure::Offline)?
                     .map_err(|_| Failure::Offline)?;
-                self.exchange(io, "localhost").await
+                self.exchange(io, "localhost", cycle).await
             }
             Endpoint::Https(endpoint) => {
-                self.exchange(endpoint.connect().await?, &endpoint.authority)
+                let io = timeout_at(cycle.deadline, endpoint.connect())
                     .await
+                    .map_err(|_| Failure::Offline)??;
+                self.exchange(io, &endpoint.authority, cycle).await
             }
         }
     }
 
-    async fn exchange(&self, io: impl AsyncRead + AsyncWrite + Unpin, host: &str) -> Result<()> {
+    async fn exchange(
+        &self,
+        io: impl AsyncRead + AsyncWrite + Unpin,
+        host: &str,
+        cycle: Cycle<'_>,
+    ) -> Result<Sample> {
         let (mut client, connection) = http1::Builder::new()
             .max_buf_size(32 * 1024)
             .max_headers(64)
@@ -55,7 +84,7 @@ impl Profile {
             .map_err(|_| Failure::Offline)?;
         // Drive the socket inline. Cancellation drops it, including on
         // timeout. A completed driver can still have a buffered reply.
-        let request = self.read(&mut client, host);
+        let request = self.read(&mut client, host, cycle);
         tokio::pin!(request);
         tokio::select! {
             result = &mut request => result,
@@ -63,19 +92,57 @@ impl Profile {
         }
     }
 
-    async fn read(&self, client: &mut Sender, host: &str) -> Result<()> {
+    async fn read(&self, client: &mut Sender, host: &str, cycle: Cycle<'_>) -> Result<Sample> {
         #[derive(Deserialize)]
         struct Identity {
             #[serde(rename = "ID")]
             id: String,
         }
 
-        let bytes = get(client, host, "/v1.53/info").await?;
-        let info: Identity = serde_json::from_slice(&bytes).map_err(|_| Failure::Unverified)?;
-        if fingerprint(&info.id) != Some(self.expected) {
+        let expired = || cycle.clock.read().boot.saturating_sub(cycle.started) >= BUDGET;
+        if expired() {
+            return Err(Failure::Offline);
+        }
+        let bytes = timeout_at(cycle.deadline, get(client, host, "/v1.53/info"))
+            .await
+            .map_err(|_| Failure::Offline)??;
+        let received = cycle.clock.read();
+        let identity: Identity = serde_json::from_slice(&bytes).map_err(|_| Failure::Unverified)?;
+        if fingerprint(&identity.id) != Some(self.expected) {
             return Err(Failure::Unverified);
         }
-        Ok(())
+        let info = Info::parse(&bytes, self.guest_route).ok_or(Failure::Unverified)?;
+        if expired() || Instant::now() >= cycle.deadline {
+            return Err(Failure::Offline);
+        }
+        let mut sample = Sample {
+            info,
+            received,
+            point: None,
+        };
+        if let Some(id) = cycle
+            .stats
+            .filter(|_| info.capabilities.os == Some("linux"))
+        {
+            let path = format!("/v1.53/containers/{id}/stats?stream=false&one-shot=true");
+            let stats_budget = Duration::from_secs(2);
+            let deadline = cycle.deadline.min(Instant::now() + stats_budget);
+            let stats = timeout_at(deadline, get(client, host, &path)).await;
+            let end = cycle.clock.read();
+            // The async timer does not include suspend time. A cycle that
+            // crossed its budget during sleep cannot restore freshness.
+            if expired() && Instant::now() < cycle.deadline {
+                return Err(Failure::Offline);
+            }
+            if let Ok(Ok(bytes)) = stats
+                && end.boot.saturating_sub(received.boot) < stats_budget
+                && !expired()
+                && Instant::now() < deadline
+            {
+                sample.point = Point::parse(&bytes, id, end);
+            }
+        }
+        Ok(sample)
     }
 }
 

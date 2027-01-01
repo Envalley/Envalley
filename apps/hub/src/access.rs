@@ -7,7 +7,7 @@
     )
 )]
 mod channels;
-mod clock;
+pub(crate) mod clock;
 pub(crate) mod contract;
 mod credentials;
 mod identity;
@@ -35,6 +35,7 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 use crate::{
     audit::{Denials, Event},
     security::Hash,
+    sites::Fleet,
 };
 
 use self::{
@@ -72,6 +73,7 @@ struct Owner {
     limits: Limits,
     anonymous: Denials,
     channels: Arc<Registry>,
+    sites: Fleet,
     maintenance: Duration,
     failed: bool,
     #[cfg(test)]
@@ -90,6 +92,7 @@ impl Owner {
         origin: String,
         clock: Clock,
         channels: Arc<Registry>,
+        sites: Fleet,
     ) -> Self {
         Self {
             db,
@@ -101,6 +104,7 @@ impl Owner {
             limits: Limits::default(),
             anonymous: Denials::default(),
             channels,
+            sites,
             maintenance: Duration::ZERO,
             failed: false,
             #[cfg(test)]
