@@ -1,0 +1,184 @@
+use std::{
+    fs::{self, DirBuilder, Permissions},
+    os::unix::fs::{DirBuilderExt, PermissionsExt},
+    path::Path,
+    sync::Arc,
+    time::Duration,
+};
+
+use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
+use serde_json::json;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+    time::timeout,
+};
+use tokio_rustls::{
+    TlsAcceptor,
+    rustls::{RootCertStore, ServerConfig, crypto::aws_lc_rs, server::WebPkiClientVerifier},
+};
+
+use super::Profile;
+use crate::store::Store;
+
+fn private(path: &Path, data: impl AsRef<[u8]>) {
+    fs::write(path, data).unwrap();
+    fs::set_permissions(path, Permissions::from_mode(0o600)).unwrap();
+}
+
+fn tls_server(dir: &Path, name: &str, request_client: bool) -> TlsAcceptor {
+    let mut ca = CertificateParams::default();
+    ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let key = KeyPair::generate().unwrap();
+    let cert = ca.self_signed(&key).unwrap();
+    let mut roots = RootCertStore::empty();
+    roots.add(cert.der().clone()).unwrap();
+    private(&dir.join("ca.pem"), cert.pem());
+    let ca = Issuer::new(ca, key);
+    let client = KeyPair::generate().unwrap();
+    let certificate = CertificateParams::default()
+        .signed_by(&client, &ca)
+        .unwrap();
+    private(&dir.join("cert.pem"), certificate.pem());
+    private(&dir.join("key.pem"), client.serialize_pem());
+
+    let key = KeyPair::generate().unwrap();
+    let leaf = CertificateParams::new(vec![name.into()])
+        .unwrap()
+        .signed_by(&key, &ca)
+        .unwrap();
+    let provider = Arc::new(aws_lc_rs::default_provider());
+    let server = ServerConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .unwrap();
+    let server = if request_client {
+        server.with_client_cert_verifier(
+            WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
+                .build()
+                .unwrap(),
+        )
+    } else {
+        server.with_no_client_auth()
+    };
+    TlsAcceptor::from(Arc::new(
+        server
+            .with_single_cert(
+                vec![leaf.der().clone()],
+                key.serialize_der().try_into().unwrap(),
+            )
+            .unwrap(),
+    ))
+}
+
+async fn peer(listener: &TcpListener, acceptor: TlsAcceptor) -> bool {
+    let (stream, _) = listener.accept().await.unwrap();
+    let Ok(mut tls) = acceptor.accept(stream).await else {
+        return false;
+    };
+    let mut request = Vec::new();
+    while !request.ends_with(b"\r\n\r\n") {
+        let mut b = [0];
+        if tls.read_exact(&mut b).await.is_err() {
+            assert!(request.is_empty());
+            return false;
+        }
+        request.push(b[0]);
+    }
+    assert!(request.starts_with(b"GET /v1.53/info HTTP/1.1\r\n"));
+    assert!(tls.get_ref().1.peer_certificates().is_some());
+    let body = r#"{"ID":"test-engine"}"#;
+    tls.write_all(
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
+    true
+}
+
+#[tokio::test]
+async fn each_tls_connection_requires_both_certificates_before_http() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("store");
+    Store::init(&dir, "admin", "Synthetic registration test").unwrap();
+    let store = Store::open(&dir).unwrap();
+    let files = dir.join("connections").join("alpha");
+    DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(&files)
+        .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("https://{}", listener.local_addr().unwrap());
+    let settings = |origin: &str| {
+        private(
+            &files.join("connection.json"),
+            json!({
+                "transport":"https", "origin":origin, "expectedEngineId":"test-engine",
+                "guestRouteProvided":true,
+            })
+            .to_string(),
+        )
+    };
+    let accept = tls_server(&files, "127.0.0.1", true);
+    for invalid in [
+        "http://localhost",
+        "https://user@localhost",
+        "https://host:0",
+        "https://host/path/..",
+        "https://host//",
+        "https://host?key",
+        "https://host#",
+        "https://host\n",
+        "https://host:",
+        "https://host\\path",
+    ] {
+        settings(invalid);
+        assert!(Profile::load(&store.owner, "alpha").is_none());
+    }
+    settings(&url);
+    let profile = Profile::load(&store.owner, "alpha").unwrap();
+    // Keep the same server chain while removing the request for a
+    // client certificate. No previous handshake is sufficient.
+    let no_request = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_cert_resolver(accept.config().cert_resolver.clone());
+    for (server, allowed) in [
+        (accept.clone(), true),
+        (TlsAcceptor::from(Arc::new(no_request)), false),
+        (accept, true),
+        (tls_server(&files, "127.0.0.1", true), false),
+    ] {
+        let (verified, saw_request) = timeout(Duration::from_secs(3), async {
+            tokio::join!(profile.verified(), peer(&listener, server))
+        })
+        .await
+        .unwrap();
+        assert_eq!((verified, saw_request), (allowed, allowed));
+    }
+    let wrong = tls_server(&files, "other.invalid", true);
+    let profile = Profile::load(&store.owner, "alpha").unwrap();
+    let result = tokio::join!(profile.verified(), peer(&listener, wrong));
+    assert_eq!(result, (false, false));
+    let no_auth = tls_server(&files, "127.0.0.1", false);
+    let space: String = store
+        .db
+        .query_one("SELECT id FROM spaces", [], |row| row.get(0))
+        .unwrap();
+    drop(store);
+    let request =
+        json!({"spaceId":space,"profile":"alpha","name":"Builder","placement":"external"})
+            .to_string();
+    let (outcome, sent) = tokio::join!(
+        Store::register_site(&dir, request.as_bytes()),
+        peer(&listener, no_auth)
+    );
+    assert!(outcome.is_err() && !sent);
+    let (ok, text) = Store::inspect(&dir).unwrap();
+    assert!(ok && !text.contains("Site id=") && !text.contains("test-engine"));
+}

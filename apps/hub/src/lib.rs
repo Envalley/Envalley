@@ -6,6 +6,7 @@ mod http;
 pub mod input;
 mod security;
 mod server;
+mod sites;
 pub mod store;
 
 #[cfg(test)]

@@ -289,6 +289,7 @@ pub fn inspect(db: &Connection, expected_history: &str, output: &mut String) -> 
 const CREDENTIALS: &[&str] = &["session", "token", "automation", "ssh_key", "invitation"];
 const ACTIONS: &[&str] = &[
     "initialize",
+    "register_site",
     "reset_password",
     "sign_in",
     "sign_out",

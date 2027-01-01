@@ -12,8 +12,10 @@ argon2 = "0.5.3"
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
 base64 = "0.22"
 getrandom = "0.4"
+hickory-resolver = "0.26"
+http-body-util = "0.1.5"
 httpdate = "1"
-hyper = { version = "1", features = ["server", "http1"] }
+hyper = { version = "1", features = ["server", "http1", "client"] }
 hyper-util = { version = "0.1.23", features = ["tokio", "service"] }
 rusqlite = { version = "0.44.0", default-features = false, features = ["bundled", "cache"] }
 rustix = { version = "1.1.7", features = ["fs", "net", "process", "termios", "time"] }
@@ -22,17 +24,20 @@ serde_json = "1"
 sha2 = "0.10"
 ssh-key = { version = "0.6.7", default-features = false, features = ["std"] }
 subtle = "2.6"
-time = { version = "0.3", features = ["formatting"] }
+time = { version = "0.3", features = ["formatting", "parsing"] }
 tokio = { version = "1.54.1", features = ["io-util", "macros", "net", "rt", "signal", "sync", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
 unicode-normalization = "0.1"
 url = "2.5"
 
 [dev-dependencies]
 html5gum = { version = "0.9.2", default-features = false }
 rand_core = { version = "0.6", features = ["getrandom"] }
+rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "pem"] }
 rustix = { version = "1.1.7", features = ["pty"] }
 ssh-key = { version = "0.6.7", default-features = false, features = ["std", "ed25519", "getrandom"] }
 tempfile = "3.27.0"
+tokio = { version = "1.54.1", features = ["test-util"] }
 tower = { version = "0.5.3", features = ["util"] }
 
 [lints.rust]

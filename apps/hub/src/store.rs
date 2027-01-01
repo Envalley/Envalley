@@ -1,4 +1,5 @@
 mod installation;
+mod registration;
 mod validation;
 
 use std::{fmt::Write, path::Path};
@@ -6,8 +7,8 @@ use std::{fmt::Write, path::Path};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, MAIN_DB, OpenFlags, Transaction, TransactionBehavior, params};
 
-pub(crate) use self::installation::DirectoryLock;
 use self::installation::Installation;
+pub(crate) use self::installation::{DirectoryLock, ProfileDir};
 use crate::{Status, access, audit, security};
 
 const DATABASE: &str = "hub.sqlite3";
@@ -160,7 +161,16 @@ impl Store {
         };
         let state = validation::consistent(&db, &local.record, wal_header);
         let mut records = String::new();
-        let complete = recorded_access(&db, &local.record.history_id, &mut records).is_ok();
+        let mut complete = recorded_access(&db, &local.record.history_id, &mut records).is_ok();
+        if state.is_ok() {
+            complete &= append_records(
+                &db,
+                "Site",
+                "SELECT id, space_id FROM sites ORDER BY id",
+                &mut records,
+            )
+            .unwrap_or(false);
+        }
         close_read_only(db, &local, remove_shm)?;
         let _ = local.owner.unlock();
         let consistent = state.is_ok() && complete;

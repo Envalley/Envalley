@@ -48,8 +48,7 @@ fn report_result(output: impl Write + Send + 'static, line: String) -> Result<()
 
 async fn run() -> Result<ExitCode> {
     let args: Vec<_> = env::args_os().skip(1).collect();
-    let usage =
-        "Usage: envalley-hub <init|serve|inspect> DIR or envalley-hub reset-password DIR LOGIN";
+    let usage = "Usage: envalley-hub <init|serve|register-site> DIR, inspect DIR [--site] or reset-password DIR LOGIN";
     let action = args.first().and_then(|v| v.to_str()).context(usage)?;
     let dir = Path::new(args.get(1).filter(|s| !s.is_empty()).context(usage)?);
     let path = dir.display();
@@ -61,6 +60,20 @@ async fn run() -> Result<ExitCode> {
                 io::stdout(),
                 format!("Initialized {path}. Run envalley-hub serve DIR to start the Hub."),
             );
+        }
+        ("register-site", 2) => {
+            let body = input::site()?;
+            let result = Store::register_site(dir, &body).await?;
+            report_result(io::stdout(), result).context(
+                "Cannot confirm registration output. Check inspect DIR --site before retrying",
+            )?;
+        }
+        ("inspect", 3) if args[2] == "--site" => {
+            let (ok, text) = Store::inspect_site(dir, &input::site()?)?;
+            report_result(io::stdout(), text).context("Cannot confirm site inspection output")?;
+            if !ok {
+                return Ok(ExitCode::from(2));
+            }
         }
         ("inspect", 2) => {
             let (ok, text) = Store::inspect(dir).context("Cannot inspect the installation")?;
