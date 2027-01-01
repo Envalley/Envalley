@@ -52,6 +52,15 @@ pub fn install_panic_handler() {
     std::panic::set_hook(Box::new(|_| alert("envalley-hub: Internal error")));
 }
 
+/// Decode a strict UTF-8 JSON object without accepting positional arrays.
+pub(crate) fn json_object<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Option<T> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    if text.trim_ascii_start().as_bytes().first() != Some(&b'{') {
+        return None;
+    }
+    serde_json::from_str(text).ok()
+}
+
 pub use access::Hub;
 pub use server::serve;
 

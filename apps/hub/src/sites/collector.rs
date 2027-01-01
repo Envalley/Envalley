@@ -10,13 +10,14 @@ use tokio::{
     runtime::Builder,
     sync::watch,
     task::JoinSet,
-    time::{Instant, MissedTickBehavior, interval_at},
+    time::{Instant, MissedTickBehavior, interval},
 };
 
 use super::{
     Profile,
     engine::Failure,
     observation::{Observation, Slot},
+    profile::Dns,
 };
 use crate::{
     access::clock::{Clock, Time},
@@ -112,9 +113,10 @@ async fn run(
     mut stop: watch::Receiver<()>,
     mut lost: watch::Receiver<()>,
 ) -> Result<()> {
+    let dns = Arc::new(Dns::default());
     let mut tasks = JoinSet::new();
     for (slot, profile) in jobs {
-        tasks.spawn(poll(slot, profile, clock.clone()));
+        tasks.spawn(poll(slot, profile, dns.clone(), clock.clone()));
     }
     tokio::select! {
         biased;
@@ -126,30 +128,23 @@ async fn run(
     Ok(())
 }
 
-pub(super) async fn poll(slot: Arc<Slot>, profile: Option<Profile>, clock: Clock) {
-    let mut due = Instant::now();
-    let mut timer = interval_at(due, PERIOD);
+pub(super) async fn poll(slot: Arc<Slot>, profile: Option<Profile>, dns: Arc<Dns>, clock: Clock) {
+    let mut timer = interval(PERIOD);
     timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut last_boot: Option<Duration> = None;
     loop {
         let tick = timer.tick().await;
+        let now = Instant::now();
         let boot = clock.read().boot;
-        let late = tick.saturating_duration_since(due);
-        let missed =
-            late >= PERIOD || last_boot.is_some_and(|prev| boot.saturating_sub(prev) >= PERIOD * 2);
-        let steps = (late.as_nanos() / PERIOD.as_nanos()) + 1;
-        due = due
-            .checked_add(Duration::from_nanos(
-                u64::try_from(steps.saturating_mul(PERIOD.as_nanos())).unwrap_or(u64::MAX),
-            ))
-            .unwrap_or(tick + PERIOD);
+        let missed = now.saturating_duration_since(tick) >= PERIOD
+            || last_boot.is_some_and(|prev| boot.saturating_sub(prev) >= PERIOD * 2);
         last_boot = Some(boot);
         if missed {
             slot.break_pair();
         }
         let ticket = slot.start();
         let result = match &profile {
-            Some(p) => p.observe(&clock).await,
+            Some(p) => p.observe(&clock, &dns).await,
             None => Err(Failure::Unverified),
         };
         ticket.finish(result, clock.read());

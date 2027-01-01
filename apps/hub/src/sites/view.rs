@@ -1,13 +1,12 @@
 //! Space-scoped snapshots only. No endpoint, provider ID or credential
 //! is present in any type handed to the HTTP serializer.
 use serde::Serialize;
-use serde_json::{Value, json};
 use time::format_description::well_known::Rfc3339;
 
 use super::{
     Fleet, Selection,
     observation::{Capabilities, MAX_SAFE, Observation, Snapshot, State},
-    selection::{LINUX, Preset, Release},
+    selection::{LINUX, Preset, Release, Settings},
 };
 use crate::{
     access::{
@@ -67,11 +66,35 @@ struct Readings {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+pub(crate) struct SelectionResult {
+    space_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    membership_id: Option<String>,
+    site_id: String,
+    run_id: String,
+    release_id: &'static str,
+    preset_id: Option<String>,
+    effective: Settings,
+    sequence: u64,
+    checked_at: String,
+    compatible: bool,
+    blockers: Vec<&'static str>,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Number {
+    Int(u64),
+    Float(f64),
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct Reading {
     source: &'static str,
     scope: &'static str,
     unit: &'static str,
-    value: Value,
+    value: Option<Number>,
     measured_at: Option<String>,
     received_at: Option<String>,
     age_ms: Option<u64>,
@@ -83,7 +106,7 @@ fn unknown(scope: &'static str, unit: &'static str) -> Reading {
         source: "unavailable",
         scope,
         unit,
-        value: Value::Null,
+        value: None,
         measured_at: None,
         received_at: None,
         age_ms: None,
@@ -107,7 +130,7 @@ impl Snapshot {
                 source: "dockerInfo",
                 scope: "engine",
                 unit,
-                value: value.into(),
+                value: Some(Number::Int(value)),
                 received_at: Some(received_at.clone()),
                 age_ms: Some(age_ms),
                 measured_at: None,
@@ -120,7 +143,7 @@ impl Snapshot {
                 source: "dockerStats",
                 scope: "container",
                 unit: "percentOfOneCpu",
-                value: cpu.percent.into(),
+                value: Some(Number::Float(cpu.percent)),
                 measured_at: Some(cpu.measured.format(&Rfc3339).map_err(|_| UNAVAILABLE)?),
                 received_at: Some(security::timestamp(cpu.received.utc)?),
                 age_ms: Some(age(now, cpu.received)),
@@ -199,7 +222,7 @@ impl Fleet {
         space: &str,
         site: &str,
         request: &Selection,
-    ) -> Result<Value> {
+    ) -> Result<SelectionResult> {
         let effective = LINUX.effective(request)?;
         let (observation, now) = self.read(site, clock).ok_or(UNAVAILABLE)?;
         let blockers = LINUX.blockers(
@@ -207,14 +230,18 @@ impl Fleet {
             observation.snapshot.map(|s| s.info),
             effective,
         );
-        let mut result = json!({
-            "spaceId":space,"siteId":site,"runId":self.run_id,"releaseId":LINUX.release.release_id,
-            "presetId":request.preset_id,"effective":effective,"sequence":observation.sequence,
-            "checkedAt":security::timestamp(now.utc)?,"compatible":blockers.is_empty(),"blockers":blockers,
-        });
-        if let Some(id) = &request.membership_id {
-            result["membershipId"] = json!(id);
-        }
-        Ok(result)
+        Ok(SelectionResult {
+            space_id: space.to_owned(),
+            membership_id: request.membership_id.clone(),
+            site_id: site.to_owned(),
+            run_id: self.run_id.clone(),
+            release_id: &LINUX.release.release_id,
+            preset_id: request.preset_id.clone(),
+            effective,
+            sequence: observation.sequence,
+            checked_at: security::timestamp(now.utc)?,
+            compatible: blockers.is_empty(),
+            blockers,
+        })
     }
 }

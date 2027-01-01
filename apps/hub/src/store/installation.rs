@@ -341,17 +341,12 @@ fn read_record(owner: &File) -> Result<Record> {
     let mut bytes = Vec::new();
     file.take(4097).read_to_end(&mut bytes)?;
     ensure!(bytes.len() <= 4096, "Oversized installation.json");
-    let text = std::str::from_utf8(&bytes)
-        .ok()
-        .context("Invalid installation.json")?;
     ensure!(
-        text.trim_ascii_start().as_bytes().first() == Some(&b'{'),
+        bytes.trim_ascii_start().first() == Some(&b'{'),
         "Expected a JSON object in installation.json"
     );
     // Parse errors may contain arbitrary text from an invalid local record.
-    let record: Record = serde_json::from_str(text)
-        .ok()
-        .context("Invalid installation.json")?;
+    let record: Record = crate::json_object(&bytes).context("Invalid installation.json")?;
     ensure!(
         security::valid_id(&record.store_id) && security::valid_id(&record.history_id),
         "Invalid installation identifiers"

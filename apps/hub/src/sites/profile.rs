@@ -1,13 +1,16 @@
 use std::{
+    fs,
     net::IpAddr,
+    os::unix::fs::MetadataExt,
     path::Path,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
+    time::{Duration, Instant, SystemTime},
 };
 
-use hickory_resolver::TokioResolver;
+use hickory_resolver::{TokioResolver, config::LookupIpStrategy};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tokio::net::TcpStream;
@@ -72,11 +75,7 @@ impl Profile {
     pub(crate) fn load(owner: &DirectoryLock, name: &str) -> Option<Self> {
         let directory = owner.profile(name)?;
         let bytes = directory.read("connection.json", 16 * 1024)?;
-        let text = std::str::from_utf8(&bytes).ok()?;
-        if text.trim_ascii_start().as_bytes().first() != Some(&b'{') {
-            return None;
-        }
-        let settings: Settings = serde_json::from_str(text).ok()?;
+        let settings: Settings = crate::json_object(&bytes)?;
         let expected = fingerprint(&settings.expected_engine_id)?;
         if let Some(id) = &settings.stats_container_id
             && (id.len() != 64 || !id.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')))
@@ -107,6 +106,91 @@ impl Profile {
     }
 }
 
+type FileStamp = Option<(Option<SystemTime>, u64, u64)>;
+
+#[derive(PartialEq, Eq)]
+struct ResolverStamp {
+    resolv: FileStamp,
+    hosts: FileStamp,
+}
+
+impl ResolverStamp {
+    fn read() -> Self {
+        let stat = |path: &str| {
+            fs::metadata(path)
+                .ok()
+                .map(|m| (m.modified().ok(), m.len(), m.ino()))
+        };
+        Self {
+            resolv: stat("/etc/resolv.conf"),
+            hosts: stat("/etc/hosts"),
+        }
+    }
+}
+
+struct CachedResolver {
+    resolver: Arc<TokioResolver>,
+    stamp: ResolverStamp,
+    checked: Instant,
+}
+
+// One shared lazy DNS resolver per collector runtime. Rebuilds only when
+// uninitialized or after /etc/resolv.conf or /etc/hosts metadata changes,
+// preserving TTL caching and avoiding per-poll synchronous config reads.
+#[derive(Default)]
+pub(super) struct Dns(Mutex<Option<CachedResolver>>);
+
+impl Dns {
+    pub(super) fn resolver(&self) -> Result<Arc<TokioResolver>, Failure> {
+        let mut guard = self.0.lock().unwrap();
+        let now = Instant::now();
+        if let Some(cached) = guard.as_mut() {
+            if now.saturating_duration_since(cached.checked) < Duration::from_secs(1) {
+                return Ok(cached.resolver.clone());
+            }
+            let stamp = ResolverStamp::read();
+            if stamp == cached.stamp {
+                cached.checked = now;
+                return Ok(cached.resolver.clone());
+            }
+        }
+        let stamp = ResolverStamp::read();
+        let mut builder = TokioResolver::builder_tokio().map_err(|_| Failure::Offline)?;
+        builder.options_mut().ip_strategy = LookupIpStrategy::Ipv4AndIpv6;
+        let resolver = Arc::new(builder.build().map_err(|_| Failure::Offline)?);
+        *guard = Some(CachedResolver {
+            resolver: resolver.clone(),
+            stamp,
+            checked: now,
+        });
+        Ok(resolver)
+    }
+
+    pub(super) async fn lookup(&self, host: &str) -> Result<Vec<IpAddr>, Failure> {
+        let resolver = self.resolver()?;
+        match resolver.lookup_ip(host).await {
+            Ok(ips) => {
+                let list: Vec<IpAddr> = ips.iter().collect();
+                if list.is_empty() {
+                    Err(Failure::Offline)
+                } else {
+                    Ok(list)
+                }
+            }
+            Err(_) => {
+                // Force a fresh metadata check on the next attempt in case
+                // resolv.conf or hosts changed within the last second.
+                if let Some(cached) = self.0.lock().unwrap().as_mut() {
+                    cached.checked = Instant::now()
+                        .checked_sub(Duration::from_secs(1))
+                        .unwrap_or(cached.checked);
+                }
+                Err(Failure::Offline)
+            }
+        }
+    }
+}
+
 enum Target {
     Ip(IpAddr),
     Name(String),
@@ -114,7 +198,7 @@ enum Target {
 
 #[cfg(test)]
 pub(super) type ResolverHook =
-    Arc<dyn Fn(&str) -> std::result::Result<IpAddr, Failure> + Send + Sync>;
+    Arc<dyn Fn(&str) -> std::result::Result<Vec<IpAddr>, Failure> + Send + Sync>;
 
 pub(super) struct Https {
     pub authority: String,
@@ -195,24 +279,29 @@ impl Https {
         })
     }
 
-    pub(super) async fn connect(&self) -> Result<TlsStream<TcpStream>, Failure> {
-        let ip = match &self.target {
-            Target::Ip(ip) => *ip,
+    pub(super) async fn connect(&self, dns: &Dns) -> Result<TlsStream<TcpStream>, Failure> {
+        let ips = match &self.target {
+            Target::Ip(ip) => vec![*ip],
             Target::Name(host) => {
                 #[cfg(test)]
                 let resolved = if let Some(resolve) = &self.resolve_override {
                     resolve(host)?
                 } else {
-                    resolve_host(host).await?
+                    dns.lookup(host).await?
                 };
                 #[cfg(not(test))]
-                let resolved = resolve_host(host).await?;
+                let resolved = dns.lookup(host).await?;
                 resolved
             }
         };
-        let socket = TcpStream::connect((ip, self.port))
-            .await
-            .map_err(|_| Failure::Offline)?;
+        let mut socket = None;
+        for ip in ips {
+            if let Ok(stream) = TcpStream::connect((ip, self.port)).await {
+                socket = Some(stream);
+                break;
+            }
+        }
+        let socket = socket.ok_or(Failure::Offline)?;
         let identity = Arc::new(ClientIdentity {
             key: self.key.clone(),
             selected: AtomicBool::new(false),
@@ -238,20 +327,4 @@ impl Https {
         }
         Ok(tls)
     }
-}
-
-async fn resolve_host(host: &str) -> Result<IpAddr, Failure> {
-    // Use cancellable DNS sockets and read system resolver config per attempt
-    // so a transient startup DNS failure stays Offline and recovers cleanly.
-    let resolver = TokioResolver::builder_tokio()
-        .map_err(|_| Failure::Offline)?
-        .build()
-        .map_err(|_| Failure::Offline)?;
-    resolver
-        .lookup_ip(host)
-        .await
-        .map_err(|_| Failure::Offline)?
-        .iter()
-        .next()
-        .ok_or(Failure::Offline)
 }

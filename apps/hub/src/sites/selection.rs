@@ -1,7 +1,6 @@
 use std::sync::LazyLock;
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use super::observation::{Info, State};
@@ -35,10 +34,49 @@ pub(super) struct Release {
     architecture: String,
     parameters: Parameters,
     requirements: Requirements,
-    storage: Value,
+    storage: Storage,
     network: String,
-    access: Value,
-    lifecycle: Value,
+    access: Access,
+    lifecycle: Lifecycle,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Storage {
+    #[serde(rename = "type")]
+    kind: String,
+    mount: String,
+    preserved_on_rebuild: Vec<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Access {
+    user: String,
+    file_roots: Vec<String>,
+    requires: Vec<String>,
+    ssh_requires: Vec<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Lifecycle {
+    available: Vec<String>,
+    unavailable: Unavailable,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Unavailable {
+    create: String,
+    start: String,
+    stop: String,
+    restart: String,
+    rebuild: String,
+    delete: String,
+    web_terminal: String,
+    ssh: String,
+    files: String,
 }
 
 #[derive(Deserialize, Serialize)]

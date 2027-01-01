@@ -37,13 +37,7 @@ struct Input<'a> {
 
 impl Input<'_> {
     fn json<T: DeserializeOwned>(&self) -> Result<T> {
-        // Serde structs also accept positional sequences. This API only
-        // admits objects and decodes directly to reject duplicate fields.
-        let text = std::str::from_utf8(self.bytes).map_err(|_| BAD_REQUEST)?;
-        if text.trim_ascii_start().as_bytes().first() != Some(&b'{') {
-            return Err(BAD_REQUEST);
-        }
-        serde_json::from_str(text).map_err(|_| BAD_REQUEST)
+        crate::json_object(self.bytes).ok_or(BAD_REQUEST)
     }
 
     fn id(&self) -> String {
@@ -293,6 +287,7 @@ impl App {
         match result {
             Ok(api::Response::Ok(value)) => Json(value).into_response(),
             Ok(api::Response::Sites(list)) => Json(list).into_response(),
+            Ok(api::Response::Validation(result)) => Json(result).into_response(),
             Ok(api::Response::Done) => StatusCode::NO_CONTENT.into_response(),
             Ok(api::Response::Created(value)) => (StatusCode::CREATED, Json(value)).into_response(),
             Ok(api::Response::Session {

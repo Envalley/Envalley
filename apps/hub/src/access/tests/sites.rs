@@ -477,3 +477,120 @@ async fn strict_validation_requests_and_audit_outcomes() {
     hub.shutdown().await.unwrap();
     assert!(Store::inspect(&store.root.path().join("data")).unwrap().0);
 }
+
+#[tokio::test]
+async fn swapped_engine_and_tampered_profile_fingerprint_never_rebind_or_leak() {
+    let store = Installation::new();
+    let hub = store.start();
+    let visitor = Client::new(&hub);
+    let admin = visitor.login("admin", &store.password).await;
+    let team = admin.team("Studio").await;
+    hub.shutdown().await.unwrap();
+
+    let (swapped_id, swapped_engine) = register(&store, &team, "alpha").await;
+    let (healthy_id, healthy_engine) = register(&store, &team, "beta").await;
+
+    // Case 1: Live Engine swap (alpha replies with a different ID and altered fields).
+    let (mut hub, _) = store.timed();
+    timeout(LIMIT, async {
+        complete_info(&healthy_engine, "beta").await;
+        let mut conn = info(&swapped_engine).await;
+        let body = json!({
+            "ID":"replacement-engine",
+            "OSType":"linux",
+            "Architecture":"x86_64",
+            "NCPU":16,
+            "MemTotal":17179869184u64,
+            "CpuCfsPeriod":true,
+            "CpuCfsQuota":true,
+            "MemoryLimit":true,
+            "Name":"leaked-replacement-marker"
+        })
+        .to_string();
+        conn.write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(conn.read(&mut [0]).await.unwrap(), 0);
+        hub.freeze_sites();
+    })
+    .await
+    .unwrap();
+
+    let admin = Client::new(&hub).login("admin", &store.password).await;
+    let list_path = format!("/spaces/{team}/sites");
+    let data = admin.get(&list_path).await;
+    assert!(!data.to_string().contains("leaked-replacement-marker"));
+    assert!(!data.to_string().contains("replacement-engine"));
+    let items = data["items"].as_array().unwrap();
+    let alpha = items.iter().find(|item| id(item) == swapped_id).unwrap();
+    let beta = items.iter().find(|item| id(item) == healthy_id).unwrap();
+    assert_eq!(alpha["state"], "unverified");
+    assert_eq!(alpha["blockers"], json!(["unverified"]));
+    assert!(alpha["snapshot"].is_null());
+    assert_eq!(beta["state"], "online");
+    let check = admin
+        .call(
+            "POST",
+            &format!("{list_path}/{swapped_id}/validate"),
+            validation(&data),
+            200,
+        )
+        .await;
+    assert_eq!(check["compatible"], false);
+    assert_eq!(check["blockers"], json!(["unverified"]));
+    hub.shutdown().await.unwrap();
+
+    // Case 2: Restart after editing connection.json's expectedEngineId to match
+    // the replacement Engine. DB engine_fingerprint must reject the tampered
+    // profile without connecting to alpha's socket while beta stays online.
+    let profile_file = store
+        .root
+        .path()
+        .join("data/connections/alpha/connection.json");
+    let raw = fs::read_to_string(&profile_file).unwrap();
+    fs::write(
+        &profile_file,
+        raw.replace("\"alpha\"", "\"replacement-engine\""),
+    )
+    .unwrap();
+    fs::set_permissions(&profile_file, Permissions::from_mode(0o600)).unwrap();
+
+    let (mut hub, _) = store.timed();
+    timeout(LIMIT, async {
+        complete_info(&healthy_engine, "beta").await;
+        hub.freeze_sites();
+    })
+    .await
+    .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), swapped_engine.accept())
+            .await
+            .is_err()
+    );
+    let admin = Client::new(&hub).login("admin", &store.password).await;
+    let data = admin.get(&list_path).await;
+    let items = data["items"].as_array().unwrap();
+    let alpha = items.iter().find(|item| id(item) == swapped_id).unwrap();
+    let beta = items.iter().find(|item| id(item) == healthy_id).unwrap();
+    assert_eq!(alpha["state"], "unverified");
+    assert_eq!(alpha["blockers"], json!(["unverified"]));
+    assert!(alpha["snapshot"].is_null());
+    assert_eq!(beta["state"], "online");
+    let check = admin
+        .call(
+            "POST",
+            &format!("{list_path}/{swapped_id}/validate"),
+            validation(&data),
+            200,
+        )
+        .await;
+    assert_eq!(check["compatible"], false);
+    assert_eq!(check["blockers"], json!(["unverified"]));
+    hub.shutdown().await.unwrap();
+}

@@ -19,7 +19,7 @@ use crate::{
         collector::poll,
         engine::Failure,
         observation::{Info, Point, Sample, Slot, State},
-        profile::{Endpoint, Profile, fingerprint},
+        profile::{Dns, Endpoint, Profile, fingerprint},
     },
 };
 
@@ -41,7 +41,12 @@ fn point(ms: u64, usage: u64) -> Point {
 
 fn sample(ms: u64, usage: u64) -> Sample {
     Sample {
-        info: Info::parse(br#"{"OSType":"linux","NCPU":2}"#, true).unwrap(),
+        info: Info::parse(
+            br#"{"ID":"test-engine","OSType":"linux","NCPU":2}"#,
+            fingerprint("test-engine").unwrap(),
+            true,
+        )
+        .unwrap(),
         received: at(ms),
         point: Some(point(ms, usage)),
     }
@@ -88,9 +93,19 @@ fn cpu_uses_source_intervals_integer_deltas_and_only_authorized_linux_points() {
         body.replace("2026", "0001"),
         body.replace("read", "preread"),
         body.replace(r#"{"total_usage":150000000}"#, "[150000000]"),
+        r#"["expected","linux","2026-03-01T04:05:06Z",{"cpu_usage":{"total_usage":150000000}}]"#
+            .into(),
     ] {
         assert!(parse(&invalid).is_none());
     }
+    assert!(
+        Info::parse(
+            br#"["test-engine","linux"]"#,
+            fingerprint("test-engine").unwrap(),
+            true
+        )
+        .is_none()
+    );
 }
 
 #[test]
@@ -160,7 +175,8 @@ fn freshness_failure_recovery_and_late_results_follow_the_slot_not_calendar_time
     let mut partial = sample(32_000, 2000);
     partial.point = None;
     partial.info = Info::parse(
-        br#"{"NCPU":-1,"CpuCfsPeriod":"yes","CpuCfsQuota":false,"MemTotal":9007199254740992}"#,
+        br#"{"ID":"test-engine","NCPU":-1,"CpuCfsPeriod":"yes","CpuCfsQuota":false,"MemTotal":9007199254740992}"#,
+        fingerprint("test-engine").unwrap(),
         false,
     )
     .unwrap();
@@ -258,8 +274,9 @@ async fn stats_never_reconnect_or_precede_a_verified_linux_info() {
                 }
             }
         };
+        let dns = Dns::default();
         let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
-            tokio::join!(profile.observe(&clock), server)
+            tokio::join!(profile.observe(&clock, &dns), server)
         })
         .await
         .unwrap();
@@ -294,9 +311,23 @@ async fn a_missed_poll_breaks_the_cpu_pair_until_the_next_reading() {
     let clock = Clock {
         controlled: Some(time.clone()),
     };
-    let task = tokio::spawn(poll(slot.clone(), Some(profile), clock.clone()));
+    let dns = Arc::new(Dns::default());
+    let task = tokio::spawn(poll(
+        slot.clone(),
+        Some(profile),
+        dns.clone(),
+        clock.clone(),
+    ));
     let serve = async {
-        for (sec, usage) in [(10u64, 10), (5, 5), (31, 31), (45, 45), (80, 80)] {
+        for (sec, usage) in [
+            (10u64, 10),
+            (31, 31),
+            (45, 45),
+            (40, 40),
+            (90, 90),
+            (105, 105),
+            (140, 140),
+        ] {
             let (mut connection, _) = listener.accept().await.unwrap();
             request(&mut connection, "/v1.53/info").await;
             reply(&mut connection, "200 OK", INFO).await;
@@ -314,14 +345,18 @@ async fn a_missed_poll_breaks_the_cpu_pair_until_the_next_reading() {
     let check = async {
         for (sequence, ms, delta, expected) in [
             (1, 0, 0, None),
-            // Missed tick + old source timestamp: latest_read must still reject it.
+            // 31s pause skips a tick: breaks pair even with fresh reading.
             (2, 31_000, 31_000, None),
-            // Next tick starts a fresh base after the gap (no pairing against seq 1).
-            (3, 45_000, 14_000, None),
-            // Consecutive tick computes CPU against seq 3.
-            (4, 60_000, 15_000, Some(100.0)),
-            // System suspend (boot jumps 35s while monotonic only advances 15s) breaks the pair.
-            (5, 95_000, 15_000, None),
+            // Recovery tick at 45s MUST pair against seq 2 without spurious break.
+            (3, 45_000, 14_000, Some(100.0)),
+            // Another 31s pause + old timestamp (40 < 45): latest_read rejects it.
+            (4, 76_000, 31_000, None),
+            // Fresh timestamp after rejected old timestamp starts a new base (no pairing).
+            (5, 90_000, 14_000, None),
+            // Consecutive tick computes CPU against seq 5.
+            (6, 105_000, 15_000, Some(100.0)),
+            // System suspend (boot jumps 35s while monotonic only advances 15s) breaks pair.
+            (7, 140_000, 15_000, None),
         ] {
             *time.lock().unwrap() = at(ms);
             advance(Duration::from_millis(delta)).await;
@@ -333,6 +368,52 @@ async fn a_missed_poll_breaks_the_cpu_pair_until_the_next_reading() {
     };
     tokio::join!(serve, check);
     task.abort();
+
+    // Delayed tick (29s, not skipped) followed by 16.1s pause to 45.1s (skips 45s tick
+    // while boot delta is only 16.1s < 30s) must break the pair immediately on seq 3
+    // and recover on seq 4 at 60s.
+    let socket2 = dir.path().join("socket2");
+    let listener2 = UnixListener::bind(&socket2).unwrap();
+    let profile2 = unix(socket2.to_str().unwrap(), Some(id.clone()));
+    let slot2 = Arc::new(Slot::default());
+    let time2 = Arc::new(Mutex::new(at(0)));
+    let clock2 = Clock {
+        controlled: Some(time2.clone()),
+    };
+    let task2 = tokio::spawn(poll(slot2.clone(), Some(profile2), dns, clock2.clone()));
+    let serve2 = async {
+        for sec in [0u64, 29, 45, 60] {
+            let (mut connection, _) = listener2.accept().await.unwrap();
+            request(&mut connection, "/v1.53/info").await;
+            reply(&mut connection, "200 OK", INFO).await;
+            request(
+                &mut connection,
+                &format!("/v1.53/containers/{id}/stats?stream=false&one-shot=true"),
+            )
+            .await;
+            let read = format!("2026-05-01T05:{:02}:{:02}Z", 30 + sec / 60, sec % 60);
+            let stats = serde_json::json!({"id":id,"read":read,
+                "os_type":"linux","cpu_stats":{"cpu_usage":{"total_usage":sec * 1_000_000_000u64}}});
+            reply(&mut connection, "200 OK", stats.to_string()).await;
+        }
+    };
+    let check2 = async {
+        for (sequence, ms, delta, expected) in [
+            (1, 0, 0, None),
+            (2, 29_000, 29_000, Some(100.0)),
+            (3, 45_100, 16_100, None),
+            (4, 60_000, 14_900, Some(100.0)),
+        ] {
+            *time2.lock().unwrap() = at(ms);
+            advance(Duration::from_millis(delta)).await;
+            until(|| slot2.read(&clock2).0.sequence == sequence).await;
+            let snapshot = slot2.read(&clock2).0.snapshot.unwrap();
+            assert_eq!(snapshot.sequence, sequence);
+            assert_eq!(snapshot.cpu.map(|cpu| cpu.percent), expected);
+        }
+    };
+    tokio::join!(serve2, check2);
+    task2.abort();
 
     // Even when two stats arrive 44.2s apart, an expired 45s info gap breaks the pair.
     let slot = Slot::default();
@@ -365,6 +446,7 @@ async fn independent_slow_engines_skip_missed_ticks_and_do_not_queue_behind_each
         };
         let starts = Arc::new(AtomicUsize::new(0));
         let begin = Instant::now();
+        let dns = Arc::new(Dns::default());
         for n in 0..count {
             let socket = dir.path().join(format!("{n}"));
             let listener = UnixListener::bind(&socket).unwrap();
@@ -373,6 +455,7 @@ async fn independent_slow_engines_skip_missed_ticks_and_do_not_queue_behind_each
             tasks.spawn(poll(
                 slot,
                 Some(unix(socket.to_str().unwrap(), None)),
+                dns.clone(),
                 clock.clone(),
             ));
             let arrivals = starts.clone();
@@ -430,9 +513,15 @@ async fn invalid_chunks_and_non_utf8_info_are_unverified() {
     let listener = UnixListener::bind(&socket).unwrap();
     let profile = unix(socket.to_str().unwrap(), None);
     let clock = Clock::default();
-    for mode in ["chunked", "unknown-utf8", "ignored-utf8"] {
+    let dns = Dns::default();
+    for mode in ["chunked", "unknown-utf8", "ignored-utf8", "banner"] {
         let server = async {
             let (mut connection, _) = listener.accept().await.unwrap();
+            if mode == "banner" {
+                let _ = connection.write_all(b"SSH-2.0-test\r\n").await;
+                let _ = connection.shutdown().await;
+                return;
+            }
             request(&mut connection, "/v1.53/info").await;
             match mode {
                 "chunked" => {
@@ -459,7 +548,7 @@ async fn invalid_chunks_and_non_utf8_info_are_unverified() {
                 }
             }
         };
-        let (result, ()) = tokio::join!(profile.observe(&clock), server);
+        let (result, ()) = tokio::join!(profile.observe(&clock, &dns), server);
         assert_eq!(result.err(), Some(Failure::Unverified));
     }
 }
@@ -486,7 +575,8 @@ async fn bounded_headers_and_body_reject_even_a_valid_id_beyond_the_limit() {
             request(&mut connection, "/v1.53/info").await;
             let _ = connection.write_all(response.as_bytes()).await;
         };
-        let (result, ()) = tokio::join!(profile.observe(&clock), server);
+        let dns = Dns::default();
+        let (result, ()) = tokio::join!(profile.observe(&clock, &dns), server);
         assert_eq!(result.is_ok(), allowed);
     }
 }
@@ -572,8 +662,9 @@ async fn incomplete_responses_expire_and_optional_timeout_keeps_only_info() {
             };
             advance(Duration::from_millis(duration)).await;
         };
+        let dns = Dns::default();
         let begin = Instant::now();
-        let (result, (), ()) = tokio::join!(profile.observe(&clock), server, wait);
+        let (result, (), ()) = tokio::join!(profile.observe(&clock, &dns), server, wait);
         if mode == "stats" || mode == "stats-at-budget" {
             assert!(result.unwrap().point.is_none());
             if mode == "stats" {

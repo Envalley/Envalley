@@ -7,7 +7,7 @@ mod selection;
 mod view;
 
 pub(crate) use selection::Selection;
-pub(crate) use view::SiteList;
+pub(crate) use view::{SelectionResult, SiteList};
 
 pub(crate) use collector::{Collector, Fleet};
 

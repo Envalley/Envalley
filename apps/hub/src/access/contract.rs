@@ -4,7 +4,7 @@ use serde_json::Value;
 
 use crate::{
     security::Hash,
-    sites::{Selection, SiteList},
+    sites::{Selection, SelectionResult, SiteList},
 };
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -59,6 +59,7 @@ impl From<anyhow::Error> for Error {
 pub enum Response {
     Ok(Value),
     Sites(SiteList),
+    Validation(SelectionResult),
     Created(Value),
     Done,
     Session {

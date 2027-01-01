@@ -55,6 +55,6 @@ impl Owner {
         event.grant = Some(grant);
         self.sites
             .validate(&self.clock, space, site, &request)
-            .map(Response::Ok)
+            .map(Response::Validation)
     }
 }

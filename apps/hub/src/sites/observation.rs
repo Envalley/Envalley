@@ -3,8 +3,11 @@ use std::{sync::Mutex, time::Duration};
 use serde::{Deserialize, Serialize, de::IgnoredAny};
 use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
 
-use super::engine::Failure;
-use crate::access::clock::{Clock, Time};
+use super::{engine::Failure, profile::fingerprint};
+use crate::{
+    access::clock::{Clock, Time},
+    security::Hash,
+};
 
 pub(super) const FRESH: Duration = Duration::from_secs(45);
 pub(super) const MAX_SAFE: u64 = (1 << 53) - 1;
@@ -45,9 +48,11 @@ fn field<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
 }
 
 impl Info {
-    pub fn parse(bytes: &[u8], guest_route_provided: bool) -> Option<Self> {
+    pub fn parse(bytes: &[u8], expected: Hash, guest_route_provided: bool) -> Option<Self> {
         #[derive(Deserialize)]
         struct Fields {
+            #[serde(rename = "ID")]
+            id: String,
             #[serde(rename = "OSType", default, deserialize_with = "field")]
             os: Option<String>,
             #[serde(rename = "Architecture", default, deserialize_with = "field")]
@@ -63,8 +68,10 @@ impl Info {
             #[serde(rename = "MemTotal", default, deserialize_with = "field")]
             bytes: Option<u64>,
         }
-        let text = std::str::from_utf8(bytes).ok()?;
-        let fields: Fields = serde_json::from_str(text).ok()?;
+        let fields: Fields = crate::json_object(bytes)?;
+        if fingerprint(&fields.id) != Some(expected) {
+            return None;
+        }
         let known = |v: &u64| (1..=MAX_SAFE).contains(v);
         Some(Self {
             capabilities: Capabilities {
@@ -117,8 +124,7 @@ impl Point {
         struct Usage {
             total_usage: u64,
         }
-        let text = std::str::from_utf8(bytes).ok()?;
-        let stats: Stats = serde_json::from_str(text).ok()?;
+        let stats: Stats = crate::json_object(bytes)?;
         if stats.id != id || stats.os_type != "linux" {
             return None;
         }

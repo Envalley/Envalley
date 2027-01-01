@@ -10,7 +10,9 @@ use crate::{
     access::clock::{Clock, Time},
     sites::{
         Fleet, Selection,
+        engine::Failure,
         observation::{Info, Point, Sample, Slot, State},
+        profile::fingerprint,
         selection::LINUX,
     },
 };
@@ -41,9 +43,10 @@ fn shared_fixture_pins_the_actual_release_and_both_serializers() {
     let clock = Clock {
         controlled: Some(Arc::new(Mutex::new(at(18)))),
     };
+    let expected_id = fingerprint("invisible-engine").unwrap();
     for (s, usage) in [(0, 1), (15, 7_500_000_001)] {
         let sample = Sample {
-            info: Info::parse(info().to_string().as_bytes(), true).unwrap(),
+            info: Info::parse(info().to_string().as_bytes(), expected_id, true).unwrap(),
             received: at(s),
             point: Some(Point {
                 usage,
@@ -97,8 +100,9 @@ fn each_requirement_fails_independently_and_reasons_are_stable() {
             .unwrap(),
         )
         .unwrap();
+    let expected_id = fingerprint("invisible-engine").unwrap();
     let check = |value: Value, route: bool, preset: bool| {
-        let info = Info::parse(value.to_string().as_bytes(), route).unwrap();
+        let info = Info::parse(value.to_string().as_bytes(), expected_id, route).unwrap();
         LINUX.blockers(
             State::Online,
             Some(info),
@@ -156,8 +160,98 @@ fn each_requirement_fails_independently_and_reasons_are_stable() {
         (State::Stale, "stale"),
     ] {
         assert_eq!(
-            LINUX.blockers(state, Info::parse(b"{}", false), LINUX.defaults()),
+            LINUX.blockers(
+                state,
+                Info::parse(br#"{"ID":"invisible-engine"}"#, expected_id, false),
+                LINUX.defaults()
+            ),
             [reason]
         );
     }
+}
+
+#[test]
+fn offline_and_unverified_cards_preserve_last_snapshot_with_growing_age_until_reconnect() {
+    let space = "1".repeat(32);
+    let site = "4".repeat(32);
+    let slot = Arc::new(Slot::default());
+    let fleet = Fleet {
+        run_id: "3".repeat(32),
+        slots: [(site.clone(), slot.clone())].into(),
+    };
+    let base = OffsetDateTime::parse("2026-03-01T04:05:06Z", &Rfc3339).unwrap();
+    let at = |s: u64| Time {
+        utc: base.unix_timestamp() + s as i64,
+        boot: Duration::from_secs(s),
+    };
+    let time = Arc::new(Mutex::new(at(5)));
+    let clock = Clock {
+        controlled: Some(time.clone()),
+    };
+    let expected_id = fingerprint("invisible-engine").unwrap();
+    let sample = |s| Sample {
+        info: Info::parse(info().to_string().as_bytes(), expected_id, true).unwrap(),
+        received: at(s),
+        point: None,
+    };
+    slot.start().finish(Ok(sample(0)), at(0));
+    slot.start().finish(Err(Failure::Offline), at(5));
+
+    let read_card = || {
+        let list = fleet
+            .list(
+                &clock,
+                space.clone(),
+                None,
+                std::iter::once(Ok((site.clone(), "Builder".into()))),
+            )
+            .unwrap();
+        serde_json::to_value(list).unwrap()["items"][0].clone()
+    };
+    let validate = || {
+        let request: Selection = serde_json::from_value(json!({
+            "releaseId": LINUX.release.release_id,
+            "presetId": null,
+            "parameters": {}
+        }))
+        .unwrap();
+        serde_json::to_value(fleet.validate(&clock, &space, &site, &request).unwrap()).unwrap()
+    };
+
+    let offline_5s = read_card();
+    assert_eq!(offline_5s["state"], "offline");
+    assert_eq!(offline_5s["sequence"], 2);
+    assert_eq!(offline_5s["blockers"], json!(["offline"]));
+    assert_eq!(offline_5s["snapshot"]["sequence"], 1);
+    assert_eq!(offline_5s["snapshot"]["ageMs"], 5000);
+    let check_offline = validate();
+    assert_eq!(check_offline["compatible"], false);
+    assert_eq!(check_offline["blockers"], json!(["offline"]));
+
+    *time.lock().unwrap() = at(15);
+    let offline_15s = read_card();
+    assert_eq!(offline_15s["state"], "offline");
+    assert_eq!(offline_15s["snapshot"]["sequence"], 1);
+    assert_eq!(offline_15s["snapshot"]["ageMs"], 15000);
+
+    slot.start().finish(Err(Failure::Unverified), at(16));
+    *time.lock().unwrap() = at(20);
+    let unverified = read_card();
+    assert_eq!(unverified["state"], "unverified");
+    assert_eq!(unverified["sequence"], 3);
+    assert_eq!(unverified["blockers"], json!(["unverified"]));
+    assert_eq!(unverified["snapshot"]["sequence"], 1);
+    assert_eq!(unverified["snapshot"]["ageMs"], 20000);
+
+    slot.start().finish(Ok(sample(25)), at(25));
+    *time.lock().unwrap() = at(26);
+    let recovered = read_card();
+    assert_eq!(recovered["state"], "online");
+    assert_eq!(recovered["sequence"], 4);
+    assert_eq!(recovered["blockers"], json!([]));
+    assert_eq!(recovered["snapshot"]["sequence"], 4);
+    assert_eq!(recovered["snapshot"]["ageMs"], 1000);
+    let check_ok = validate();
+    assert_eq!(check_ok["compatible"], true);
+    assert_eq!(check_ok["sequence"], 4);
 }

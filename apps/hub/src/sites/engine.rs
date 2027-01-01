@@ -5,7 +5,6 @@ use axum::body::Bytes;
 use http_body_util::{BodyExt, Empty, Limited};
 use hyper::{Request, StatusCode, client::conn::http1, header};
 use hyper_util::rt::TokioIo;
-use serde::Deserialize;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::UnixStream,
@@ -14,7 +13,7 @@ use tokio::{
 
 use super::{
     observation::{Info, Point, Sample},
-    profile::{Endpoint, Profile, fingerprint},
+    profile::{Dns, Endpoint, Profile},
 };
 use crate::access::clock::{Clock, Time};
 
@@ -29,7 +28,8 @@ pub(super) enum Failure {
 
 impl Failure {
     // TLS 1.3 alerts can arrive during an HTTP read, after the handshake
-    // future has returned. Distinguish invalid data from a broken connection.
+    // future has returned. Distinguish invalid data/protocol errors from
+    // a broken connection.
     pub(super) fn transport(mut error: &(dyn Error + 'static)) -> Self {
         loop {
             if error.downcast_ref::<io::Error>().is_some_and(|e| {
@@ -37,10 +37,14 @@ impl Failure {
                     e.kind(),
                     io::ErrorKind::InvalidData | io::ErrorKind::InvalidInput
                 )
-            }) || error
-                .downcast_ref::<hyper::Error>()
-                .is_some_and(hyper::Error::is_parse)
-                || error.is::<http_body_util::LengthLimitError>()
+            }) || error.downcast_ref::<hyper::Error>().is_some_and(|e| {
+                e.is_parse()
+                    || (e.source().is_none()
+                        && !e.is_incomplete_message()
+                        && !e.is_closed()
+                        && !e.is_canceled()
+                        && !e.is_timeout())
+            }) || error.is::<http_body_util::LengthLimitError>()
             {
                 return Self::Unverified;
             }
@@ -55,6 +59,7 @@ impl Failure {
 type Result<T> = std::result::Result<T, Failure>;
 type Sender = http1::SendRequest<Empty<Bytes>>;
 
+#[derive(Clone, Copy)]
 struct Cycle<'a> {
     clock: &'a Clock,
     started: Duration,
@@ -70,14 +75,16 @@ impl Cycle<'_> {
 
 impl Profile {
     pub(crate) async fn verified(&self) -> bool {
-        self.probe(&Clock::default(), None).await.is_ok()
+        self.probe(&Clock::default(), &Dns::default(), None)
+            .await
+            .is_ok()
     }
 
-    pub(super) async fn observe(&self, clock: &Clock) -> Result<Sample> {
-        self.probe(clock, self.container.as_deref()).await
+    pub(super) async fn observe(&self, clock: &Clock, dns: &Dns) -> Result<Sample> {
+        self.probe(clock, dns, self.container.as_deref()).await
     }
 
-    async fn probe(&self, clock: &Clock, stats: Option<&str>) -> Result<Sample> {
+    async fn probe(&self, clock: &Clock, dns: &Dns, stats: Option<&str>) -> Result<Sample> {
         let start = Instant::now();
         let cycle = Cycle {
             clock,
@@ -94,7 +101,7 @@ impl Profile {
                 self.exchange(io, "localhost", cycle).await
             }
             Endpoint::Https(endpoint) => {
-                let connected = timeout_at(cycle.deadline, endpoint.connect())
+                let connected = timeout_at(cycle.deadline, endpoint.connect(dns))
                     .await
                     .map_err(|_| Failure::Offline)?;
                 if cycle.expired(cycle.clock.read()) {
@@ -116,24 +123,28 @@ impl Profile {
             .max_headers(64)
             .handshake(TokioIo::new(io))
             .await
-            .map_err(|_| Failure::Offline)?;
+            .map_err(|error| Failure::transport(&error))?;
         // Drive the socket inline. Cancellation drops it, including on
-        // timeout. A completed driver can still have a buffered reply.
+        // timeout. A completed driver can still have a buffered reply or carry
+        // an early TLS 1.3 alert / non-HTTP banner error.
         let request = self.read(&mut client, host, cycle);
         tokio::pin!(request);
         tokio::select! {
             result = &mut request => result,
-            _ = connection => request.await,
+            driver = connection => {
+                let result = request.await;
+                if matches!(result, Err(Failure::Offline))
+                    && !cycle.expired(cycle.clock.read())
+                    && let Err(error) = driver
+                {
+                    return Err(Failure::transport(&error));
+                }
+                result
+            }
         }
     }
 
     async fn read(&self, client: &mut Sender, host: &str, cycle: Cycle<'_>) -> Result<Sample> {
-        #[derive(Deserialize)]
-        struct Identity {
-            #[serde(rename = "ID")]
-            id: String,
-        }
-
         if cycle.expired(cycle.clock.read()) {
             return Err(Failure::Offline);
         }
@@ -145,12 +156,8 @@ impl Profile {
             return Err(Failure::Offline);
         }
         let bytes = response?;
-        let text = std::str::from_utf8(&bytes).map_err(|_| Failure::Unverified)?;
-        let identity: Identity = serde_json::from_str(text).map_err(|_| Failure::Unverified)?;
-        if fingerprint(&identity.id) != Some(self.expected) {
-            return Err(Failure::Unverified);
-        }
-        let info = Info::parse(&bytes, self.guest_route).ok_or(Failure::Unverified)?;
+        let info =
+            Info::parse(&bytes, self.expected, self.guest_route).ok_or(Failure::Unverified)?;
         if cycle.expired(cycle.clock.read()) {
             return Err(Failure::Offline);
         }
@@ -210,9 +217,5 @@ async fn get(client: &mut Sender, host: &str, path: &str) -> Result<Bytes> {
         .await
         .map_err(|error| Failure::transport(error.as_ref()))?
         .to_bytes();
-    let text = std::str::from_utf8(&body).map_err(|_| Failure::Unverified)?;
-    if text.trim_ascii_start().as_bytes().first() != Some(&b'{') {
-        return Err(Failure::Unverified);
-    }
     Ok(body)
 }
