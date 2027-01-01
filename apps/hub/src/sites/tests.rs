@@ -238,3 +238,52 @@ async fn check_tls_failures(listener: &TcpListener, profile: &Profile, trusted: 
     let (observed, ()) = tokio::join!(profile.observe(&clock), disconnect);
     assert_eq!(observed.err(), Some(Failure::Offline));
 }
+
+#[tokio::test]
+async fn hostname_profile_loads_without_dns_and_recovers_from_offline() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("store");
+    Store::init(&dir, "admin", "Synthetic DNS test").unwrap();
+    let store = Store::open(&dir).unwrap();
+    let files = dir.join("connections").join("named");
+    DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(&files)
+        .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let accept = tls_server(&files, "engine.example.test", true);
+    private(
+        &files.join("connection.json"),
+        json!({
+            "transport":"https",
+            "origin":format!("https://engine.example.test:{port}"),
+            "expectedEngineId":"test-engine",
+            "guestRouteProvided":true,
+        })
+        .to_string(),
+    );
+    let mut profile = Profile::load(&store.owner, "named").unwrap();
+    let ready = Arc::new(AtomicBool::new(false));
+    let flag = ready.clone();
+    if let super::profile::Endpoint::Https(https) = &mut profile.endpoint {
+        https.resolve_override = Some(Arc::new(move |host| {
+            assert_eq!(host, "engine.example.test");
+            if flag.load(Ordering::Relaxed) {
+                Ok("127.0.0.1".parse().unwrap())
+            } else {
+                Err(Failure::Offline)
+            }
+        }));
+    } else {
+        panic!("expected HTTPS profile");
+    }
+    let clock = Clock::default();
+    assert_eq!(profile.observe(&clock).await.err(), Some(Failure::Offline));
+    ready.store(true, Ordering::Relaxed);
+    let (observed, served) = tokio::join!(profile.observe(&clock), peer(&listener, accept));
+    assert!(observed.is_ok() && served);
+}

@@ -16,7 +16,7 @@ use super::{
     observation::{Info, Point, Sample},
     profile::{Endpoint, Profile, fingerprint},
 };
-use crate::access::clock::Clock;
+use crate::access::clock::{Clock, Time};
 
 const BUDGET: Duration = Duration::from_secs(5);
 const BODY_LIMIT: usize = 1024 * 1024;
@@ -32,12 +32,14 @@ impl Failure {
     // future has returned. Distinguish invalid data from a broken connection.
     pub(super) fn transport(mut error: &(dyn Error + 'static)) -> Self {
         loop {
-            if error
-                .downcast_ref::<io::Error>()
-                .is_some_and(|e| e.kind() == io::ErrorKind::InvalidData)
-                || error
-                    .downcast_ref::<hyper::Error>()
-                    .is_some_and(hyper::Error::is_parse)
+            if error.downcast_ref::<io::Error>().is_some_and(|e| {
+                matches!(
+                    e.kind(),
+                    io::ErrorKind::InvalidData | io::ErrorKind::InvalidInput
+                )
+            }) || error
+                .downcast_ref::<hyper::Error>()
+                .is_some_and(hyper::Error::is_parse)
                 || error.is::<http_body_util::LengthLimitError>()
             {
                 return Self::Unverified;
@@ -58,6 +60,12 @@ struct Cycle<'a> {
     started: Duration,
     deadline: Instant,
     stats: Option<&'a str>,
+}
+
+impl Cycle<'_> {
+    fn expired(&self, now: Time) -> bool {
+        now.boot.saturating_sub(self.started) >= BUDGET || Instant::now() >= self.deadline
+    }
 }
 
 impl Profile {
@@ -86,10 +94,13 @@ impl Profile {
                 self.exchange(io, "localhost", cycle).await
             }
             Endpoint::Https(endpoint) => {
-                let io = timeout_at(cycle.deadline, endpoint.connect())
+                let connected = timeout_at(cycle.deadline, endpoint.connect())
                     .await
-                    .map_err(|_| Failure::Offline)??;
-                self.exchange(io, &endpoint.authority, cycle).await
+                    .map_err(|_| Failure::Offline)?;
+                if cycle.expired(cycle.clock.read()) {
+                    return Err(Failure::Offline);
+                }
+                self.exchange(connected?, &endpoint.authority, cycle).await
             }
         }
     }
@@ -123,20 +134,24 @@ impl Profile {
             id: String,
         }
 
-        let expired = || cycle.clock.read().boot.saturating_sub(cycle.started) >= BUDGET;
-        if expired() {
+        if cycle.expired(cycle.clock.read()) {
             return Err(Failure::Offline);
         }
-        let bytes = timeout_at(cycle.deadline, get(client, host, "/v1.53/info"))
+        let response = timeout_at(cycle.deadline, get(client, host, "/v1.53/info"))
             .await
-            .map_err(|_| Failure::Offline)??;
+            .map_err(|_| Failure::Offline)?;
         let received = cycle.clock.read();
-        let identity: Identity = serde_json::from_slice(&bytes).map_err(|_| Failure::Unverified)?;
+        if cycle.expired(received) {
+            return Err(Failure::Offline);
+        }
+        let bytes = response?;
+        let text = std::str::from_utf8(&bytes).map_err(|_| Failure::Unverified)?;
+        let identity: Identity = serde_json::from_str(text).map_err(|_| Failure::Unverified)?;
         if fingerprint(&identity.id) != Some(self.expected) {
             return Err(Failure::Unverified);
         }
         let info = Info::parse(&bytes, self.guest_route).ok_or(Failure::Unverified)?;
-        if expired() || Instant::now() >= cycle.deadline {
+        if cycle.expired(cycle.clock.read()) {
             return Err(Failure::Offline);
         }
         let mut sample = Sample {
@@ -162,7 +177,7 @@ impl Profile {
             }
             if let Ok(Ok(bytes)) = stats
                 && end.boot.saturating_sub(received.boot) < stats_budget
-                && !expired()
+                && !cycle.expired(end)
                 && Instant::now() < deadline
             {
                 sample.point = Point::parse(&bytes, id, end);
@@ -195,7 +210,8 @@ async fn get(client: &mut Sender, host: &str, path: &str) -> Result<Bytes> {
         .await
         .map_err(|error| Failure::transport(error.as_ref()))?
         .to_bytes();
-    if body.trim_ascii_start().first() != Some(&b'{') {
+    let text = std::str::from_utf8(&body).map_err(|_| Failure::Unverified)?;
+    if text.trim_ascii_start().as_bytes().first() != Some(&b'{') {
         return Err(Failure::Unverified);
     }
     Ok(body)

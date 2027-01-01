@@ -191,17 +191,19 @@ async fn request(connection: &mut UnixStream, path: &str) {
     assert!(request.starts_with(format!("GET {path} HTTP/1.1\r\n").as_bytes()));
 }
 
-async fn reply(connection: &mut UnixStream, status: &str, body: &str) {
+async fn reply(connection: &mut UnixStream, status: &str, body: impl AsRef<[u8]>) {
+    let body = body.as_ref();
     connection
         .write_all(
             format!(
-                "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n{body}",
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n",
                 body.len()
             )
             .as_bytes(),
         )
         .await
         .unwrap();
+    connection.write_all(body).await.unwrap();
 }
 
 const INFO: &str = r#"{"ID":"test-engine","OSType":"linux","Architecture":"x86_64"}"#;
@@ -214,7 +216,9 @@ async fn stats_never_reconnect_or_precede_a_verified_linux_info() {
     let id = "b".repeat(64);
     let profile = unix(socket.to_str().unwrap(), Some(id.clone()));
     let clock = Clock::default();
-    for mode in ["wrong", "windows", "closed", "missing", "invalid", "ok"] {
+    for mode in [
+        "wrong", "windows", "closed", "missing", "invalid", "utf8", "ok",
+    ] {
         let server = async {
             let (mut connection, _) = listener.accept().await.unwrap();
             request(&mut connection, "/v1.53/info").await;
@@ -236,6 +240,11 @@ async fn stats_never_reconnect_or_precede_a_verified_linux_info() {
                     let stats = serde_json::json!({"id":id,"read":"2026-05-01T05:30:00Z",
                         "os_type":if mode=="invalid" {"windows"} else {"linux"},
                         "cpu_stats":{"cpu_usage":{"total_usage":150_000_000}}});
+                    let mut body = stats.to_string().into_bytes();
+                    if mode == "utf8" {
+                        body.pop();
+                        body.extend_from_slice(b",\"name\":\"\xff\"}");
+                    }
                     reply(
                         &mut connection,
                         if mode == "missing" {
@@ -243,7 +252,7 @@ async fn stats_never_reconnect_or_precede_a_verified_linux_info() {
                         } else {
                             "200 OK"
                         },
-                        &stats.to_string(),
+                        body,
                     )
                     .await;
                 }
@@ -271,6 +280,77 @@ async fn until(mut condition: impl FnMut() -> bool) {
         );
         yield_now().await;
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_missed_poll_breaks_the_cpu_pair_until_the_next_reading() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("socket");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let id = "a".repeat(64);
+    let profile = unix(socket.to_str().unwrap(), Some(id.clone()));
+    let slot = Arc::new(Slot::default());
+    let time = Arc::new(Mutex::new(at(0)));
+    let clock = Clock {
+        controlled: Some(time.clone()),
+    };
+    let task = tokio::spawn(poll(slot.clone(), Some(profile), clock.clone()));
+    let serve = async {
+        for (sec, usage) in [(10u64, 10), (5, 5), (31, 31), (45, 45), (80, 80)] {
+            let (mut connection, _) = listener.accept().await.unwrap();
+            request(&mut connection, "/v1.53/info").await;
+            reply(&mut connection, "200 OK", INFO).await;
+            request(
+                &mut connection,
+                &format!("/v1.53/containers/{id}/stats?stream=false&one-shot=true"),
+            )
+            .await;
+            let read = format!("2026-05-01T05:{:02}:{:02}Z", 30 + sec / 60, sec % 60);
+            let stats = serde_json::json!({"id":id,"read":read,
+                "os_type":"linux","cpu_stats":{"cpu_usage":{"total_usage":usage * 1_000_000_000u64}}});
+            reply(&mut connection, "200 OK", stats.to_string()).await;
+        }
+    };
+    let check = async {
+        for (sequence, ms, delta, expected) in [
+            (1, 0, 0, None),
+            // Missed tick + old source timestamp: latest_read must still reject it.
+            (2, 31_000, 31_000, None),
+            // Next tick starts a fresh base after the gap (no pairing against seq 1).
+            (3, 45_000, 14_000, None),
+            // Consecutive tick computes CPU against seq 3.
+            (4, 60_000, 15_000, Some(100.0)),
+            // System suspend (boot jumps 35s while monotonic only advances 15s) breaks the pair.
+            (5, 95_000, 15_000, None),
+        ] {
+            *time.lock().unwrap() = at(ms);
+            advance(Duration::from_millis(delta)).await;
+            until(|| slot.read(&clock).0.sequence == sequence).await;
+            let snapshot = slot.read(&clock).0.snapshot.unwrap();
+            assert_eq!(snapshot.sequence, sequence);
+            assert_eq!(snapshot.cpu.map(|cpu| cpu.percent), expected);
+        }
+    };
+    tokio::join!(serve, check);
+    task.abort();
+
+    // Even when two stats arrive 44.2s apart, an expired 45s info gap breaks the pair.
+    let slot = Slot::default();
+    let mut first = sample(0, 0);
+    first.point.as_mut().unwrap().received = at(1_000);
+    slot.start().finish(Ok(first), at(1_001));
+    let mut second = sample(45_000, 44_000_000_000);
+    second.point.as_mut().unwrap().measured = point(44_000, 0).measured;
+    second.point.as_mut().unwrap().received = at(45_200);
+    slot.start().finish(Ok(second), at(45_201));
+    assert!(
+        slot.read(&Clock::default())
+            .0
+            .snapshot
+            .unwrap()
+            .cpu
+            .is_none()
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -344,6 +424,47 @@ async fn independent_slow_engines_skip_missed_ticks_and_do_not_queue_behind_each
 }
 
 #[tokio::test]
+async fn invalid_chunks_and_non_utf8_info_are_unverified() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("socket");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let profile = unix(socket.to_str().unwrap(), None);
+    let clock = Clock::default();
+    for mode in ["chunked", "unknown-utf8", "ignored-utf8"] {
+        let server = async {
+            let (mut connection, _) = listener.accept().await.unwrap();
+            request(&mut connection, "/v1.53/info").await;
+            match mode {
+                "chunked" => {
+                    connection
+                        .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nX\r\n")
+                        .await
+                        .unwrap();
+                }
+                "unknown-utf8" => {
+                    reply(
+                        &mut connection,
+                        "200 OK",
+                        b"{\"ID\":\"test-engine\",\"Name\":\"\xff\"}",
+                    )
+                    .await;
+                }
+                _ => {
+                    reply(
+                        &mut connection,
+                        "200 OK",
+                        b"{\"ID\":\"test-engine\",\"NCPU\":\"\xff\"}",
+                    )
+                    .await;
+                }
+            }
+        };
+        let (result, ()) = tokio::join!(profile.observe(&clock), server);
+        assert_eq!(result.err(), Some(Failure::Unverified));
+    }
+}
+
+#[tokio::test]
 async fn bounded_headers_and_body_reject_even_a_valid_id_beyond_the_limit() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("socket");
@@ -380,6 +501,8 @@ async fn incomplete_responses_expire_and_optional_timeout_keeps_only_info() {
         "body",
         "stats",
         "suspend",
+        "suspend-identity",
+        "suspend-http",
         "stats-at-budget",
         "stats-after-sleep",
     ] {
@@ -412,7 +535,17 @@ async fn incomplete_responses_expire_and_optional_timeout_keeps_only_info() {
                 }
                 _ => {
                     *time.lock().unwrap() = at(5001);
-                    reply(&mut connection, "200 OK", INFO).await;
+                    let status = if mode == "suspend-http" {
+                        "503 Unavailable"
+                    } else {
+                        "200 OK"
+                    };
+                    let body = if mode == "suspend-identity" {
+                        r#"{"ID":"another"}"#
+                    } else {
+                        INFO
+                    };
+                    reply(&mut connection, status, body).await;
                 }
             }
             if mode == "stats-at-budget" {
@@ -434,7 +567,7 @@ async fn incomplete_responses_expire_and_optional_timeout_keeps_only_info() {
             until(|| seen.load(Ordering::Relaxed) > 0).await;
             let duration = match mode {
                 "stats" => 2001,
-                "suspend" => 0,
+                "suspend" | "suspend-identity" | "suspend-http" => 0,
                 _ => 5001,
             };
             advance(Duration::from_millis(duration)).await;

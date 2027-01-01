@@ -72,10 +72,11 @@ impl Profile {
     pub(crate) fn load(owner: &DirectoryLock, name: &str) -> Option<Self> {
         let directory = owner.profile(name)?;
         let bytes = directory.read("connection.json", 16 * 1024)?;
-        if bytes.trim_ascii_start().first() != Some(&b'{') {
+        let text = std::str::from_utf8(&bytes).ok()?;
+        if text.trim_ascii_start().as_bytes().first() != Some(&b'{') {
             return None;
         }
-        let settings: Settings = serde_json::from_slice(&bytes).ok()?;
+        let settings: Settings = serde_json::from_str(text).ok()?;
         let expected = fingerprint(&settings.expected_engine_id)?;
         if let Some(id) = &settings.stats_container_id
             && (id.len() != 64 || !id.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')))
@@ -106,14 +107,24 @@ impl Profile {
     }
 }
 
+enum Target {
+    Ip(IpAddr),
+    Name(String),
+}
+
+#[cfg(test)]
+pub(super) type ResolverHook =
+    Arc<dyn Fn(&str) -> std::result::Result<IpAddr, Failure> + Send + Sync>;
+
 pub(super) struct Https {
     pub authority: String,
     name: ServerName<'static>,
-    host: String,
+    target: Target,
     port: u16,
-    resolver: Option<TokioResolver>,
     roots: Arc<RootCertStore>,
     key: Arc<CertifiedKey>,
+    #[cfg(test)]
+    pub(super) resolve_override: Option<ResolverHook>,
 }
 
 // rustls may complete a handshake without ever being asked for a client
@@ -153,12 +164,9 @@ impl Https {
         let host = host.trim_matches(['[', ']']).to_owned();
         let name = ServerName::try_from(host.clone()).ok()?;
         let port = url.port_or_known_default().filter(|p| *p != 0)?;
-        // Use cancellable DNS sockets instead of a blocking getaddrinfo
-        // job that could outlive both the cycle and the directory lock.
-        let resolver = if host.parse::<IpAddr>().is_ok() {
-            None
-        } else {
-            Some(TokioResolver::builder_tokio().ok()?.build().ok()?)
+        let target = match host.parse::<IpAddr>() {
+            Ok(ip) => Target::Ip(ip),
+            Err(_) => Target::Name(host),
         };
         const PEM_LIMIT: u64 = 1024 * 1024;
         let mut roots = RootCertStore::empty();
@@ -178,24 +186,29 @@ impl Https {
         Some(Self {
             authority,
             name,
-            host,
+            target,
             port,
-            resolver,
             roots: Arc::new(roots),
             key: Arc::new(key),
+            #[cfg(test)]
+            resolve_override: None,
         })
     }
 
     pub(super) async fn connect(&self) -> Result<TlsStream<TcpStream>, Failure> {
-        let ip = match &self.resolver {
-            Some(resolver) => resolver
-                .lookup_ip(&self.host)
-                .await
-                .map_err(|_| Failure::Offline)?
-                .iter()
-                .next()
-                .ok_or(Failure::Offline)?,
-            None => self.host.parse().map_err(|_| Failure::Unverified)?,
+        let ip = match &self.target {
+            Target::Ip(ip) => *ip,
+            Target::Name(host) => {
+                #[cfg(test)]
+                let resolved = if let Some(resolve) = &self.resolve_override {
+                    resolve(host)?
+                } else {
+                    resolve_host(host).await?
+                };
+                #[cfg(not(test))]
+                let resolved = resolve_host(host).await?;
+                resolved
+            }
         };
         let socket = TcpStream::connect((ip, self.port))
             .await
@@ -225,4 +238,20 @@ impl Https {
         }
         Ok(tls)
     }
+}
+
+async fn resolve_host(host: &str) -> Result<IpAddr, Failure> {
+    // Use cancellable DNS sockets and read system resolver config per attempt
+    // so a transient startup DNS failure stays Offline and recovers cleanly.
+    let resolver = TokioResolver::builder_tokio()
+        .map_err(|_| Failure::Offline)?
+        .build()
+        .map_err(|_| Failure::Offline)?;
+    resolver
+        .lookup_ip(host)
+        .await
+        .map_err(|_| Failure::Offline)?
+        .iter()
+        .next()
+        .ok_or(Failure::Offline)
 }

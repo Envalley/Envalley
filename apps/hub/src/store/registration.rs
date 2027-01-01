@@ -29,10 +29,14 @@ struct Lookup {
 }
 
 fn object<T: DeserializeOwned>(input: &[u8]) -> Option<T> {
-    if input.len() > 16 * 1024 || input.trim_ascii_start().first() != Some(&b'{') {
+    if input.len() > 16 * 1024 {
         return None;
     }
-    serde_json::from_slice(input).ok()
+    let text = std::str::from_utf8(input).ok()?;
+    if text.trim_ascii_start().as_bytes().first() != Some(&b'{') {
+        return None;
+    }
+    serde_json::from_str(text).ok()
 }
 
 fn pair(site: &str, space: &str) -> String {

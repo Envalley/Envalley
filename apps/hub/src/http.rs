@@ -39,10 +39,11 @@ impl Input<'_> {
     fn json<T: DeserializeOwned>(&self) -> Result<T> {
         // Serde structs also accept positional sequences. This API only
         // admits objects and decodes directly to reject duplicate fields.
-        if self.bytes.trim_ascii_start().first() != Some(&b'{') {
+        let text = std::str::from_utf8(self.bytes).map_err(|_| BAD_REQUEST)?;
+        if text.trim_ascii_start().as_bytes().first() != Some(&b'{') {
             return Err(BAD_REQUEST);
         }
-        serde_json::from_slice(self.bytes).map_err(|_| BAD_REQUEST)
+        serde_json::from_str(text).map_err(|_| BAD_REQUEST)
     }
 
     fn id(&self) -> String {

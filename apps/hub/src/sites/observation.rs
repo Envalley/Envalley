@@ -63,7 +63,8 @@ impl Info {
             #[serde(rename = "MemTotal", default, deserialize_with = "field")]
             bytes: Option<u64>,
         }
-        let fields: Fields = serde_json::from_slice(bytes).ok()?;
+        let text = std::str::from_utf8(bytes).ok()?;
+        let fields: Fields = serde_json::from_str(text).ok()?;
         let known = |v: &u64| (1..=MAX_SAFE).contains(v);
         Some(Self {
             capabilities: Capabilities {
@@ -116,7 +117,8 @@ impl Point {
         struct Usage {
             total_usage: u64,
         }
-        let stats: Stats = serde_json::from_slice(bytes).ok()?;
+        let text = std::str::from_utf8(bytes).ok()?;
+        let stats: Stats = serde_json::from_str(text).ok()?;
         if stats.id != id || stats.os_type != "linux" {
             return None;
         }
@@ -232,6 +234,10 @@ impl Slot {
         }
     }
 
+    pub fn break_pair(&self) {
+        self.0.lock().unwrap().previous = None;
+    }
+
     pub fn read(&self, clock: &Clock) -> (Observation, Time) {
         let entry = self.0.lock().unwrap();
         (entry.last, clock.read())
@@ -249,6 +255,9 @@ impl Ticket<'_> {
         entry.last.failure = result.as_ref().err().copied();
         let before = entry.previous.take();
         if let Ok(sample) = result {
+            let stale_gap = entry.last.snapshot.is_some_and(|prev| {
+                sample.received.boot.saturating_sub(prev.received.boot) >= FRESH
+            });
             // A gap breaks the pair, but does not make old stats new again.
             if let Some(point) = sample.point
                 && entry.latest_read.is_none_or(|old| point.measured > old)
@@ -256,9 +265,9 @@ impl Ticket<'_> {
                 entry.latest_read = Some(point.measured);
                 entry.previous = Some(point);
             }
-            let cpu = entry
-                .previous
-                .zip(before)
+            let cpu = (!stale_gap)
+                .then(|| entry.previous.zip(before))
+                .flatten()
                 .and_then(|(point, old)| point.since(old));
             entry.last.snapshot = Some(Snapshot {
                 sequence: self.number,

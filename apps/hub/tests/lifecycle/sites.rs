@@ -66,13 +66,15 @@ fn accept(listener: &UnixListener) -> UnixStream {
     conn
 }
 
-fn reply(mut conn: UnixStream, body: &str) {
+fn reply(mut conn: UnixStream, body: impl AsRef<[u8]>) {
+    let body = body.as_ref();
     write!(
         conn,
-        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     )
     .unwrap();
+    conn.write_all(body).unwrap();
 }
 
 fn spaces(dir: &Path) -> (String, String) {
@@ -262,11 +264,12 @@ fn invalid_local_requests_and_unverified_info_do_not_register() {
         io::ErrorKind::WouldBlock
     );
     for bad in [
-        r#"{"ID":"wrong"}"#,
-        r#"{"ID":"engine","ID":"engine"}"#,
-        r#"["engine"]"#,
-        r#"{"id":"engine"}"#,
-        "{",
+        br#"{"ID":"wrong"}"#.as_slice(),
+        br#"{"ID":"engine","ID":"engine"}"#,
+        br#"["engine"]"#,
+        br#"{"id":"engine"}"#,
+        b"{",
+        b"{\"ID\":\"engine\",\"Name\":\"\xff\"}",
     ] {
         let child = register(&dir, &request);
         reply(accept(&listener), bad);

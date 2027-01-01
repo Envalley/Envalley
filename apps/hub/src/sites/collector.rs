@@ -10,7 +10,7 @@ use tokio::{
     runtime::Builder,
     sync::watch,
     task::JoinSet,
-    time::{MissedTickBehavior, interval},
+    time::{Instant, MissedTickBehavior, interval_at},
 };
 
 use super::{
@@ -127,10 +127,26 @@ async fn run(
 }
 
 pub(super) async fn poll(slot: Arc<Slot>, profile: Option<Profile>, clock: Clock) {
-    let mut timer = interval(PERIOD);
+    let mut due = Instant::now();
+    let mut timer = interval_at(due, PERIOD);
     timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut last_boot: Option<Duration> = None;
     loop {
-        timer.tick().await;
+        let tick = timer.tick().await;
+        let boot = clock.read().boot;
+        let late = tick.saturating_duration_since(due);
+        let missed =
+            late >= PERIOD || last_boot.is_some_and(|prev| boot.saturating_sub(prev) >= PERIOD * 2);
+        let steps = (late.as_nanos() / PERIOD.as_nanos()) + 1;
+        due = due
+            .checked_add(Duration::from_nanos(
+                u64::try_from(steps.saturating_mul(PERIOD.as_nanos())).unwrap_or(u64::MAX),
+            ))
+            .unwrap_or(tick + PERIOD);
+        last_boot = Some(boot);
+        if missed {
+            slot.break_pair();
+        }
         let ticket = slot.start();
         let result = match &profile {
             Some(p) => p.observe(&clock).await,
