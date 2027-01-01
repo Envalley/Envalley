@@ -224,6 +224,7 @@ try:
     space, = call("/spaces")["items"]
     path = "/spaces/" + space["id"] + "/sites"
     fleet = call(path)
+    connection.close()  # Reconnect after the user chooses a site.
     print(json.dumps(fleet, indent=2))
     selected = input("Site ID: ")
     if selected not in {site["id"] for site in fleet["items"]}:
@@ -238,7 +239,8 @@ finally:
     connection.close()
 ```
 
-Use `"presetId": null` and `"parameters": {}` for defaults. With a preset
+For defaults use `"presetId": None` and `"parameters": {}` in Python.
+The JSON request sends `null` for `presetId`. With a preset
 the explicit parameters override only the fields supplied. Use integer
 literals from `release.parameters`. Browser sessions also send their
 current `membershipId`, CSRF token and cookie. A bearer request must

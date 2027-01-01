@@ -256,7 +256,9 @@ last three increment **other**. Reset counters. Retain only aggregate counts.
    per Engine using the correct space IDs. Register Builder through its Unix
    socket. Expect three different site IDs. Try its other profile in Studio
    and Personal. Repeat both attempts with only its Unix route disconnected.
-   All four must fail without revealing the existing binding. Use
+   For each attempt confirm one successful `info` on the alternate route
+   and the error `Registration not permitted` without the existing binding.
+   A profile or connection error does not establish a conflict. Use
    `inspect DIR --site` to verify the three pairs and `not_registered` for
    the alternate profile. Restore the route.
 2. Reset counters, start `serve` and leave a complete cycle without site
