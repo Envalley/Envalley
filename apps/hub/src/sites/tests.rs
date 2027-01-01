@@ -409,3 +409,97 @@ async fn early_tls13_alert_and_hostname_dns_recovery_and_fallback() {
         assert!(observed.is_ok() && served);
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn staggered_multi_ip_connect_recovers_from_stalled_first_ip_and_interleaves_families() {
+    use std::{
+        io,
+        net::IpAddr,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::Duration,
+    };
+
+    use super::profile::{dial_any, order_ips};
+
+    let v4_1: IpAddr = "192.0.2.1".parse().unwrap();
+    let v4_2: IpAddr = "192.0.2.2".parse().unwrap();
+    let v6_1: IpAddr = "2001:db8::1".parse().unwrap();
+    let v6_2: IpAddr = "2001:db8::2".parse().unwrap();
+    assert_eq!(
+        order_ips(vec![v4_1, v4_1, v4_2, v6_1]),
+        vec![v4_1, v6_1, v4_2]
+    );
+    assert_eq!(order_ips(vec![v6_1, v6_2, v4_1]), vec![v6_1, v4_1, v6_2]);
+    let many: Vec<IpAddr> = (1..=12)
+        .map(|i| format!("192.0.2.{i}").parse().unwrap())
+        .collect();
+    assert_eq!(order_ips(many).len(), 8);
+
+    struct DropCounter(Arc<AtomicUsize>);
+    impl Drop for DropCounter {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    // Stalled first IP (DROP) triggers staggered dial to second family at 250ms
+    // and cancels the stalled dial on success.
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let drop_flag = dropped.clone();
+    let start = tokio::time::Instant::now();
+    let winner = dial_any(vec![v4_1, v6_1], Duration::from_millis(250), move |ip| {
+        let drop_flag = drop_flag.clone();
+        async move {
+            if ip == v4_1 {
+                let _guard = DropCounter(drop_flag);
+                std::future::pending::<io::Result<IpAddr>>().await
+            } else {
+                Ok(ip)
+            }
+        }
+    })
+    .await;
+    assert_eq!(winner, Some(v6_1));
+    assert_eq!(start.elapsed(), Duration::from_millis(250));
+    tokio::task::yield_now().await;
+    assert_eq!(dropped.load(Ordering::Relaxed), 1);
+
+    // Immediate ECONNREFUSED on first IP dials second IP immediately without waiting 250ms.
+    let start = tokio::time::Instant::now();
+    let winner = dial_any(
+        vec![v4_1, v4_2],
+        Duration::from_millis(250),
+        move |ip| async move {
+            if ip == v4_1 {
+                Err(io::Error::from(io::ErrorKind::ConnectionRefused))
+            } else {
+                Ok(ip)
+            }
+        },
+    )
+    .await;
+    assert_eq!(winner, Some(v4_2));
+    assert!(start.elapsed() < Duration::from_millis(50));
+
+    // Stalled first IP -> staggered second IP gets ECONNREFUSED -> immediately dials third IP.
+    let start = tokio::time::Instant::now();
+    let winner = dial_any(
+        vec![v4_1, v4_2, v6_1],
+        Duration::from_millis(250),
+        move |ip| async move {
+            if ip == v4_1 {
+                std::future::pending::<io::Result<IpAddr>>().await
+            } else if ip == v6_1 {
+                Err(io::Error::from(io::ErrorKind::ConnectionRefused))
+            } else {
+                Ok(ip)
+            }
+        },
+    )
+    .await;
+    assert_eq!(winner, Some(v4_2));
+    assert_eq!(start.elapsed(), Duration::from_millis(250));
+}

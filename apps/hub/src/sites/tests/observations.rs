@@ -188,6 +188,35 @@ fn freshness_failure_recovery_and_late_results_follow_the_slot_not_calendar_time
     );
     assert_eq!(fresh.info.capabilities.cpu_period, None);
     assert_eq!(fresh.info.capabilities.cpu_quota, Some(false));
+
+    // Nested arrays/objects in optional fields stream-drain as None without breaking
+    // valid sibling fields, while escaped strings still decode and invalid JSON fails.
+    let expected = fingerprint("test-engine").unwrap();
+    let deep_arr = format!("{}{}{}", "[".repeat(60), "0", "]".repeat(60));
+    let nested_payload = format!(
+        r#"{{"ID":"test-engine","OSType":"lin\u0075x","Architecture":"x86\u005f64","CpuCfsPeriod":{deep_arr},"CpuCfsQuota":{{"nested":[1,2,3]}},"MemoryLimit":true,"NCPU":[{deep_arr},{deep_arr}],"MemTotal":2147483648}}"#
+    );
+    let parsed = Info::parse(nested_payload.as_bytes(), expected, true).unwrap();
+    assert_eq!(parsed.capabilities.os, Some("linux"));
+    assert_eq!(parsed.capabilities.architecture, Some("amd64"));
+    assert_eq!(parsed.capabilities.cpu_period, None);
+    assert_eq!(parsed.capabilities.cpu_quota, None);
+    assert_eq!(parsed.capabilities.memory_limit, Some(true));
+    assert_eq!(parsed.cpu_total, None);
+    assert_eq!(parsed.memory_total, Some(2_147_483_648));
+
+    // Malformed syntax inside an ignored optional field fails closed, while deep
+    // nesting streams through IgnoredAny in O(1) stack/heap without failing valid fields.
+    let broken = br#"{"ID":"test-engine","NCPU":[1,invalid]}"#;
+    assert!(Info::parse(broken, expected, true).is_none());
+    let deep = format!(
+        r#"{{"ID":"test-engine","NCPU":{}0{},"MemTotal":2147483648}}"#,
+        "[".repeat(5_000),
+        "]".repeat(5_000)
+    );
+    let parsed_deep = Info::parse(deep.as_bytes(), expected, true).unwrap();
+    assert_eq!(parsed_deep.cpu_total, None);
+    assert_eq!(parsed_deep.memory_total, Some(2_147_483_648));
 }
 
 fn unix(path: &str, container: Option<String>) -> Profile {

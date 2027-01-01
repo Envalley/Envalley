@@ -31,20 +31,123 @@ pub(super) struct Info {
 }
 
 // Malformed optional fields cannot invalidate an unrelated reading or
-// turn into a plausible zero. Ignore all other provider data.
-fn field<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
-    d: D,
-) -> Result<Option<T>, D::Error> {
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Field<T> {
-        Known(T),
-        Unknown(IgnoredAny),
+// turn into a plausible zero. Stream-drain unexpected arrays/objects so a
+// large response cannot amplify memory via serde's untagged Content buffer.
+trait Scalar {
+    type Value;
+    fn bool(&self, _: bool) -> Option<Self::Value> {
+        None
     }
-    Ok(match Field::deserialize(d)? {
-        Field::Known(v) => Some(v),
-        Field::Unknown(_) => None,
-    })
+    fn u64(&self, _: u64) -> Option<Self::Value> {
+        None
+    }
+    fn str(&self, _: &str) -> Option<Self::Value> {
+        None
+    }
+}
+
+struct Opt<S>(S);
+
+impl<'de, S: Scalar> serde::de::Visitor<'de> for Opt<S> {
+    type Value = Option<S::Value>;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("any JSON value")
+    }
+
+    fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+        Ok(self.0.bool(v))
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+        Ok(self.0.u64(v))
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+        Ok(self.0.str(v))
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(None)
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+        Ok(None)
+    }
+}
+
+struct Bool;
+impl Scalar for Bool {
+    type Value = bool;
+    fn bool(&self, v: bool) -> Option<bool> {
+        Some(v)
+    }
+}
+
+struct Count;
+impl Scalar for Count {
+    type Value = u64;
+    fn u64(&self, v: u64) -> Option<u64> {
+        (1..=MAX_SAFE).contains(&v).then_some(v)
+    }
+}
+
+struct Label(&'static str);
+
+struct Os;
+impl Scalar for Os {
+    type Value = Label;
+    fn str(&self, v: &str) -> Option<Label> {
+        match v {
+            "linux" => Some(Label("linux")),
+            "windows" => Some(Label("windows")),
+            "" => None,
+            _ => Some(Label("other")),
+        }
+    }
+}
+
+struct Arch;
+impl Scalar for Arch {
+    type Value = Label;
+    fn str(&self, v: &str) -> Option<Label> {
+        match v {
+            "x86_64" | "amd64" => Some(Label("amd64")),
+            "arm64" | "aarch64" => Some(Label("arm64")),
+            "" => None,
+            _ => Some(Label("other")),
+        }
+    }
+}
+
+fn opt_bool<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    d.deserialize_any(Opt(Bool))
+}
+
+fn opt_count<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
+    d.deserialize_any(Opt(Count))
+}
+
+fn opt_os<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Label>, D::Error> {
+    d.deserialize_any(Opt(Os))
+}
+
+fn opt_arch<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Label>, D::Error> {
+    d.deserialize_any(Opt(Arch))
 }
 
 impl Info {
@@ -53,47 +156,36 @@ impl Info {
         struct Fields {
             #[serde(rename = "ID")]
             id: String,
-            #[serde(rename = "OSType", default, deserialize_with = "field")]
-            os: Option<String>,
-            #[serde(rename = "Architecture", default, deserialize_with = "field")]
-            arch: Option<String>,
-            #[serde(rename = "CpuCfsPeriod", default, deserialize_with = "field")]
+            #[serde(rename = "OSType", default, deserialize_with = "opt_os")]
+            os: Option<Label>,
+            #[serde(rename = "Architecture", default, deserialize_with = "opt_arch")]
+            arch: Option<Label>,
+            #[serde(rename = "CpuCfsPeriod", default, deserialize_with = "opt_bool")]
             period: Option<bool>,
-            #[serde(rename = "CpuCfsQuota", default, deserialize_with = "field")]
+            #[serde(rename = "CpuCfsQuota", default, deserialize_with = "opt_bool")]
             quota: Option<bool>,
-            #[serde(rename = "MemoryLimit", default, deserialize_with = "field")]
+            #[serde(rename = "MemoryLimit", default, deserialize_with = "opt_bool")]
             memory: Option<bool>,
-            #[serde(rename = "NCPU", default, deserialize_with = "field")]
+            #[serde(rename = "NCPU", default, deserialize_with = "opt_count")]
             cpus: Option<u64>,
-            #[serde(rename = "MemTotal", default, deserialize_with = "field")]
+            #[serde(rename = "MemTotal", default, deserialize_with = "opt_count")]
             bytes: Option<u64>,
         }
         let fields: Fields = crate::json_object(bytes)?;
         if fingerprint(&fields.id) != Some(expected) {
             return None;
         }
-        let known = |v: &u64| (1..=MAX_SAFE).contains(v);
         Some(Self {
             capabilities: Capabilities {
-                os: match fields.os.as_deref() {
-                    Some("linux") => Some("linux"),
-                    Some("windows") => Some("windows"),
-                    Some("") | None => None,
-                    _ => Some("other"),
-                },
-                architecture: match fields.arch.as_deref() {
-                    Some("x86_64" | "amd64") => Some("amd64"),
-                    Some("arm64" | "aarch64") => Some("arm64"),
-                    Some("") | None => None,
-                    _ => Some("other"),
-                },
+                os: fields.os.map(|label| label.0),
+                architecture: fields.arch.map(|label| label.0),
                 cpu_period: fields.period,
                 cpu_quota: fields.quota,
                 memory_limit: fields.memory,
                 guest_route_provided,
             },
-            cpu_total: fields.cpus.filter(known),
-            memory_total: fields.bytes.filter(known),
+            cpu_total: fields.cpus,
+            memory_total: fields.bytes,
         })
     }
 }

@@ -231,6 +231,91 @@ impl ResolvesClientCert for ClientIdentity {
     }
 }
 
+const CONNECT_STAGGER: Duration = Duration::from_millis(250);
+const MAX_CONNECT_IPS: usize = 8;
+
+pub(super) fn order_ips(ips: Vec<IpAddr>) -> Vec<IpAddr> {
+    let first_v4 = ips.first().is_none_or(IpAddr::is_ipv4);
+    let mut v4 = Vec::new();
+    let mut v6 = Vec::new();
+    for ip in ips {
+        let bucket = if ip.is_ipv4() { &mut v4 } else { &mut v6 };
+        if !bucket.contains(&ip) {
+            bucket.push(ip);
+        }
+    }
+    let (primary, secondary) = if first_v4 { (v4, v6) } else { (v6, v4) };
+    let mut ordered = Vec::with_capacity((primary.len() + secondary.len()).min(MAX_CONNECT_IPS));
+    let (mut p, mut s) = (primary.into_iter(), secondary.into_iter());
+    while ordered.len() < MAX_CONNECT_IPS {
+        match (p.next(), s.next()) {
+            (Some(a), Some(b)) => {
+                ordered.push(a);
+                if ordered.len() < MAX_CONNECT_IPS {
+                    ordered.push(b);
+                }
+            }
+            (Some(a), None) => ordered.push(a),
+            (None, Some(b)) => ordered.push(b),
+            (None, None) => break,
+        }
+    }
+    ordered
+}
+
+pub(super) async fn dial_any<T, F, Fut>(
+    ips: Vec<IpAddr>,
+    stagger: Duration,
+    mut dial: F,
+) -> Option<T>
+where
+    T: Send + 'static,
+    F: FnMut(IpAddr) -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<T>> + Send + 'static,
+{
+    let ips = order_ips(ips);
+    if ips.len() <= 1 {
+        let ip = ips.into_iter().next()?;
+        return dial(ip).await.ok();
+    }
+    let mut pending = ips.into_iter();
+    let mut attempts = tokio::task::JoinSet::new();
+    if let Some(ip) = pending.next() {
+        attempts.spawn(dial(ip));
+    }
+    loop {
+        if pending.len() == 0 {
+            while let Some(result) = attempts.join_next().await {
+                if let Ok(Ok(stream)) = result {
+                    return Some(stream);
+                }
+            }
+            return None;
+        }
+        let delay = tokio::time::sleep(stagger);
+        tokio::pin!(delay);
+        tokio::select! {
+            biased;
+            result = attempts.join_next(), if !attempts.is_empty() => {
+                match result {
+                    Some(Ok(Ok(stream))) => return Some(stream),
+                    Some(_) => {
+                        if let Some(ip) = pending.next() {
+                            attempts.spawn(dial(ip));
+                        }
+                    }
+                    None => {}
+                }
+            }
+            () = &mut delay => {
+                if let Some(ip) = pending.next() {
+                    attempts.spawn(dial(ip));
+                }
+            }
+        }
+    }
+}
+
 impl Https {
     fn load(dir: &ProfileDir, origin: &str) -> Option<Self> {
         let raw = origin.strip_prefix("https://")?;
@@ -294,14 +379,12 @@ impl Https {
                 resolved
             }
         };
-        let mut socket = None;
-        for ip in ips {
-            if let Ok(stream) = TcpStream::connect((ip, self.port)).await {
-                socket = Some(stream);
-                break;
-            }
-        }
-        let socket = socket.ok_or(Failure::Offline)?;
+        let port = self.port;
+        let socket = dial_any(ips, CONNECT_STAGGER, move |ip| {
+            TcpStream::connect((ip, port))
+        })
+        .await
+        .ok_or(Failure::Offline)?;
         let identity = Arc::new(ClientIdentity {
             key: self.key.clone(),
             selected: AtomicBool::new(false),

@@ -270,6 +270,26 @@ async fn validation_checks_exact_scope_and_current_membership_without_polling() 
             404,
         )
         .await;
+    client
+        .call(
+            "POST",
+            &format!(
+                "/spaces/{}/sites/{}/validate",
+                "c".repeat(32),
+                "a".repeat(32)
+            ),
+            validation(&client.get(&list).await),
+            404,
+        )
+        .await;
+    client
+        .call(
+            "POST",
+            "/spaces/not-hex/sites/not-hex/validate",
+            validation(&client.get(&list).await),
+            404,
+        )
+        .await;
     let old = member.get(&list).await;
     let body = validation(&old);
     let validation_api = validation(&client.get(&list).await);
@@ -293,6 +313,14 @@ async fn validation_checks_exact_scope_and_current_membership_without_polling() 
     member
         .call("POST", &path, validation_api.clone(), 400)
         .await;
+    for bad_id in ["wrong".to_owned(), "A".repeat(32)] {
+        let mut malformed = body.clone();
+        malformed["membershipId"] = json!(bad_id);
+        assert_eq!(
+            member.call("POST", &path, malformed, 400).await["error"],
+            "invalid_request"
+        );
+    }
     client.call("POST", &path, body.clone(), 400).await;
     // Changes in the public clock do not refresh old observations.
     clock.advance(-100, 45);
@@ -345,6 +373,22 @@ async fn validation_checks_exact_scope_and_current_membership_without_polling() 
     }
     hub.shutdown().await.unwrap();
     let db = store.read_only();
+    for (kind, grant_id) in [
+        ("session", membership),
+        ("token", membership),
+        ("automation", id(&automation)),
+    ] {
+        assert!(
+            db.prepare(
+                "SELECT 1 FROM access_events WHERE action='list_sites' AND result='allowed'
+                 AND credential_kind=?1 AND space_id=?2 AND target_id=?2 AND grant_id=?3"
+            )
+            .unwrap()
+            .exists([kind, team.as_str(), grant_id])
+            .unwrap(),
+            "allowed list_sites audit row for {kind}"
+        );
+    }
     assert!(
         db.prepare(
             "SELECT 1 FROM access_events WHERE action='validate_site' AND result='allowed'
@@ -423,9 +467,9 @@ async fn validation_checks_exact_scope_and_current_membership_without_polling() 
         .unwrap();
     // Stale membershipId after readmission + admin validating after removal = 2.
     assert_eq!(stale_membership, 2);
-    // Missing session membershipId and forbidden bearer membershipId (400) attribute verified (team, a)
-    // with grant_id IS NULL.
-    for kind in ["session", "token"] {
+    // Missing/malformed session membershipId (3: missing, "wrong", uppercase hex) and
+    // forbidden bearer membershipId (1) attribute verified (team, a) with grant_id IS NULL.
+    for (kind, expected) in [("session", 3), ("token", 1)] {
         let bad_membership: i64 = db
             .query_one(
                 "SELECT count(*) FROM access_events WHERE action='validate_site' AND result='denied'
@@ -435,12 +479,16 @@ async fn validation_checks_exact_scope_and_current_membership_without_polling() 
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(bad_membership, 1, "bad membershipId denial for {kind}");
+        assert_eq!(
+            bad_membership, expected,
+            "bad membershipId denial for {kind}"
+        );
     }
-    // Non-existent path IDs never enter access_events.
+    // Non-existent and non-hex path IDs never enter access_events.
     let unverified: i64 = db
         .query_one(
-            "SELECT count(*) FROM access_events WHERE space_id=?1 OR target_id=?1 OR target_id=?2",
+            "SELECT count(*) FROM access_events
+             WHERE space_id IN (?1, 'not-hex') OR target_id IN (?1, ?2, 'not-hex')",
             ["c".repeat(32), "a".repeat(32)],
             |row| row.get(0),
         )
