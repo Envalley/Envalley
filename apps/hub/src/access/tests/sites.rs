@@ -176,10 +176,21 @@ async fn validation_checks_exact_scope_and_current_membership_without_polling() 
     let (a, first) = register(&store, &team, "first").await;
     let (b, second) = register(&store, &team, "second").await;
     let (p, private) = register(&store, &personal, "private").await;
-    let (hub, clock) = store.timed();
-    let mut hanging = info(&second).await;
-    answer(&mut info(&first).await, "first").await;
-    answer(&mut info(&private).await, "private").await;
+    let (mut hub, clock) = store.timed();
+    // Complete one cycle on two sites and freeze the third while pending.
+    // The test clock controls freshness, not the collector's I/O deadlines.
+    timeout(LIMIT, async {
+        let mut hanging = info(&second).await;
+        for (engine, name) in [(&first, "first"), (&private, "private")] {
+            let mut socket = info(engine).await;
+            answer(&mut socket, name).await;
+            assert_eq!(socket.read(&mut [0]).await.unwrap(), 0);
+        }
+        hub.freeze_sites();
+        assert_eq!(hanging.read(&mut [0]).await.unwrap(), 0);
+    })
+    .await
+    .unwrap();
 
     let visitor = Client::new(&hub);
     let admin = visitor.login("admin", &store.password).await;
@@ -314,7 +325,6 @@ async fn validation_checks_exact_scope_and_current_membership_without_polling() 
         );
     }
     hub.shutdown().await.unwrap();
-    assert_eq!(hanging.read(&mut [0]).await.unwrap(), 0);
     let db = store.read_only();
     assert!(
         db.prepare(

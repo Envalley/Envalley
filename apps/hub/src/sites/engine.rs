@@ -1,5 +1,5 @@
 //! A single HTTP/1 connection. A new connection always starts with identity.
-use std::time::Duration;
+use std::{error::Error, io, time::Duration};
 
 use axum::body::Bytes;
 use http_body_util::{BodyExt, Empty, Limited};
@@ -25,6 +25,29 @@ const BODY_LIMIT: usize = 1024 * 1024;
 pub(super) enum Failure {
     Offline,
     Unverified,
+}
+
+impl Failure {
+    // TLS 1.3 alerts can arrive during an HTTP read, after the handshake
+    // future has returned. Distinguish invalid data from a broken connection.
+    pub(super) fn transport(mut error: &(dyn Error + 'static)) -> Self {
+        loop {
+            if error
+                .downcast_ref::<io::Error>()
+                .is_some_and(|e| e.kind() == io::ErrorKind::InvalidData)
+                || error
+                    .downcast_ref::<hyper::Error>()
+                    .is_some_and(hyper::Error::is_parse)
+                || error.is::<http_body_util::LengthLimitError>()
+            {
+                return Self::Unverified;
+            }
+            let Some(source) = error.source() else {
+                return Self::Offline;
+            };
+            error = source;
+        }
+    }
 }
 
 type Result<T> = std::result::Result<T, Failure>;
@@ -154,14 +177,14 @@ async fn get(client: &mut Sender, host: &str, path: &str) -> Result<Bytes> {
         .header(header::HOST, host)
         .body(Empty::new())
         .map_err(|_| Failure::Unverified)?;
-    client.ready().await.map_err(|_| Failure::Offline)?;
-    let response = client.send_request(request).await.map_err(|error| {
-        if error.is_parse() {
-            Failure::Unverified
-        } else {
-            Failure::Offline
-        }
-    })?;
+    client
+        .ready()
+        .await
+        .map_err(|error| Failure::transport(&error))?;
+    let response = client
+        .send_request(request)
+        .await
+        .map_err(|error| Failure::transport(&error))?;
     if response.status() != StatusCode::OK
         || response.headers().contains_key(header::CONTENT_ENCODING)
     {
@@ -170,13 +193,7 @@ async fn get(client: &mut Sender, host: &str, path: &str) -> Result<Bytes> {
     let body = Limited::new(response.into_body(), BODY_LIMIT)
         .collect()
         .await
-        .map_err(|error| {
-            if error.is::<http_body_util::LengthLimitError>() {
-                Failure::Unverified
-            } else {
-                Failure::Offline
-            }
-        })?
+        .map_err(|error| Failure::transport(error.as_ref()))?
         .to_bytes();
     if body.trim_ascii_start().first() != Some(&b'{') {
         return Err(Failure::Unverified);

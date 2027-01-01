@@ -140,6 +140,11 @@ impl Hub {
         &self.status
     }
 
+    #[cfg(test)]
+    pub(super) fn freeze_sites(&mut self) {
+        self.collector.join().unwrap();
+    }
+
     pub(crate) fn stop(&self) {
         // Never wait on an in-flight database operation to stop forwarding.
         let mut queue = self.access.queue.lock().unwrap();

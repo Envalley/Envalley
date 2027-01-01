@@ -214,7 +214,7 @@ impl Https {
         let tls = TlsConnector::from(Arc::new(config))
             .connect(self.name.clone(), socket)
             .await
-            .map_err(|_| Failure::Unverified)?;
+            .map_err(|error| Failure::transport(&error))?;
         if !identity.selected.load(Ordering::Relaxed)
             || !matches!(
                 tls.get_ref().1.handshake_kind(),

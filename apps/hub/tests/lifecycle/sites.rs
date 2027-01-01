@@ -175,6 +175,8 @@ fn registration_is_exclusive_and_reconcilable_without_the_profile_or_engine() {
         "INSERT INTO access_events(id,created_at,history_id,initiator,action,space_id,target_id,result,reason)
          SELECT lower(hex(randomblob(16))),created_at,history_id,initiator,action,space_id,target_id,result,reason FROM access_events WHERE action='register_site' AND result='allowed'".into(),
         "UPDATE access_events SET initiator='anonymous' WHERE action='register_site' AND result='allowed'".into(),
+        "UPDATE access_events SET reason='ok' WHERE action='register_site' AND result='denied'".into(),
+        "UPDATE access_events SET reason='release_changed' WHERE action='register_site' AND result='denied'".into(),
         "UPDATE sites SET name='bad'||char(10)".into(),
     ].into_iter().enumerate() {
         let copy = copy_store(&dir,&format!("corrupt-{n}"));

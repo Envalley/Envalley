@@ -94,6 +94,37 @@ fn cpu_uses_source_intervals_integer_deltas_and_only_authorized_linux_points() {
 }
 
 #[test]
+fn old_stats_cannot_start_a_new_interval_or_refresh_a_measurement() {
+    let slot = Slot::default();
+    let clock = Clock::default();
+    let mut tick = 0;
+    let mut record = |source, usage| {
+        let mut next = sample(tick, usage);
+        next.point.as_mut().unwrap().measured = point(source, 0).measured;
+        slot.start().finish(Ok(next), at(tick));
+        tick += 15_000;
+        slot.read(&clock)
+            .0
+            .snapshot
+            .unwrap()
+            .cpu
+            .map(|cpu| cpu.percent)
+    };
+    assert_eq!(record(30_000, 3_000_000_000), None);
+    assert_eq!(record(45_000, 18_000_000_000), Some(100.0));
+    for (time, usage) in [
+        (0, 0),
+        (15_000, 1_500_000_000),
+        (30_000, 3_000_000_000),
+        (45_000, 18_000_000_000),
+        (60_000, 20_000_000_000),
+    ] {
+        assert_eq!(record(time, usage), None);
+    }
+    assert_eq!(record(75_000, 35_000_000_000), Some(100.0));
+}
+
+#[test]
 fn freshness_failure_recovery_and_late_results_follow_the_slot_not_calendar_time() {
     let slot = Slot::default();
     let clock = Clock::default();

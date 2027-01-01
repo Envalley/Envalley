@@ -121,7 +121,8 @@ pub(super) fn consistent(db: &Connection, record: &Record, wal_header: bool) -> 
          UNION ALL
          SELECT 1 FROM access_events WHERE action='register_site'
            AND (initiator != 'local_operator' OR (result='allowed' AND reason != 'ok')
-                OR (result='denied' AND (space_id IS NOT NULL OR target_id IS NOT NULL))
+                OR (result='denied' AND (space_id IS NOT NULL OR target_id IS NOT NULL
+                    OR reason NOT IN ('invalid_request', 'conflict', 'unavailable')))
                 OR credential_kind IS NOT NULL OR credential_id IS NOT NULL OR subject_id IS NOT NULL
                 OR grant_id IS NOT NULL OR attempt_id IS NOT NULL OR suppressed != 0)",
     )?;

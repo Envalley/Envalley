@@ -209,6 +209,7 @@ struct Entry {
     issued: u64,
     last: Observation,
     previous: Option<Point>,
+    latest_read: Option<OffsetDateTime>,
 }
 
 // One slot per immutable binding per run. A ticket borrows its particular
@@ -248,13 +249,17 @@ impl Ticket<'_> {
         entry.last.failure = result.as_ref().err().copied();
         let before = entry.previous.take();
         if let Ok(sample) = result {
-            let cpu = sample
-                .point
+            // A gap breaks the pair, but does not make old stats new again.
+            if let Some(point) = sample.point
+                && entry.latest_read.is_none_or(|old| point.measured > old)
+            {
+                entry.latest_read = Some(point.measured);
+                entry.previous = Some(point);
+            }
+            let cpu = entry
+                .previous
                 .zip(before)
-                .and_then(|(point, previous)| point.since(previous));
-            entry.previous = sample
-                .point
-                .filter(|point| before.is_none_or(|old| point.measured > old.measured));
+                .and_then(|(point, old)| point.since(old));
             entry.last.snapshot = Some(Snapshot {
                 sequence: self.number,
                 received: sample.received,

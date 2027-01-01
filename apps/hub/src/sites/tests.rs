@@ -21,8 +21,8 @@ use tokio_rustls::{
     rustls::{RootCertStore, ServerConfig, crypto::aws_lc_rs, server::WebPkiClientVerifier},
 };
 
-use super::Profile;
-use crate::store::Store;
+use super::{Profile, engine::Failure};
+use crate::{access::clock::Clock, store::Store};
 
 fn private(path: &Path, data: impl AsRef<[u8]>) {
     fs::write(path, data).unwrap();
@@ -154,7 +154,7 @@ async fn each_tls_connection_requires_both_certificates_before_http() {
     for (server, allowed) in [
         (accept.clone(), true),
         (TlsAcceptor::from(Arc::new(no_request)), false),
-        (accept, true),
+        (accept.clone(), true),
         (tls_server(&files, "127.0.0.1", true), false),
     ] {
         let (verified, saw_request) = timeout(Duration::from_secs(3), async {
@@ -164,6 +164,7 @@ async fn each_tls_connection_requires_both_certificates_before_http() {
         .unwrap();
         assert_eq!((verified, saw_request), (allowed, allowed));
     }
+    check_tls_failures(&listener, &profile, &accept).await;
     tokio::time::pause();
     let stalled = async {
         let (mut socket, _) = listener.accept().await.unwrap();
@@ -199,4 +200,41 @@ async fn each_tls_connection_requires_both_certificates_before_http() {
     assert!(outcome.is_err() && !sent);
     let (ok, text) = Store::inspect(&dir).unwrap();
     assert!(ok && !text.contains("Site id=") && !text.contains("test-engine"));
+}
+
+async fn check_tls_failures(listener: &TcpListener, profile: &Profile, trusted: &TlsAcceptor) {
+    // A TLS 1.3 server may reject the client after connect() has succeeded.
+    let mut roots = RootCertStore::empty();
+    let other = CertificateParams::default()
+        .self_signed(&KeyPair::generate().unwrap())
+        .unwrap();
+    roots.add(other.der().clone()).unwrap();
+    let provider = Arc::new(aws_lc_rs::default_provider());
+    let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider.clone())
+        .build()
+        .unwrap();
+    let config = ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&tokio_rustls::rustls::version::TLS13])
+        .unwrap()
+        .with_client_cert_verifier(verifier)
+        .with_cert_resolver(trusted.config().cert_resolver.clone());
+    let reject = async {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let server = TlsAcceptor::from(Arc::new(config));
+        assert!(server.accept(&mut socket).await.is_err());
+        socket.shutdown().await.unwrap();
+        let _ = tokio::io::copy(&mut socket, &mut tokio::io::sink()).await;
+    };
+    let clock = Clock::default();
+    let (observed, ()) = tokio::join!(profile.observe(&clock), reject);
+    assert_eq!(observed.err(), Some(Failure::Unverified));
+
+    // Drop the transport after the ClientHello without sending a TLS alert.
+    let disconnect = async {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        socket.read_u8().await.unwrap();
+        socket.shutdown().await.unwrap();
+    };
+    let (observed, ()) = tokio::join!(profile.observe(&clock), disconnect);
+    assert_eq!(observed.err(), Some(Failure::Offline));
 }
