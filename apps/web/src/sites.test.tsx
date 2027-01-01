@@ -1308,9 +1308,16 @@ it('keeps the single automatic retry working under React StrictMode and stops on
   expect(api.calls).toHaveLength(callsAfterStop);
 });
 
-it('avoids recomputing labels and formatting detail timestamps on 1s age ticks', async () => {
+it('avoids recomputing labels and formatting detail or result timestamps on 1s age ticks', async () => {
   serve();
   await open();
+  await interact(() => {
+    fireEvent.click(screen.getByRole('radio', { name: first.name }));
+  });
+  await interact(() => {
+    fireEvent.click(screen.getByRole('button', { name: 'Check selection' }));
+  });
+  expect(has('Compatible · 1 CPU · 1024 MiB')).toBe(true);
   const localeSpy = vi.spyOn(Date.prototype, 'toLocaleString');
   const normSpy = vi.spyOn(String.prototype, 'normalize');
   try {

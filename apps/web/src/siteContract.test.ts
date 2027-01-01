@@ -6,6 +6,16 @@ const item = list.items[0]!;
 const { snapshot } = item;
 const { readings } = snapshot;
 const { containerCpu } = readings;
+const noCpu = {
+  source: 'unavailable',
+  scope: 'container',
+  unit: 'percentOfOneCpu',
+  value: null,
+  measuredAt: null,
+  receivedAt: null,
+  ageMs: null,
+  intervalMs: null,
+};
 const withSite = (fields: object) => ({ ...list, items: [{ ...item, ...fields }] });
 const withSnapshot = (fields: object) => withSite({ snapshot: { ...snapshot, ...fields } });
 const withReadings = (fields: object) => withSnapshot({ readings: { ...readings, ...fields } });
@@ -14,6 +24,23 @@ it('accepts both Hub responses, including an actual zero and absent measurements
   expect(siteList(list)).toBe(true);
   expect(selectionResult(validation)).toBe(true);
   expect(siteList(withReadings({ containerCpu: { ...containerCpu, value: 0 } }))).toBe(true);
+  expect(
+    siteList(
+      withSite({
+        blockers: ['platformUnsupported', 'cpuLimitUnsupported', 'guestRouteMissing'],
+        snapshot: {
+          ...snapshot,
+          capabilities: {
+            ...snapshot.capabilities,
+            os: 'windows',
+            cpuPeriod: false,
+            guestRouteProvided: false,
+          },
+          readings: { ...readings, containerCpu: noCpu },
+        },
+      }),
+    ),
+  ).toBe(true);
   expect(siteList(withSite({ state: 'offline', sequence: 3, blockers: ['offline'] }))).toBe(true);
   expect(
     siteList(
@@ -98,6 +125,25 @@ it.each([
   }),
   withReadings({ memoryTotal: { ...readings.memoryTotal, value: 512 * 1_048_576 } }),
   withSite({ blockers: ['memoryExceedsTotal'] }),
+  // Missing or spurious capability/requirement blockers on online cards.
+  withSnapshot({
+    capabilities: { ...snapshot.capabilities, os: null },
+    readings: { ...readings, containerCpu: noCpu },
+  }),
+  withSite({ blockers: ['requirementsUnknown'] }),
+  withSnapshot({ capabilities: { ...snapshot.capabilities, architecture: 'arm64' } }),
+  withSnapshot({
+    capabilities: { ...snapshot.capabilities, os: 'windows' },
+    readings: { ...readings, containerCpu: noCpu },
+  }),
+  withSite({ blockers: ['platformUnsupported'] }),
+  withSnapshot({ capabilities: { ...snapshot.capabilities, cpuPeriod: false } }),
+  withSnapshot({ capabilities: { ...snapshot.capabilities, cpuQuota: false } }),
+  withSite({ blockers: ['cpuLimitUnsupported'] }),
+  withSnapshot({ capabilities: { ...snapshot.capabilities, memoryLimit: false } }),
+  withSite({ blockers: ['memoryLimitUnsupported'] }),
+  withSnapshot({ capabilities: { ...snapshot.capabilities, guestRouteProvided: false } }),
+  withSite({ blockers: ['guestRouteMissing'] }),
   ...[
     { source: 'dockerInfo' },
     { scope: 'host' },

@@ -237,7 +237,7 @@ const Release = memo(function Release({ release }: { release: SiteList['release'
   );
 });
 
-function Result({ result }: { result: Validation }) {
+const Result = memo(function Result({ result }: { result: Validation }) {
   const { effective, sequence, compatible, checkedAt } = result;
   return (
     <div className={compatible ? 'result compatible' : 'result blocked'}>
@@ -255,7 +255,7 @@ function Result({ result }: { result: Validation }) {
       )}
     </div>
   );
-}
+});
 
 function Setting<T extends number | string>({
   label,

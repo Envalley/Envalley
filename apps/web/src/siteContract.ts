@@ -230,13 +230,45 @@ function validCard(value: unknown): value is Site {
     if (snapshot === null || snapshot.sequence !== sequence || snapshot.ageMs >= freshMs) {
       return false;
     }
-    const has = (reason: Blocker) => blockers.includes(reason);
-    const cpuTotal = snapshot.readings.cpuTotal.value;
-    const memoryTotal = snapshot.readings.memoryTotal.value;
+    const { capabilities: c, readings } = snapshot;
+    const cpuTotal = readings.cpuTotal.value;
+    const memoryTotal = readings.memoryTotal.value;
+    const expected: Blocker[] = [];
+    if (
+      c.os === null ||
+      c.architecture === null ||
+      c.cpuPeriod === null ||
+      c.cpuQuota === null ||
+      c.memoryLimit === null ||
+      cpuTotal === null ||
+      memoryTotal === null
+    ) {
+      expected.push('requirementsUnknown');
+    }
+    if (
+      (c.os !== null && c.os !== 'linux') ||
+      (c.architecture !== null && c.architecture !== 'amd64')
+    ) {
+      expected.push('platformUnsupported');
+    }
+    if (c.cpuPeriod === false || c.cpuQuota === false) {
+      expected.push('cpuLimitUnsupported');
+    }
+    if (c.memoryLimit === false) {
+      expected.push('memoryLimitUnsupported');
+    }
+    if (cpuTotal !== null && defaultCpu > cpuTotal) {
+      expected.push('cpuExceedsTotal');
+    }
+    if (memoryTotal !== null && defaultMemoryMiB * 1_048_576 > memoryTotal) {
+      expected.push('memoryExceedsTotal');
+    }
+    if (!c.guestRouteProvided) {
+      expected.push('guestRouteMissing');
+    }
     return (
-      has('cpuExceedsTotal') === (cpuTotal !== null && defaultCpu > cpuTotal) &&
-      has('memoryExceedsTotal') ===
-        (memoryTotal !== null && defaultMemoryMiB * 1_048_576 > memoryTotal)
+      blockers.length === expected.length &&
+      expected.every((reason, index) => blockers[index] === reason)
     );
   }
   if (state === 'stale') {
