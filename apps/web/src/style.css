@@ -239,7 +239,12 @@ dt {
 .site-id code {
   color: var(--fg-muted);
 }
-.site-totals,
+.site-totals {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-8) var(--space-12);
+  margin: 0;
+}
 .site-settings {
   display: flex;
   flex-wrap: wrap;

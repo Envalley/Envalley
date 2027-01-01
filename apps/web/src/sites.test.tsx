@@ -3,6 +3,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { list, validation } from '../../../fixtures/site-selection.json';
 import { Client } from './client.js';
 import { ClientApp } from './ClientApp.js';
+import { GpuReadings } from './Sites.js';
 
 const marker = 'envalley-session';
 const status = { storeId: '5'.repeat(32), runId: list.runId };
@@ -202,6 +203,18 @@ it('displays the shared snapshot, applies both preset fields and checks only the
   expect(location.hash).toBe('');
 });
 
+it.each([null, 0])('keeps a present GPU distinct from %s assignable devices', (assignable) => {
+  render(
+    <dl>
+      <GpuReadings present={true} assignable={assignable} />
+    </dl>,
+  );
+  expect(screen.getByText('Host GPU present').nextElementSibling?.textContent).toBe('Yes');
+  expect(screen.getByText('Assignable GPUs').nextElementSibling?.textContent).toBe(
+    assignable === null ? 'Unknown' : '0',
+  );
+});
+
 it('distinguishes identical labels and actual zero from unavailable readings', async () => {
   const duplicate = { ...second, name: first.name };
   const { readings } = first.snapshot;
@@ -253,7 +266,7 @@ it('keeps an explicit offline selection and its limits, then leaves the alternat
   current = offline;
   await advance(15_000);
   expect(approved()).toBe(false);
-  expect(has('Last known · Docker info · 18 s ago')).toBe(true);
+  expect(has('Last known · Docker info received 18 s ago')).toBe(true);
   expect(screen.getByRole('radio', { name: first.name, checked: true })).toBeTruthy();
   await check();
   expect(has('Incompatible · 2 CPU · 2048 MiB')).toBe(true);

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useSyncExternalStore } from 'react';
+import { useEffect, useId, useRef, useSyncExternalStore } from 'react';
 import { Badge, Button, CopyButton, Radio, RadioGroup, Text, Title } from '@docouno/unica';
 import { Section, When } from './Controls.js';
 import { distinctLabels } from './labels.js';
@@ -36,6 +36,27 @@ const flag = (value: boolean | null) => (value === null ? 'Unknown' : value ? 'Y
 const age = (ms: number) => Math.floor(ms / 1000) + ' s ago';
 const decimal = (n: number) => (n > 0 && n < 0.01 ? '<0.01' : String(Number(n.toFixed(2))));
 
+export function GpuReadings({
+  present,
+  assignable,
+}: {
+  present: boolean | null;
+  assignable: number | null;
+}) {
+  return (
+    <>
+      <div>
+        <dt>Host GPU present</dt>
+        <dd>{flag(present)}</dd>
+      </div>
+      <div>
+        <dt>Assignable GPUs</dt>
+        <dd>{assignable ?? 'Unknown'}</dd>
+      </div>
+    </>
+  );
+}
+
 function Measurements({ site }: { site: TimedSite }) {
   const snapshot = site.snapshot;
   if (!snapshot) {
@@ -53,7 +74,7 @@ function Measurements({ site }: { site: TimedSite }) {
     <>
       <Text color="muted" size="body-s">
         {stateOf(site) !== 'online' && 'Last known · '}
-        Docker info · {age(snapshot.ageMs + elapsed)} · Snapshot {snapshot.sequence}
+        Docker info received {age(snapshot.ageMs + elapsed)} · Snapshot {snapshot.sequence}
       </Text>
       <dl className="site-totals">
         <div>
@@ -64,10 +85,10 @@ function Measurements({ site }: { site: TimedSite }) {
           <dt>Memory total</dt>
           <dd>{memory === null ? 'Unknown' : decimal(memory / 1_048_576) + ' MiB'}</dd>
         </div>
-        <div>
-          <dt>Assignable GPUs</dt>
-          <dd>Unknown</dd>
-        </div>
+        <GpuReadings
+          present={readings.gpuPresent.value}
+          assignable={readings.gpuAssignable.value}
+        />
       </dl>
       <Text size="body-s">
         Container CPU ·{' '}
@@ -76,8 +97,10 @@ function Measurements({ site }: { site: TimedSite }) {
         ) : (
           <>
             <strong>{decimal(containerCpu.value)}%</strong> over{' '}
-            {decimal(containerCpu.intervalMs / 1000)} s{' · '}Docker stats ·{' '}
-            {age(containerCpu.ageMs + elapsed)}
+            {containerCpu.intervalMs < 1000
+              ? decimal(containerCpu.intervalMs) + ' ms'
+              : decimal(containerCpu.intervalMs / 1000) + ' s'}
+            {' · '}Docker stats received {age(containerCpu.ageMs + elapsed)}
           </>
         )}
       </Text>
@@ -90,8 +113,8 @@ function Measurements({ site }: { site: TimedSite }) {
             {flag(c.memoryLimit)}.{memory !== null && <> Total memory · {memory} bytes.</>}
           </p>
           <p>
-            Host · Free CPU, CPU load, free memory and GPU presence are unknown. Storage · Free disk
-            space is unknown.
+            Host · Free CPU, CPU load and free memory are unknown. Storage · Free disk space is
+            unknown.
           </p>
           <p>Operator · Guest route declared · {flag(c.guestRouteProvided)}.</p>
           <p>
@@ -115,13 +138,15 @@ function Measurements({ site }: { site: TimedSite }) {
 }
 
 function SiteCard({ site, label }: { site: TimedSite; label: string }) {
+  const statusId = useId();
   const state = stateOf(site);
   const blockers: Blocker[] = state === 'online' ? site.blockers : [state];
   return (
     <div className="site-card">
       <div className="heading">
-        <Radio value={site.id} label={<bdi>{label}</bdi>} />
+        <Radio value={site.id} aria-describedby={statusId} label={<bdi>{label}</bdi>} />
         <Badge
+          id={statusId}
           dot
           status={state === 'online' ? 'success' : state === 'pending' ? 'neutral' : 'warning'}
         >
