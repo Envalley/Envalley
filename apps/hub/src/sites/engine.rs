@@ -155,9 +155,10 @@ impl Profile {
         if cycle.expired(received) {
             return Err(Failure::Offline);
         }
-        let bytes = response?;
-        let info =
-            Info::parse(&bytes, self.expected, self.guest_route).ok_or(Failure::Unverified)?;
+        let info = {
+            let bytes = response?;
+            Info::parse(&bytes, self.expected, self.guest_route).ok_or(Failure::Unverified)?
+        };
         if cycle.expired(cycle.clock.read()) {
             return Err(Failure::Offline);
         }

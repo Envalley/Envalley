@@ -254,6 +254,22 @@ async fn validation_checks_exact_scope_and_current_membership_without_polling() 
             .call("POST", &other, validation(&mine_list), 404)
             .await;
     }
+    client
+        .call(
+            "POST",
+            &format!("{mine}/{}/validate", "a".repeat(32)),
+            validation(&client.get(&list).await),
+            404,
+        )
+        .await;
+    client
+        .call(
+            "GET",
+            &format!("/spaces/{}/sites", "c".repeat(32)),
+            Value::Null,
+            404,
+        )
+        .await;
     let old = member.get(&list).await;
     let body = validation(&old);
     let validation_api = validation(&client.get(&list).await);
@@ -338,8 +354,98 @@ async fn validation_checks_exact_scope_and_current_membership_without_polling() 
         .exists([&team, &a, membership])
         .unwrap()
     );
-    assert!(!db.prepare("SELECT 1 FROM access_events WHERE action='validate_site' AND space_id=? AND target_id=?")
-        .unwrap().exists([&team,&p]).unwrap());
+    assert!(
+        !db.prepare(
+            "SELECT 1 FROM access_events WHERE action='validate_site' AND space_id=? AND target_id=?"
+        )
+        .unwrap()
+        .exists([&team, &p])
+        .unwrap()
+    );
+    // Cross-space list_sites denials attribute the verified target space with grant_id IS NULL
+    // for session, personal token, and automation bearer alike.
+    for kind in ["session", "token", "automation"] {
+        let count: i64 = db
+            .query_one(
+                "SELECT count(*) FROM access_events WHERE action='list_sites' AND result='denied'
+                 AND reason='not_found' AND credential_kind=?1 AND space_id=?2 AND target_id=?2
+                 AND grant_id IS NULL",
+                [kind, personal.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1, "cross-space list_sites denial for {kind}");
+    }
+    // Cross-space and wrong-parent validate_site denials attribute the authoritative (personal, p)
+    // target with grant_id IS NULL (admin wrong-parent=1, member cross+wrong=2, token=2, automation=2).
+    for (kind, expected) in [("session", 3), ("token", 2), ("automation", 2)] {
+        let count: i64 = db
+            .query_one(
+                "SELECT count(*) FROM access_events WHERE action='validate_site' AND result='denied'
+                 AND reason='not_found' AND credential_kind=?1 AND space_id=?2 AND target_id=?3
+                 AND grant_id IS NULL",
+                [kind, personal.as_str(), p.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, expected, "foreign validate_site denial for {kind}");
+    }
+    // Absent site in an existing space clears bearer grant_id and records the verified space_id.
+    for (target_space, kind, expected) in [
+        (team.as_str(), "session", 2),
+        (team.as_str(), "token", 1),
+        (team.as_str(), "automation", 1),
+        (personal.as_str(), "token", 1),
+    ] {
+        let count: i64 = db
+            .query_one(
+                "SELECT count(*) FROM access_events WHERE action='validate_site' AND result='denied'
+                 AND reason='not_found' AND credential_kind=?1 AND space_id=?2
+                 AND target_id IS NULL AND grant_id IS NULL",
+                [kind, target_space],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            count, expected,
+            "absent site denial in {target_space} for {kind}"
+        );
+    }
+    // Stale session membershipId denial attributes verified (team, a) with grant_id IS NULL.
+    let stale_membership: i64 = db
+        .query_one(
+            "SELECT count(*) FROM access_events WHERE action='validate_site' AND result='denied'
+             AND reason='not_found' AND credential_kind='session' AND space_id=?1 AND target_id=?2
+             AND grant_id IS NULL",
+            [team.as_str(), a.as_str()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    // Stale membershipId after readmission + admin validating after removal = 2.
+    assert_eq!(stale_membership, 2);
+    // Missing session membershipId and forbidden bearer membershipId (400) attribute verified (team, a)
+    // with grant_id IS NULL.
+    for kind in ["session", "token"] {
+        let bad_membership: i64 = db
+            .query_one(
+                "SELECT count(*) FROM access_events WHERE action='validate_site' AND result='denied'
+                 AND reason='invalid_request' AND credential_kind=?1 AND space_id=?2 AND target_id=?3
+                 AND grant_id IS NULL",
+                [kind, team.as_str(), a.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(bad_membership, 1, "bad membershipId denial for {kind}");
+    }
+    // Non-existent path IDs never enter access_events.
+    let unverified: i64 = db
+        .query_one(
+            "SELECT count(*) FROM access_events WHERE space_id=?1 OR target_id=?1 OR target_id=?2",
+            ["c".repeat(32), "a".repeat(32)],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(unverified, 0);
     drop(db);
     let (ok, text) = Store::inspect(&store.root.path().join("data")).unwrap();
     assert!(ok && !text.contains("synthetic-private-marker"));
@@ -475,6 +581,17 @@ async fn strict_validation_requests_and_audit_outcomes() {
         .unwrap();
     admin.call("POST", &path, good, 503).await;
     hub.shutdown().await.unwrap();
+    let db = store.read_only();
+    assert!(
+        db.prepare(
+            "SELECT 1 FROM access_events WHERE action='validate_site' AND result='denied'
+             AND reason='release_changed' AND space_id=?1 AND target_id=?2 AND grant_id=?3"
+        )
+        .unwrap()
+        .exists([space.as_str(), site.as_str(), field(&data, "membershipId")])
+        .unwrap()
+    );
+    drop(db);
     assert!(Store::inspect(&store.root.path().join("data")).unwrap().0);
 }
 

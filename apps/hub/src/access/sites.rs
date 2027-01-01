@@ -1,4 +1,4 @@
-use rusqlite::params;
+use rusqlite::OptionalExtension;
 
 use super::{
     Owner,
@@ -14,8 +14,15 @@ impl Owner {
         space: String,
         event: &mut Event,
     ) -> Result<Response> {
-        let grant = user.grant(&self.db, &space)?;
+        if !self
+            .db
+            .prepare_cached("SELECT 1 FROM spaces WHERE id=?")?
+            .exists([&space])?
+        {
+            return Err(NOT_FOUND);
+        }
         event.locate(&space, &space);
+        let grant = user.grant(&self.db, &space)?;
         event.grant = Some(grant.clone());
         let membership = (user.method == Method::Session).then_some(grant);
         let mut query = self
@@ -34,14 +41,27 @@ impl Owner {
         request: Selection,
         event: &mut Event,
     ) -> Result<Response> {
-        let grant = user.grant(&self.db, space)?;
-        if !self
+        let Some(owner_space): Option<String> = self
             .db
-            .prepare_cached("SELECT 1 FROM sites WHERE space_id=? AND id=?")?
-            .exists(params![space, site])?
-        {
+            .prepare_cached("SELECT space_id FROM sites WHERE id=?")?
+            .query_row([site], |row| row.get(0))
+            .optional()?
+        else {
+            if self
+                .db
+                .prepare_cached("SELECT 1 FROM spaces WHERE id=?")?
+                .exists([space])?
+            {
+                event.space = Some(space.to_owned());
+                event.grant = None;
+            }
+            return Err(NOT_FOUND);
+        };
+        event.locate(&owner_space, site);
+        if owner_space != space {
             return Err(NOT_FOUND);
         }
+        let grant = user.grant(&self.db, space)?;
         match (user.method, &request.membership_id) {
             (Method::Session, Some(id)) if security::valid_id(id) => {
                 if id != &grant {
@@ -51,7 +71,6 @@ impl Owner {
             (Method::Personal | Method::Automation, None) => {}
             _ => return Err(BAD_REQUEST),
         }
-        event.locate(space, site);
         event.grant = Some(grant);
         self.sites
             .validate(&self.clock, space, site, &request)

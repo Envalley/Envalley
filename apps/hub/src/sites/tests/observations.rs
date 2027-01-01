@@ -579,6 +579,35 @@ async fn bounded_headers_and_body_reject_even_a_valid_id_beyond_the_limit() {
         let (result, ()) = tokio::join!(profile.observe(&clock, &dns), server);
         assert_eq!(result.is_ok(), allowed);
     }
+    let container = "a".repeat(64);
+    let with_stats = unix(socket.to_str().unwrap(), Some(container.clone()));
+    let stats_path = format!("/v1.53/containers/{container}/stats?stream=false&one-shot=true");
+    let stats_base = format!(
+        r#"{{"id":"{container}","read":"2026-03-01T04:05:06.123456789Z","os_type":"linux","cpu_stats":{{"cpu_usage":{{"total_usage":150000000}}}}}}"#
+    );
+    let info_full = format!("{INFO}{}", " ".repeat((1 << 20) - INFO.len()));
+    for (stats_len, has_point) in [(1 << 20, true), ((1 << 20) + 1, false)] {
+        let stats_body = format!("{stats_base}{}", " ".repeat(stats_len - stats_base.len()));
+        let server = async {
+            let (mut connection, _) = listener.accept().await.unwrap();
+            request(&mut connection, "/v1.53/info").await;
+            reply(&mut connection, "200 OK", info_full.as_bytes()).await;
+            request(&mut connection, &stats_path).await;
+            let _ = connection
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{stats_body}",
+                        stats_body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await;
+        };
+        let dns = Dns::default();
+        let (result, ()) = tokio::join!(with_stats.observe(&clock, &dns), server);
+        let sample = result.unwrap();
+        assert_eq!(sample.point.is_some(), has_point);
+    }
 }
 
 #[tokio::test(start_paused = true)]
