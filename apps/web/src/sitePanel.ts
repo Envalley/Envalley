@@ -29,7 +29,7 @@ interface Draft extends Scope {
 // a page refresh, even in memory.
 export interface SiteMemory {
   draft: Draft | null;
-  recovery: 'ready' | 'retried' | 'stopped';
+  recovery: 'ready' | 'retryPending' | 'stopped';
 }
 
 interface Binding {
@@ -164,6 +164,11 @@ export class SitePanel {
     if (this.memory.recovery === 'stopped') {
       this.show({ kind: 'failed' });
     } else {
+      // A marker change can cancel this attempt before its response arrives.
+      // Only a successful list read or an explicit retry can renew it here.
+      if (this.memory.recovery === 'retryPending') {
+        this.memory.recovery = 'stopped';
+      }
       this.start();
     }
     return () => {

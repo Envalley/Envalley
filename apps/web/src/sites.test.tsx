@@ -851,3 +851,33 @@ it('allows a lower memory limit to clear a capacity blocker', async () => {
   await check();
   expect(approved()).toBe(true);
 });
+
+it('spends the single automatic retry even if another tab interrupts that request', async () => {
+  const delayed = held();
+  let attempts = 0;
+  const api = serve((path) => {
+    if (path === sites) {
+      attempts += 1;
+      if (attempts === 1) {
+        return error(401, 'unauthenticated');
+      }
+      if (attempts === 2) {
+        return delayed.reply;
+      }
+    }
+  });
+  await open();
+  expect(api.reads()).toHaveLength(2);
+  await interact(() => {
+    localStorage.setItem(marker, 'interrupted');
+    window.dispatchEvent(new StorageEvent('storage', { key: marker }));
+  });
+  expect(api.reads()[1]?.init.signal?.aborted).toBe(true);
+  await interact(() => delayed.finish(json(list)));
+  await advance(45_000);
+  expect(api.reads()).toHaveLength(2);
+  expect(has(first.name)).toBe(false);
+  await click(button('Retry'));
+  expect(api.reads()).toHaveLength(3);
+  expect(has(first.name)).toBe(true);
+});

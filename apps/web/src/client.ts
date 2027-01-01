@@ -1529,7 +1529,7 @@ export class Client {
             this.problem(unavailable);
             return;
           }
-          this.siteMemory.recovery = 'retried';
+          this.siteMemory.recovery = 'retryPending';
           if (error) {
             this.failed(signal, error, unavailable);
           } else {
