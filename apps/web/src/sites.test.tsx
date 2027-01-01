@@ -383,7 +383,7 @@ it.each(['success', 'denial'])('ignores a late %s after the form changed', async
   expect(has(first.name)).toBe(true);
 });
 
-it.each(['get', 'post', 'invalid', 'network'])(
+it.each(['get', 'post', 'invalid', 'network', 'ambiguous'])(
   'clears only the panel after %s failure and waits for one explicit retry',
   async (mode) => {
     let reject = false;
@@ -398,6 +398,9 @@ it.each(['get', 'post', 'invalid', 'network'])(
         }
         return error(503, 'unavailable');
       }
+      if (path === validate && mode === 'ambiguous' && reject) {
+        return error(400, 'ambiguous_credentials');
+      }
       if (path === validate && mode === 'post' && reject) {
         return error(503, 'unavailable');
       }
@@ -411,7 +414,10 @@ it.each(['get', 'post', 'invalid', 'network'])(
     await check();
     expect(approved()).toBe(true);
     reject = true;
-    if (mode === 'post') {
+    const inside = mode !== 'network';
+    const control = inside ? radio('1') : button('Create token');
+    control.focus();
+    if (mode === 'post' || mode === 'ambiguous') {
       await check();
     } else {
       await advance(15_000);
@@ -422,6 +428,7 @@ it.each(['get', 'post', 'invalid', 'network'])(
     expect(approved()).toBe(false);
     expect(button('Create token')).toBeDefined();
     expect(button('Sign out')).toBeDefined();
+    expect(document.activeElement === (inside ? button('Retry') : control)).toBe(true);
     const count = api.reads().length;
     await advance(60_000);
     expect(api.reads()).toHaveLength(count);
@@ -498,6 +505,9 @@ it.each([403, 404, 'membership'])(
   async (mode) => {
     let deny = false;
     const api = serve((path) => {
+      if (deny && path === '/api/spaces') {
+        return json({ items: [{ ...personal, membershipId: '9'.repeat(32) }, shared] });
+      }
       if (!deny || path !== sites) {
         return;
       }
@@ -638,3 +648,206 @@ it.each([401, 403])(
     expect(has(first.name)).toBe(true);
   },
 );
+
+it('expires the result and changes the badge from one reading of the clock', async () => {
+  serve();
+  await open();
+  await choose();
+  await check();
+  const start = Date.now();
+  let calls = 0;
+  // Session expiry and the first age check see a fresh site. Further
+  // clock reads within this same update would cross the threshold.
+  const clock = vi
+    .spyOn(Date, 'now')
+    .mockImplementation(() => start + (++calls <= 2 ? 41_999 : 42_000));
+  try {
+    await advance(1000);
+    expect(has('Stale') && approved()).toBe(false);
+    await advance(1);
+    expect(has('Stale')).toBe(true);
+    expect(approved()).toBe(false);
+  } finally {
+    clock.mockRestore();
+  }
+});
+
+it('does not tick when the only card has no age to show', async () => {
+  const item = { ...first, state: 'unverified', blockers: ['unverified'], snapshot: null };
+  const api = serve((path) => (path === sites ? json({ ...list, items: [item] }) : undefined));
+  await open();
+  expect(has('Unverified')).toBe(true);
+  const timers = vi.spyOn(window, 'setTimeout');
+  try {
+    await advance(14999);
+    expect(timers.mock.calls.some(([, ms]) => ms === 1000)).toBe(false);
+    await advance(1);
+    expect(api.reads()).toHaveLength(2);
+  } finally {
+    timers.mockRestore();
+  }
+});
+
+it.each(['defaults', 'preset'])(
+  'rejects a contradictory check on the same snapshot with %s',
+  async (mode) => {
+    const snapshot = {
+      ...first.snapshot,
+      capabilities: { ...first.snapshot.capabilities, guestRouteProvided: false },
+    };
+    const item = { ...first, snapshot, blockers: ['guestRouteMissing'] };
+    serve((path) => {
+      if (path === sites) {
+        return json({ ...list, items: [item] });
+      }
+      if (path === validate && mode === 'preset') {
+        return json({ ...validation, effective: list.preset.values });
+      }
+    });
+    await open();
+    await choose();
+    expect(has('Default settings blocked')).toBe(true);
+    if (mode === 'preset') {
+      await click(radio('Development'));
+    }
+    await check();
+    expect(approved()).toBe(false);
+    expect(failed()).toBe(true);
+  },
+);
+
+it('never rounds memory up to an unattainable limit', async () => {
+  const { readings } = first.snapshot;
+  const memoryTotal = { ...readings.memoryTotal, value: 1024 * 1048576 - 4096 };
+  const snapshot = { ...first.snapshot, readings: { ...readings, memoryTotal } };
+  const item = { ...first, snapshot, blockers: ['memoryExceedsTotal'] };
+  serve((path) => (path === sites ? json({ ...list, items: [item] }) : undefined));
+  await open();
+  expect(has('<1024 MiB')).toBe(true);
+  expect(has('The memory limit exceeds total capacity')).toBe(true);
+});
+
+it.each([403, 404])(
+  'keeps token creation and its one-time disclosure usable during a persistent Sites %i',
+  async (code) => {
+    const token = {
+      id: 'a'.repeat(32),
+      name: 'Job',
+      spaceId: personal.id,
+      createdAt: validation.checkedAt,
+    };
+    let created = false;
+    const api = serve((path, init) => {
+      if (path === sites) {
+        return error(code, code === 403 ? 'forbidden' : 'not_found');
+      }
+      if (path === '/api/me/tokens' && init.method === 'POST') {
+        created = true;
+        return Response.json({ ...token, token: 't'.repeat(43) }, { status: 201 });
+      }
+      if (path === '/api/me/tokens' && created) {
+        return json({ items: [token] });
+      }
+    });
+    await open();
+    expect(failed()).toBe(true);
+    expect(api.calls.filter(({ path }) => path === '/api/spaces')).toHaveLength(2);
+    await interact(() => {
+      fireEvent.change(screen.getByLabelText('Token name'), { target: { value: token.name } });
+    });
+    await click(button('Create token'));
+    await advance(45000);
+    expect(document.querySelector('code.secret')?.textContent === 't'.repeat(43)).toBe(true);
+    expect(failed()).toBe(true);
+    expect(api.reads()).toHaveLength(2);
+  },
+);
+
+it.each(['same', 'other', 'without logout'])(
+  'resumes Sites after a confirmed login in another tab (%s)',
+  async (mode) => {
+    let phase = 'failed';
+    const api = serve((path) => {
+      if (phase === 'failed' && path === sites) {
+        return error(401, 'unauthenticated');
+      }
+      if (path === '/api/session') {
+        if (phase === 'guest') {
+          return error(401, 'unauthenticated');
+        }
+        if (phase === 'new') {
+          return Response.json(
+            {
+              storeId: status.storeId,
+              login: mode === 'other' ? 'south' : 'north',
+              actorId: (mode === 'other' ? 'a' : 'b').repeat(32),
+              isAdmin: false,
+              csrfToken: 'd'.repeat(43),
+              expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+            },
+            { headers: { Date: new Date().toUTCString() } },
+          );
+        }
+      }
+    });
+    const switchTab = (next: string) =>
+      interact(() => {
+        phase = next;
+        localStorage.setItem(marker, next);
+        window.dispatchEvent(new StorageEvent('storage', { key: marker }));
+      });
+    await open();
+    expect(api.reads()).toHaveLength(2);
+    await switchTab('same session');
+    expect(api.reads()).toHaveLength(2);
+    if (mode !== 'without logout') {
+      await switchTab('guest');
+      expect(has('Sign in')).toBe(true);
+    }
+    await switchTab('new');
+    expect(api.reads()).toHaveLength(3);
+    expect(has(first.name)).toBe(true);
+  },
+);
+
+it('waits for the membership recheck and ignores its answer after navigation', async () => {
+  const grant = held();
+  let requests = 0;
+  const api = serve((path) => {
+    if (path === sites) {
+      return error(404, 'not_found');
+    }
+    if (path === '/api/spaces' && ++requests === 2) {
+      return grant.reply;
+    }
+  });
+  await open();
+  expect(has('Loading sites')).toBe(true);
+  expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
+  await click(button('Studio (shared)'));
+  expect(has(second.name)).toBe(true);
+  await interact(() => grant.finish(json({ items: [personal] })));
+  expect(has(second.name)).toBe(true);
+  expect(failed()).toBe(false);
+  expect(api.reads()).toHaveLength(1);
+});
+
+it('allows a lower memory limit to clear a capacity blocker', async () => {
+  const { readings } = first.snapshot;
+  const memoryTotal = { ...readings.memoryTotal, value: 512 * 1048576 };
+  const snapshot = { ...first.snapshot, readings: { ...readings, memoryTotal } };
+  const item = { ...first, snapshot, blockers: ['memoryExceedsTotal'] };
+  serve((path) => {
+    if (path === sites) {
+      return json({ ...list, items: [item] });
+    }
+    if (path === validate) {
+      return json({ ...valid, effective: { ...defaults, memoryMiB: 512 } });
+    }
+  });
+  await open();
+  await choose();
+  await click(radio('512'));
+  await check();
+  expect(approved()).toBe(true);
+});

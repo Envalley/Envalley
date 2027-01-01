@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useSyncExternalStore } from 'react';
+import { useEffect, useId, useLayoutEffect, useRef, useSyncExternalStore } from 'react';
 import { Badge, Button, CopyButton, Radio, RadioGroup, Text, Title } from '@docouno/unica';
 import { Section, When } from './Controls.js';
 import { distinctLabels } from './labels.js';
@@ -36,6 +36,12 @@ const flag = (value: boolean | null) => (value === null ? 'Unknown' : value ? 'Y
 const age = (ms: number) => Math.floor(ms / 1000) + ' s ago';
 const decimal = (n: number) => (n > 0 && n < 0.01 ? '<0.01' : String(Number(n.toFixed(2))));
 
+function memorySize(bytes: number) {
+  const mib = bytes / 1_048_576;
+  const rounded = Number(mib.toFixed(2));
+  return (rounded > mib && Number.isInteger(rounded) ? '<' + rounded : decimal(mib)) + ' MiB';
+}
+
 export function GpuReadings({
   present,
   assignable,
@@ -68,7 +74,7 @@ function Measurements({ site }: { site: TimedSite }) {
   }
   const { capabilities: c, readings } = snapshot;
   const { cpuTotal, memoryTotal, containerCpu } = readings;
-  const elapsed = site.elapsed();
+  const { elapsed } = site;
   const memory = memoryTotal.value;
   return (
     <>
@@ -83,7 +89,7 @@ function Measurements({ site }: { site: TimedSite }) {
         </div>
         <div>
           <dt>Memory total</dt>
-          <dd>{memory === null ? 'Unknown' : decimal(memory / 1_048_576) + ' MiB'}</dd>
+          <dd>{memory === null ? 'Unknown' : memorySize(memory)}</dd>
         </div>
         <GpuReadings
           present={readings.gpuPresent.value}
@@ -276,11 +282,28 @@ export function Sites({ panel }: { panel: SitePanel }) {
   const view = useSyncExternalStore(panel.subscribe, panel.snapshot);
   useEffect(() => panel.open(), [panel]);
   const section = useRef<HTMLDivElement>(null);
+  const retry = useRef<HTMLButtonElement>(null);
+  const focused = useRef(false);
+  useLayoutEffect(() => {
+    if (view.kind === 'failed' && focused.current && document.activeElement === document.body) {
+      retry.current?.focus();
+    }
+  }, [view.kind]);
   const draft = view.kind === 'ready' ? view.draft : null;
   const parameters = draft?.parameters;
   const rows = view.kind === 'ready' ? distinctLabels(view.items, (site) => site.name) : [];
   return (
-    <div ref={section} tabIndex={-1} className="sites">
+    <div
+      ref={section}
+      tabIndex={-1}
+      className="sites"
+      onFocusCapture={() => {
+        focused.current = true;
+      }}
+      onBlurCapture={() => {
+        focused.current = false;
+      }}
+    >
       <Section
         title="Sites"
         detail={
@@ -295,6 +318,7 @@ export function Sites({ panel }: { panel: SitePanel }) {
               Could not verify access to sites. Check your connection and try again.
             </Text>
             <Button
+              ref={retry}
               size="s"
               variant="secondary"
               onClick={() => {

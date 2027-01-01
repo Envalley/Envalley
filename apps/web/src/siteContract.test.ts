@@ -62,6 +62,11 @@ it.each([
   withSite({ snapshot: null }),
   withSite({ lastAttemptAt: null }),
   withSite({ lastAttemptAt: '2026-02-31T12:00:00Z' }),
+  withSite({ sequence: 1, snapshot: { ...snapshot, sequence: 1 } }),
+  withSite({
+    blockers: ['platformUnsupported'],
+    snapshot: { ...snapshot, capabilities: { ...snapshot.capabilities, os: 'windows' } },
+  }),
   withSnapshot({ ageMs: -1 }),
   withSnapshot({ ageMs: 45000 }),
   withSnapshot({ capabilities: { ...snapshot.capabilities, cpuQuota: 1 } }),

@@ -211,7 +211,12 @@ function validCard(value: unknown): value is Site {
         return false;
       }
     }
-    if (containerCpu.ageMs !== null && containerCpu.ageMs > snapshot.ageMs) {
+    if (
+      containerCpu.ageMs !== null &&
+      (containerCpu.ageMs > snapshot.ageMs ||
+        snapshot.capabilities.os !== 'linux' ||
+        snapshot.sequence < 2)
+    ) {
       return false;
     }
   }

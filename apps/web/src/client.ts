@@ -526,6 +526,7 @@ export class Client {
     const changedHub = previous.storeId !== status.storeId;
     const restarted = !changedHub && previous.runId !== status.runId;
     if (changedHub || restarted) {
+      this.siteMemory.recovery = 'ready';
       this.connection.status = status;
       this.connection.publish(status);
     }
@@ -708,6 +709,11 @@ export class Client {
             );
     }
     const replaced = !sameSession(session, this.session);
+    // A confirmed sign-out or a different login in another tab ends the
+    // budget. The same session after marker invalidation must not renew it.
+    if (!session || (this.session && replaced)) {
+      this.siteMemory.recovery = 'ready';
+    }
     if (replaced) {
       this.checkingExpiry = false;
       if (session) {
@@ -1530,9 +1536,32 @@ export class Client {
             this.refresh();
           }
         },
-        denied: () => {
-          this.selection = { kind: 'space', id: spaceId, missing: true };
-          this.readPage(session, null);
+        denied: (offerRetry) => {
+          hub
+            .account(session, signal)
+            .read('/spaces', hub.check.spaces)
+            .then(({ items }) => {
+              if (!this.current(signal) || this.view.kind !== 'dashboard') {
+                return;
+              }
+              const current = items.find((item) => item.id === spaceId);
+              if (current?.membershipId === membershipId) {
+                this.show({ ...this.view, spaces: items });
+                offerRetry();
+                return;
+              }
+              return this.display(
+                signal,
+                session,
+                {
+                  spaces: items,
+                  pane: { kind: 'missing', available: !!current },
+                },
+                null,
+                null,
+              );
+            })
+            .catch((error: unknown) => this.failed(signal, error, unavailable));
         },
       },
       this.siteMemory,

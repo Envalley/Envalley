@@ -3,6 +3,7 @@ import {
   freshMs,
   selectionResult,
   siteList,
+  type Blocker,
   type Settings,
   type Site,
   type SiteList,
@@ -37,10 +38,10 @@ interface Binding {
   signal: AbortSignal;
   current: (stale: boolean) => boolean;
   recheck: (error?: unknown) => void;
-  denied: () => void;
+  denied: (offerRetry: () => void) => void;
 }
 
-export type TimedSite = Site & { elapsed: () => number };
+export type TimedSite = Site & { elapsed: number; measure: (now: Instant) => number };
 interface Ready {
   kind: 'ready';
   items: TimedSite[];
@@ -56,33 +57,34 @@ type View = { kind: 'loading' | 'failed' } | Ready;
 const changed = 'Site information changed. Check your selection again.';
 const newRelease = 'The release changed. Review the settings and choose a site again.';
 
-function stopwatch() {
-  const start = performance.now();
-  const wall = Date.now();
-  let elapsed = 0;
-  return () => {
-    elapsed = Math.max(elapsed, performance.now() - start, Date.now() - wall);
-    return elapsed;
-  };
+function instant() {
+  return { active: performance.now(), wall: Date.now() };
 }
+type Instant = ReturnType<typeof instant>;
 
-function timed(item: Site, elapsed: () => number, previous?: TimedSite): TimedSite {
+function timed(item: Site, start: Instant, now: Instant, previous?: TimedSite): TimedSite {
   if (previous && item.sequence < previous.sequence) {
     return previous;
   }
   // Charge the entire request. A faster response for the same observation
   // cannot make that observation younger or renew a lapsed check.
+  const sinceStart = (end: Instant) => Math.max(end.active - start.active, end.wall - start.wall);
   const snapshot = item.snapshot;
   const prior = previous?.snapshot;
   const extra =
     snapshot && previous && prior && prior.sequence === snapshot.sequence
-      ? Math.max(0, prior.ageMs + previous.elapsed() - snapshot.ageMs - elapsed())
+      ? Math.max(0, prior.ageMs + previous.measure(now) - snapshot.ageMs - sinceStart(now))
       : 0;
-  return { ...item, elapsed: () => elapsed() + extra };
+  let elapsed = 0;
+  const measure = (end: Instant) => {
+    elapsed = Math.max(elapsed, sinceStart(end) + extra);
+    return elapsed;
+  };
+  return { ...item, elapsed: measure(now), measure };
 }
 
 export function stateOf(site: TimedSite) {
-  return site.state === 'online' && site.snapshot && site.snapshot.ageMs + site.elapsed() >= freshMs
+  return site.state === 'online' && site.snapshot && site.snapshot.ageMs + site.elapsed >= freshMs
     ? 'stale'
     : site.state;
 }
@@ -113,6 +115,18 @@ function stillApplies(result: Validation, site: TimedSite) {
         ['pending', 'offline', 'stale', 'unverified'].includes(reason),
       )
     : result.blockers[0] === state;
+}
+
+// Only a changed limit may change its own capacity blocker. All other
+// reasons must agree with the Hub's defaults on this same observation.
+function consistent(result: Validation, site: Site, release: Ready['release']) {
+  const { cpu, memoryMiB } = release.parameters;
+  const unchanged = (reason: Blocker) =>
+    (reason !== 'cpuExceedsTotal' || result.effective.cpu === cpu.default) &&
+    (reason !== 'memoryExceedsTotal' || result.effective.memoryMiB === memoryMiB.default);
+  const actual = result.blockers.filter(unchanged);
+  const expected = site.blockers.filter(unchanged);
+  return actual.length === expected.length && actual.every((reason, i) => reason === expected[i]);
 }
 
 // One mounted space panel. Request identity fences even transports which
@@ -193,20 +207,35 @@ export class SitePanel {
   private show(view: View) {
     window.clearTimeout(this.tick);
     if (view.kind === 'ready') {
+      // One clock sample for expiry, the badge and every displayed age.
+      const now = instant();
+      let next = Infinity;
+      const items = view.items.map((site) => {
+        if (!site.snapshot) {
+          return site;
+        }
+        const elapsed = site.measure(now);
+        const left = freshMs - site.snapshot.ageMs - elapsed;
+        next = Math.min(next, 1000);
+        if (site.state === 'online' && left > 0) {
+          next = Math.min(next, Math.ceil(left));
+        }
+        return { ...site, elapsed };
+      });
+      view = { ...view, items };
       const current = selected(view);
       if (view.result && (!current || !stillApplies(view.result, current))) {
         view = { ...view, result: null, message: changed };
+      } else if (
+        view.result &&
+        current &&
+        stateOf(current) === 'online' &&
+        !consistent(view.result, current, view.release)
+      ) {
+        this.failed();
+        return;
       }
-      let next = 1000;
-      for (const site of view.items) {
-        if (site.state === 'online' && site.snapshot) {
-          const left = freshMs - site.snapshot.ageMs - site.elapsed();
-          if (left > 0) {
-            next = Math.min(next, Math.ceil(left));
-          }
-        }
-      }
-      if (view.items.length) {
+      if (Number.isFinite(next)) {
         this.tick = window.setTimeout(() => {
           if (this.binding.current(false)) {
             this.show({ ...this.view });
@@ -220,13 +249,17 @@ export class SitePanel {
 
   private failed(error?: unknown) {
     this.stop();
-    this.show({ kind: 'failed' });
     if (stale(error)) {
       this.memory.draft = null;
+      this.show({ kind: 'failed' });
       this.binding.recheck(error);
     } else if (error instanceof HubError && (error.status === 403 || error.status === 404)) {
       this.memory.draft = null;
-      this.binding.denied();
+      this.show({ kind: 'loading' });
+      // Do not race a manual retry against the membership recheck.
+      this.binding.denied(() => this.show({ kind: 'failed' }));
+    } else {
+      this.show({ kind: 'failed' });
     }
   }
 
@@ -249,7 +282,7 @@ export class SitePanel {
     this.reading?.abort();
     const request = new AbortController();
     this.reading = request;
-    const elapsed = stopwatch();
+    const start = instant();
     let list: SiteList;
     try {
       list = await account(this.binding.session, request.signal).read(this.path, siteList);
@@ -266,7 +299,8 @@ export class SitePanel {
     this.memory.recovery = 'ready';
     const current = this.view.kind === 'ready' ? this.view : null;
     const previous = new Map(current?.items.map((site) => [site.id, site]));
-    const items = list.items.map((site) => timed(site, elapsed, previous.get(site.id)));
+    const now = instant();
+    const items = list.items.map((site) => timed(site, start, now, previous.get(site.id)));
     const draft = this.memory.draft;
     const reset = draft !== null && !matches(draft, this.binding.scope, list);
     if (reset) {
@@ -368,7 +402,12 @@ export class SitePanel {
         return;
       }
       this.checking = null;
-      if (error instanceof HubError && error.status === 400 && this.view.kind === 'ready') {
+      if (
+        error instanceof HubError &&
+        error.status === 400 &&
+        error.code === 'invalid_request' &&
+        this.view.kind === 'ready'
+      ) {
         this.show({
           ...this.view,
           checking: false,
