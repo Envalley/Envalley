@@ -1,4 +1,5 @@
 import * as hub from './api.js';
+import { SitePanel, type SiteMemory } from './sitePanel.js';
 import {
   IncompleteAccount,
   isActive,
@@ -24,6 +25,7 @@ export type Dashboard = Workspace & {
   busy: boolean;
   notice: Notice | null;
   secret: Disclosure | null;
+  sites: SitePanel | null;
 };
 
 type View =
@@ -201,6 +203,7 @@ export class Client {
   private staleSession = false;
   private syncInvalidated = false;
   private selection: Selection = { kind: 'space' };
+  private readonly siteMemory: SiteMemory = { draft: null, recovery: 'ready' };
   // Only the evidence needed to reconcile a lost reply or carry a confirmed
   // result across a refresh. Never retain a form, secret or replay instruction.
   private pending: Pending | null = null;
@@ -588,6 +591,7 @@ export class Client {
   }
 
   private resetContext(keepOwner = false) {
+    this.siteMemory.draft = null;
     window.clearTimeout(this.expiry);
     this.checkingExpiry = false;
     this.session = null;
@@ -599,6 +603,11 @@ export class Client {
     this.invitation = null;
     this.pending = null;
     this.selection = { kind: 'space' };
+  }
+
+  retry() {
+    this.siteMemory.recovery = 'ready';
+    this.refresh();
   }
 
   refresh() {
@@ -711,6 +720,7 @@ export class Client {
       }
     }
     if (!session || replaced) {
+      this.siteMemory.draft = null;
       this.selection = { kind: 'space' };
     }
     this.session = session;
@@ -840,6 +850,7 @@ export class Client {
     if (action.kind === 'logout' && !expected) {
       return;
     }
+    this.siteMemory.draft = null;
     const beforeStore = connection.status.storeId;
     const beforeGeneration = this.generation;
     const verifiedSession = this.view.kind === 'dashboard';
@@ -1018,6 +1029,7 @@ export class Client {
             return;
           }
           if (state === 'same') {
+            this.siteMemory.recovery = 'ready';
             this.session = issued;
             this.sessionGeneration = this.generation;
             this.loginRunId = runId;
@@ -1346,6 +1358,9 @@ export class Client {
                   selection.kind === 'manage'))
             ? writeUncertain
             : null;
+    if (!sameSelection(this.selection, selection)) {
+      this.siteMemory.draft = null;
+    }
     this.selection = selection;
     if (!keepRemoval) {
       this.pending = carry ? { kind: 'settled', notice: carry, scope: 'list' } : null;
@@ -1365,7 +1380,7 @@ export class Client {
         : { kind: 'loading' };
     const signal = this.begin(
       view.kind === 'dashboard' && sameSession(view.session, session)
-        ? { ...view, pane, busy: true, notice: null, secret: null }
+        ? { ...view, pane, busy: true, notice: null, secret: null, sites: null }
         : { kind: 'waiting' },
     );
     load(hub.account(session, signal), selection)
@@ -1478,6 +1493,52 @@ export class Client {
     }
   }
 
+  private sitePanel(signal: AbortSignal, session: hub.LiveSession, pane: Pane) {
+    if (pane.kind !== 'space' || !this.connection || !this.generation) {
+      this.siteMemory.draft = null;
+      return null;
+    }
+    const { id: spaceId, membershipId } = pane.space;
+    const scope = { ...this.connection.status, generation: this.generation, spaceId, membershipId };
+    return new SitePanel(
+      {
+        scope,
+        session,
+        signal,
+        current: (stale) => {
+          if (!this.current(signal, stale && this.ownsMarker()) || document.hidden) {
+            return false;
+          }
+          if (session.remaining() <= 0) {
+            this.refresh();
+            return false;
+          }
+          return true;
+        },
+        recheck: (error) => {
+          // This budget belongs to the window. Session, token and space reads
+          // can succeed on every retry even when Sites always returns 401.
+          if (this.siteMemory.recovery !== 'ready') {
+            this.siteMemory.recovery = 'stopped';
+            this.problem(unavailable);
+            return;
+          }
+          this.siteMemory.recovery = 'retried';
+          if (error) {
+            this.failed(signal, error, unavailable);
+          } else {
+            this.refresh();
+          }
+        },
+        denied: () => {
+          this.selection = { kind: 'space', id: spaceId, missing: true };
+          this.readPage(session, null);
+        },
+      },
+      this.siteMemory,
+    );
+  }
+
   private async display(
     signal: AbortSignal,
     session: hub.LiveSession,
@@ -1526,6 +1587,7 @@ export class Client {
     this.show({
       kind: 'dashboard',
       ...page,
+      sites: this.sitePanel(signal, session, pane),
       session,
       notice: this.finishNotice(notice, active),
       secret,
@@ -1538,7 +1600,7 @@ export class Client {
     if (view.kind !== 'dashboard' || view.busy || !this.current(this.active.signal)) {
       return;
     }
-    const signal = this.begin({ ...view, busy: true, notice: null, secret: null });
+    const signal = this.begin({ ...view, busy: true, notice: null, secret: null, sites: null });
     const tokenSpaceId =
       action.kind === 'remove' && action.resource === 'tokens'
         ? view.pane.kind === 'space'

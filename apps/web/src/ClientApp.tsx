@@ -162,7 +162,7 @@ function Access({
             <AlertTitle>{view.message}</AlertTitle>
             {view.retry && (
               <AlertActions>
-                <Button size="s" data-retry="" onClick={() => client.refresh()}>
+                <Button size="s" data-retry="" onClick={() => client.retry()}>
                   Retry
                 </Button>
                 {view.canSignOut && signOut}

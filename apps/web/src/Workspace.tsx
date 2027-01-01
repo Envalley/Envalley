@@ -18,6 +18,7 @@ import type { Space, SshKey, Token } from './api.js';
 import type { Client, Dashboard } from './client.js';
 import { Create, Item, Section, When } from './Controls.js';
 import { Manage } from './Manage.js';
+import { Sites } from './Sites.js';
 import { Message, PasswordForm } from './SignIn.js';
 import type { Disclosure, Pane } from './access.js';
 
@@ -316,6 +317,7 @@ export function Workspace({
                     <dd>{session.actorId}</dd>
                   </div>
                 </dl>
+                {view.sites && <Sites panel={view.sites} />}
                 <Section
                   title="Personal API tokens"
                   detail={

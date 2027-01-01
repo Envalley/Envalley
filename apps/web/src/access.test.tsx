@@ -12,6 +12,8 @@ import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import access from '../../../fixtures/access.json';
 import status from '../../../fixtures/status.json';
+import { list as sites } from '../../../fixtures/site-selection.json';
+import { record } from './wire.js';
 import { check, type Session } from './api.js';
 import { Client, sessionMarker, takeInvitation, watchInvitations } from './client.js';
 import { ClientApp } from './ClientApp.js';
@@ -149,16 +151,46 @@ afterEach(() => {
 type Route = (route: string, init: RequestInit) => Response | Promise<Response> | undefined;
 
 function serve(route: Route = () => undefined) {
+  let runId = status.runId;
+  const memberships = new Map([personal, shared].map((space) => [space.id, space.membershipId]));
   const calls: { route: string; init: RequestInit; locked: boolean }[] = [];
   vi.stubGlobal('fetch', (url: string, init: RequestInit) => {
     const name = (init.method ?? 'GET') + ' ' + url.slice(4);
     calls.push({ route: name, init, locked: held });
     const result = route(name, init);
     if (result) {
+      // Keep the mock fleet in the run and membership served by each scenario.
+      if (name === 'GET /status' || /^GET \/spaces\/[a-f0-9]{32}$/.test(name)) {
+        return Promise.resolve(result).then(async (reply) => {
+          if (reply.ok) {
+            const data: unknown = await reply.clone().json();
+            if (name === 'GET /status' && record(data) && typeof data.runId === 'string') {
+              runId = data.runId;
+            }
+            if (check.space(data)) {
+              memberships.set(data.id, data.membershipId);
+            }
+          }
+          return reply;
+        });
+      }
       return Promise.resolve(result);
+    }
+    const spaceId = /^GET \/spaces\/([0-9a-f]{32})\/sites$/.exec(name)?.[1];
+    if (spaceId && memberships.has(spaceId)) {
+      return Promise.resolve(
+        Response.json({
+          ...sites,
+          runId,
+          spaceId,
+          membershipId: memberships.get(spaceId),
+          items: [],
+        }),
+      );
     }
     switch (name) {
       case 'GET /status':
+        runId = status.runId;
         return Promise.resolve(Response.json(status));
       case 'GET /session':
         return Promise.resolve(snapshot(admin));
@@ -646,7 +678,8 @@ it('ignores a stale storage event and rechecks the marker before copying a displ
     JSON.stringify({ name: token.name, spaceId: personal.id, membershipId: personal.membershipId }),
   );
   expect(grant?.locked).toBe(false);
-  expect(calls.slice(-2).map(({ route, locked }) => [route, locked])).toEqual([
+  expect(calls.at(-1)?.route).toBe('GET /spaces/' + personal.id + '/sites');
+  expect(calls.slice(-3, -1).map(({ route, locked }) => [route, locked])).toEqual([
     ['GET /me/tokens', false],
     ['GET /session', true],
   ]);
