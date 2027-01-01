@@ -164,6 +164,29 @@ the previous snapshot and its original times.
   endpoint of that interval is `measuredAt`. A missing measurement breaks
   the interval without making the Engine offline.
 
+## Check a selection in the browser
+
+1. Open a space. **Sites** follows the space and actor IDs. Each card shows
+   one Engine. Use the site ID to distinguish repeated names. Expand
+   **Capabilities and measurements** for the operator's route declaration,
+   Engine limit support, measurement times and unavailable readings.
+2. Select a site, including an offline one, to inspect the proposed settings.
+   Expand **Image, limits, storage and access** to review the pinned image and
+   prerequisites. The release digest identifies the description and preset.
+   **Defaults** sets 1 CPU and 1024 MiB. **Development** sets 2 CPU and
+   2048 MiB. Either limit can then be edited. Switching presets resets both.
+3. Choose **Check selection**. Compare the selected ID, effective limits,
+   observation and result. If the site loses contact, check its last known
+   readings and their age. Choose another site explicitly or wait for fresh
+   information. Changing the site keeps your settings. A new observation
+   invalidates a previous check. Recovery never switches the target.
+
+The visible panel checks the Hub every 15 seconds. If the Hub cannot verify
+access, it hides the cards and result. Use **Retry**. Token management and
+sign-out remain independent. **Refresh** can restore an unsent selection
+within the same tab, after rechecking the same session, run, membership,
+site and release. A full browser reload clears the selection.
+
 ## Check a selection by API
 
 Save this Python 3 example as a file and run it from an interactive terminal.
