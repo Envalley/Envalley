@@ -285,10 +285,20 @@ export function Sites({ panel }: { panel: SitePanel }) {
   const retry = useRef<HTMLButtonElement>(null);
   const focused = useRef(false);
   useLayoutEffect(() => {
-    if (view.kind === 'failed' && focused.current && document.activeElement === document.body) {
-      retry.current?.focus();
+    if (!focused.current) {
+      return;
     }
-  }, [view.kind]);
+    const active = document.activeElement;
+    if (
+      view.kind === 'failed' &&
+      retry.current &&
+      (!active || active === document.body || active === section.current)
+    ) {
+      retry.current.focus();
+    } else if (!active || active === document.body) {
+      section.current?.focus();
+    }
+  }, [view]);
   const draft = view.kind === 'ready' ? view.draft : null;
   const parameters = draft?.parameters;
   const rows = view.kind === 'ready' ? distinctLabels(view.items, (site) => site.name) : [];
@@ -300,8 +310,13 @@ export function Sites({ panel }: { panel: SitePanel }) {
       onFocusCapture={() => {
         focused.current = true;
       }}
-      onBlurCapture={() => {
-        focused.current = false;
+      onBlurCapture={(event) => {
+        if (
+          !(event.relatedTarget instanceof Node) ||
+          !section.current?.contains(event.relatedTarget)
+        ) {
+          focused.current = false;
+        }
       }}
     >
       <Section

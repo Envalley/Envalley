@@ -37,6 +37,7 @@ interface Binding {
   session: LiveSession;
   signal: AbortSignal;
   current: (stale: boolean) => boolean;
+  recovered: () => void;
   recheck: (error?: unknown) => void;
   denied: (offerRetry: () => void) => void;
 }
@@ -66,21 +67,23 @@ function timed(item: Site, start: Instant, now: Instant, previous?: TimedSite): 
   if (previous && item.sequence < previous.sequence) {
     return previous;
   }
-  // Charge the entire request. A faster response for the same observation
-  // cannot make that observation younger or renew a lapsed check.
-  const sinceStart = (end: Instant) => Math.max(end.active - start.active, end.wall - start.wall);
+  // Charge the entire request and advance incrementally from the previous clock
+  // sample so suspend followed by a backwards UTC step still advances age.
+  const initial = Math.max(0, now.active - start.active, now.wall - start.wall);
   const snapshot = item.snapshot;
   const prior = previous?.snapshot;
   const extra =
     snapshot && previous && prior && prior.sequence === snapshot.sequence
-      ? Math.max(0, prior.ageMs + previous.measure(now) - snapshot.ageMs - sinceStart(now))
+      ? Math.max(0, prior.ageMs + previous.measure(now) - snapshot.ageMs - initial)
       : 0;
-  let elapsed = 0;
+  let elapsed = initial + extra;
+  let last = now;
   const measure = (end: Instant) => {
-    elapsed = Math.max(elapsed, sinceStart(end) + extra);
+    elapsed += Math.max(0, end.active - last.active, end.wall - last.wall);
+    last = end;
     return elapsed;
   };
-  return { ...item, elapsed: measure(now), measure };
+  return { ...item, elapsed, measure };
 }
 
 export function stateOf(site: TimedSite) {
@@ -117,15 +120,52 @@ function stillApplies(result: Validation, site: TimedSite) {
     : result.blockers[0] === state;
 }
 
-// Only a changed limit may change its own capacity blocker. All other
-// reasons must agree with the Hub's defaults on this same observation.
+// Capacity blockers must stay monotonic relative to the Hub's default verdict
+// and agree with the displayed snapshot totals on this exact observation.
 function consistent(result: Validation, site: Site, release: Ready['release']) {
   const { cpu, memoryMiB } = release.parameters;
-  const unchanged = (reason: Blocker) =>
-    (reason !== 'cpuExceedsTotal' || result.effective.cpu === cpu.default) &&
-    (reason !== 'memoryExceedsTotal' || result.effective.memoryMiB === memoryMiB.default);
-  const actual = result.blockers.filter(unchanged);
-  const expected = site.blockers.filter(unchanged);
+  const checkLimit = (
+    reason: 'cpuExceedsTotal' | 'memoryExceedsTotal',
+    requested: number,
+    baseline: number,
+    total: number | null,
+    scale: number,
+  ) => {
+    const inResult = result.blockers.includes(reason);
+    const inDefaults = site.blockers.includes(reason);
+    if (total === null) {
+      return !inResult && !inDefaults;
+    }
+    if (inResult !== requested * scale > total) {
+      return false;
+    }
+    if (requested === baseline) {
+      return inResult === inDefaults;
+    }
+    return requested > baseline ? !inDefaults || inResult : inDefaults || !inResult;
+  };
+  if (
+    !checkLimit(
+      'cpuExceedsTotal',
+      result.effective.cpu,
+      cpu.default,
+      site.snapshot?.readings.cpuTotal.value ?? null,
+      1,
+    ) ||
+    !checkLimit(
+      'memoryExceedsTotal',
+      result.effective.memoryMiB,
+      memoryMiB.default,
+      site.snapshot?.readings.memoryTotal.value ?? null,
+      1_048_576,
+    )
+  ) {
+    return false;
+  }
+  const fixed = (reason: Blocker) =>
+    reason !== 'cpuExceedsTotal' && reason !== 'memoryExceedsTotal';
+  const actual = result.blockers.filter(fixed);
+  const expected = site.blockers.filter(fixed);
   return actual.length === expected.length && actual.every((reason, i) => reason === expected[i]);
 }
 
@@ -205,7 +245,7 @@ export class SitePanel {
     if (this.view.kind !== 'failed' || !this.binding.current(false)) {
       return;
     }
-    this.memory.recovery = 'ready';
+    this.binding.recovered();
     this.start();
   }
 
@@ -301,7 +341,7 @@ export class SitePanel {
       return;
     }
     this.reading = null;
-    this.memory.recovery = 'ready';
+    this.binding.recovered();
     const current = this.view.kind === 'ready' ? this.view : null;
     const previous = new Map(current?.items.map((site) => [site.id, site]));
     const now = instant();

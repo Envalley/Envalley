@@ -204,6 +204,12 @@ export class Client {
   private syncInvalidated = false;
   private selection: Selection = { kind: 'space' };
   private readonly siteMemory: SiteMemory = { draft: null, recovery: 'ready' };
+  private recoverySession: {
+    storeId: string;
+    runId: string;
+    actorId: string;
+    csrfToken: string;
+  } | null = null;
   // Only the evidence needed to reconcile a lost reply or carry a confirmed
   // result across a refresh. Never retain a form, secret or replay instruction.
   private pending: Pending | null = null;
@@ -322,11 +328,28 @@ export class Client {
         : null;
   }
 
+  private sameRecoverySession(session: hub.Session) {
+    return (
+      this.recoverySession !== null &&
+      this.connection !== null &&
+      this.recoverySession.storeId === session.storeId &&
+      this.recoverySession.runId === this.connection.status.runId &&
+      this.recoverySession.actorId === session.actorId &&
+      this.recoverySession.csrfToken === session.csrfToken
+    );
+  }
+
+  private resetSiteRecovery() {
+    this.siteMemory.recovery = 'ready';
+    this.recoverySession = null;
+  }
+
   private problem(message: string, retry = true) {
     window.clearTimeout(this.expiry);
     this.checkingExpiry = false;
     if (!retry) {
       this.resetContext();
+      this.resetSiteRecovery();
       this.syncInvalidated = false;
       this.contextNotice = null;
     } else if (this.pending) {
@@ -464,6 +487,7 @@ export class Client {
       window.clearTimeout(this.hideSecret);
       this.active.abort();
       this.resetContext();
+      this.resetSiteRecovery();
       this.syncInvalidated = false;
       this.contextNotice = null;
       this.blockedBy = null;
@@ -526,7 +550,7 @@ export class Client {
     const changedHub = previous.storeId !== status.storeId;
     const restarted = !changedHub && previous.runId !== status.runId;
     if (changedHub || restarted) {
-      this.siteMemory.recovery = 'ready';
+      this.resetSiteRecovery();
       this.connection.status = status;
       this.connection.publish(status);
     }
@@ -607,7 +631,7 @@ export class Client {
   }
 
   retry() {
-    this.siteMemory.recovery = 'ready';
+    this.resetSiteRecovery();
     this.refresh();
   }
 
@@ -709,10 +733,11 @@ export class Client {
             );
     }
     const replaced = !sameSession(session, this.session);
-    // A confirmed sign-out or a different login in another tab ends the
-    // budget. The same session after marker invalidation must not renew it.
-    if (!session || (this.session && replaced)) {
-      this.siteMemory.recovery = 'ready';
+    // A confirmed sign-out or a confirmed different session ends the Sites
+    // retry budget even if this.session was cleared earlier. The same session
+    // after an unconfirmed invalidation keeps its budget intact.
+    if (!session || !this.sameRecoverySession(session)) {
+      this.resetSiteRecovery();
     }
     if (replaced) {
       this.checkingExpiry = false;
@@ -1035,7 +1060,7 @@ export class Client {
             return;
           }
           if (state === 'same') {
-            this.siteMemory.recovery = 'ready';
+            this.resetSiteRecovery();
             this.session = issued;
             this.sessionGeneration = this.generation;
             this.loginRunId = runId;
@@ -1052,6 +1077,9 @@ export class Client {
             this.pending = { kind: 'uncertain', what: 'password' };
             await hub.changePassword(expected, action.currentPassword, action.newPassword);
             notice = passwordChanged;
+          }
+          if (this.sameRecoverySession(expected)) {
+            this.resetSiteRecovery();
           }
           const state = storageFailed ? 'storage' : contextState();
           if (state === 'storage') {
@@ -1129,6 +1157,9 @@ export class Client {
             ) {
               this.session = null;
               this.sessionGeneration = null;
+              if (expected && this.sameRecoverySession(expected)) {
+                this.resetSiteRecovery();
+              }
             }
             if (
               error.code === 'session_active' ||
@@ -1521,15 +1552,24 @@ export class Client {
           }
           return true;
         },
+        recovered: () => {
+          this.resetSiteRecovery();
+        },
         recheck: (error) => {
-          // This budget belongs to the window. Session, token and space reads
-          // can succeed on every retry even when Sites always returns 401.
+          // This budget belongs to the window and confirmed session. Session,
+          // token and space reads can succeed even when Sites always returns 401.
           if (this.siteMemory.recovery !== 'ready') {
             this.siteMemory.recovery = 'stopped';
             this.problem(unavailable);
             return;
           }
           this.siteMemory.recovery = 'retryPending';
+          this.recoverySession = {
+            storeId: scope.storeId,
+            runId: scope.runId,
+            actorId: session.actorId,
+            csrfToken: session.csrfToken,
+          };
           if (error) {
             this.failed(signal, error, unavailable);
           } else {

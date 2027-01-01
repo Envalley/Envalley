@@ -881,3 +881,296 @@ it('spends the single automatic retry even if another tab interrupts that reques
   expect(api.reads()).toHaveLength(3);
   expect(has(first.name)).toBe(true);
 });
+
+it.each(['same', 'other'])(
+  'resumes Sites after Sign out while hidden before 204 and a new login (%s)',
+  async (mode) => {
+    const logout = held();
+    let phase: 'failed' | 'signed-out' | 'new' = 'failed';
+    const api = serve((path, init) => {
+      if (phase === 'failed' && path === sites) {
+        return error(401, 'unauthenticated');
+      }
+      if (path === '/api/session' && init.method === 'DELETE') {
+        return logout.reply;
+      }
+      if (path === '/api/session' && phase === 'new') {
+        return Response.json(
+          {
+            storeId: status.storeId,
+            login: mode === 'other' ? 'south' : 'north',
+            actorId: (mode === 'other' ? 'a' : 'b').repeat(32),
+            isAdmin: false,
+            csrfToken: 'e'.repeat(43),
+            expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+          },
+          { headers: { Date: new Date().toUTCString() } },
+        );
+      }
+    });
+    await open();
+    expect(api.reads()).toHaveLength(2);
+    await click(button('Sign out'));
+    await interact(() => {
+      Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    phase = 'signed-out';
+    await interact(() => logout.finish(new Response(null, { status: 204 })));
+    phase = 'new';
+    await interact(() => {
+      localStorage.setItem(marker, 'other-tab-login');
+      Object.defineProperty(document, 'hidden', { configurable: true, value: false });
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    expect(api.reads()).toHaveLength(3);
+    expect(has(first.name)).toBe(true);
+  },
+);
+
+it('resumes Sites after 403 stale_session swaps session on dashboard Refresh or Sign out', async () => {
+  // Path 1: stopped on dashboard (after interrupted retry) + Refresh gets 403 stale_session.
+  const delayed = held();
+  let reads = 0;
+  let tokensMode: 'ok' | 'same-403' | 'swap-403' = 'ok';
+  let currentSession: 'old' | 'new' = 'old';
+  const api = serve((path) => {
+    if (path === sites && currentSession === 'old') {
+      reads += 1;
+      if (reads === 1) {
+        return error(401, 'unauthenticated');
+      }
+      if (reads === 2) {
+        return delayed.reply;
+      }
+    }
+    if (path === '/api/me/tokens' && tokensMode !== 'ok') {
+      if (tokensMode === 'swap-403') {
+        currentSession = 'new';
+      }
+      tokensMode = 'ok';
+      return error(403, 'stale_session');
+    }
+    if (path === '/api/session' && currentSession === 'new') {
+      return Response.json(
+        {
+          storeId: status.storeId,
+          login: 'south',
+          actorId: 'a'.repeat(32),
+          isAdmin: false,
+          csrfToken: 'f'.repeat(43),
+          expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+        },
+        { headers: { Date: new Date().toUTCString() } },
+      );
+    }
+  });
+  await open();
+  expect(api.reads()).toHaveLength(2);
+  await interact(() => {
+    localStorage.setItem(marker, 'interrupted');
+    window.dispatchEvent(new StorageEvent('storage', { key: marker }));
+  });
+  await interact(() => delayed.finish(error(401, 'unauthenticated')));
+  expect(failed()).toBe(true);
+  // 403 stale_session returning the same session keeps Sites stopped.
+  tokensMode = 'same-403';
+  await click(button('Refresh'));
+  expect(api.reads()).toHaveLength(2);
+  expect(failed()).toBe(true);
+  // 403 stale_session after another tab swapped to a new session resumes Sites.
+  tokensMode = 'swap-403';
+  await click(button('Refresh'));
+  expect(api.reads()).toHaveLength(3);
+  expect(has(first.name)).toBe(true);
+});
+
+it('resumes Sites when Sign out after two 401s hits 403 stale_session with a new session', async () => {
+  let currentSession: 'old' | 'new' = 'old';
+  const api = serve((path, init) => {
+    if (path === sites && currentSession === 'old') {
+      return error(401, 'unauthenticated');
+    }
+    if (path === '/api/session' && init.method === 'DELETE') {
+      currentSession = 'new';
+      return error(403, 'stale_session');
+    }
+    if (path === '/api/session' && currentSession === 'new') {
+      return Response.json(
+        {
+          storeId: status.storeId,
+          login: 'south',
+          actorId: 'a'.repeat(32),
+          isAdmin: false,
+          csrfToken: 'g'.repeat(43),
+          expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+        },
+        { headers: { Date: new Date().toUTCString() } },
+      );
+    }
+  });
+  await open();
+  expect(api.reads()).toHaveLength(2);
+  await click(button('Sign out'));
+  expect(api.reads()).toHaveLength(3);
+  expect(has(first.name)).toBe(true);
+});
+
+it.each([
+  {
+    name: 'higher memory cannot clear a blocked default on 512 MiB',
+    memoryBytes: 512 * 1048576,
+    cpuTotal: 2,
+    cardBlockers: ['memoryExceedsTotal'],
+    pick: ['Development'],
+    post: { ...validation, effective: { cpu: 2, memoryMiB: 2048 }, compatible: true, blockers: [] },
+  },
+  {
+    name: 'lower memory cannot invent a blocker when default fits',
+    memoryBytes: 1024 * 1048576,
+    cpuTotal: 2,
+    cardBlockers: [],
+    pick: ['512'],
+    post: {
+      ...valid,
+      effective: { cpu: 1, memoryMiB: 512 },
+      compatible: false,
+      blockers: ['memoryExceedsTotal'],
+    },
+  },
+  {
+    name: 'higher CPU cannot pass when total CPU is 1',
+    memoryBytes: 2048 * 1048576,
+    cpuTotal: 1,
+    cardBlockers: [],
+    pick: ['2'],
+    post: { ...valid, effective: { cpu: 2, memoryMiB: 1024 }, compatible: true, blockers: [] },
+  },
+  {
+    name: 'equal CPU cannot fail when total CPU is 2',
+    memoryBytes: 2048 * 1048576,
+    cpuTotal: 2,
+    cardBlockers: [],
+    pick: ['2'],
+    post: {
+      ...valid,
+      effective: { cpu: 2, memoryMiB: 1024 },
+      compatible: false,
+      blockers: ['cpuExceedsTotal'],
+    },
+  },
+])('rejects inconsistent limit verdicts on the same snapshot: $name', async (scenario) => {
+  const { readings } = first.snapshot;
+  const snapshot = {
+    ...first.snapshot,
+    readings: {
+      ...readings,
+      cpuTotal: { ...readings.cpuTotal, value: scenario.cpuTotal },
+      memoryTotal: { ...readings.memoryTotal, value: scenario.memoryBytes },
+    },
+  };
+  const item = { ...first, snapshot, blockers: scenario.cardBlockers };
+  serve((path) => {
+    if (path === sites) {
+      return json({ ...list, items: [item] });
+    }
+    if (path === validate) {
+      return json(scenario.post);
+    }
+  });
+  await open();
+  await choose();
+  for (const choice of scenario.pick) {
+    await click(radio(choice));
+  }
+  await check();
+  expect(approved()).toBe(false);
+  expect(failed()).toBe(true);
+});
+
+it.each(['release', 'removed', '409'])(
+  'keeps keyboard focus inside Sites when focused controls unmount on %s',
+  async (mode) => {
+    let phase = 0;
+    const altRelease = { ...list.release, releaseId: 'sha256:' + '9'.repeat(64) };
+    serve((path) => {
+      if (path === sites && phase > 0) {
+        if (mode === 'release') {
+          return json({ ...list, release: altRelease });
+        }
+        if (mode === 'removed') {
+          return json({ ...list, items: [second] });
+        }
+      }
+      if (path === validate && mode === '409') {
+        return error(409, 'release_changed');
+      }
+    });
+    await open();
+    await choose();
+    const control = mode === '409' ? button('Check selection') : radio('1');
+    control.focus();
+    expect(document.activeElement).toBe(control);
+    phase = 1;
+    if (mode === '409') {
+      await check();
+    } else {
+      await advance(15_000);
+    }
+    const panelRoot = document.querySelector('.sites');
+    expect(panelRoot).toBeTruthy();
+    expect(document.activeElement).not.toBe(document.body);
+    expect(panelRoot?.contains(document.activeElement)).toBe(true);
+  },
+);
+
+it('does not steal external focus when controls unmount inside Sites', async () => {
+  let removed = false;
+  serve((path) => (path === sites && removed ? json({ ...list, items: [second] }) : undefined));
+  await open();
+  await choose();
+  const external = button('Create token');
+  external.focus();
+  expect(document.activeElement).toBe(external);
+  removed = true;
+  await advance(15_000);
+  expect(document.activeElement).toBe(external);
+});
+
+it('advances age monotonically after suspend and backwards UTC step without 1ms timer churn', async () => {
+  let active = performance.now();
+  let wall = Date.now();
+  const perfSpy = vi.spyOn(performance, 'now').mockImplementation(() => active);
+  const dateSpy = vi.spyOn(Date, 'now').mockImplementation(() => wall);
+  const timers = vi.spyOn(window, 'setTimeout');
+  try {
+    serve();
+    await open();
+    await choose();
+    await check();
+    expect(approved()).toBe(true);
+    // Sleep 38s, then 1s active (total age: 3s + 39s = 42s).
+    active += 1_000;
+    wall += 39_000;
+    await advance(1_000);
+    expect(has('Stale')).toBe(false);
+    expect(approved()).toBe(true);
+    // Wall clock steps back 7s while 2.999s active pass (total age: 42s + 2.999s = 44.999s).
+    active += 2_999;
+    wall -= 7_000;
+    await advance(1_000);
+    expect(has('Stale')).toBe(false);
+    expect(approved()).toBe(true);
+    // 1ms more active crosses 45.000s (stale) in a single tick without spinning 1ms timers.
+    timers.mockClear();
+    active += 1;
+    await advance(1);
+    expect(has('Stale')).toBe(true);
+    expect(approved()).toBe(false);
+    expect(timers.mock.calls.filter(([, ms]) => ms === 1)).toHaveLength(0);
+  } finally {
+    timers.mockRestore();
+    dateSpy.mockRestore();
+    perfSpy.mockRestore();
+  }
+});
