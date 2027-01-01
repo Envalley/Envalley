@@ -85,9 +85,10 @@ Stop the Hub before inspection, site registration or password reset.
 ```
 
 `inspect` uses the operating-system owner and local record, without signing in.
-It reports installation and history IDs, recorded active grants and the last
-100 access events by ID when readable. Exit 0 means the read-only consistency
-checks passed (write access is still required for `serve` and `reset-password`).
+It reports installation and history IDs, recorded active grants, registered
+sites and the last 100 access events by ID when readable. Exit 0 means the
+read-only consistency checks passed (write access is still required for
+`serve`, `register-site` and `reset-password`).
 Exit 2 means **inspection only**: the database is missing, inconsistent, or
 unreadable for normal use. Exit 1 means the command failed, for example
 because the directory is busy, the local record could not be verified, or
