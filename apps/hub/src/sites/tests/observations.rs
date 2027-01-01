@@ -344,7 +344,14 @@ async fn incomplete_responses_expire_and_optional_timeout_keeps_only_info() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("socket");
     let listener = UnixListener::bind(&socket).unwrap();
-    for mode in ["header", "body", "stats", "suspend"] {
+    for mode in [
+        "header",
+        "body",
+        "stats",
+        "suspend",
+        "stats-at-budget",
+        "stats-after-sleep",
+    ] {
         let time = Arc::new(Mutex::new(at(0)));
         let clock = Clock {
             controlled: Some(time.clone()),
@@ -361,7 +368,7 @@ async fn incomplete_responses_expire_and_optional_timeout_keeps_only_info() {
                     .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{")
                     .await
                     .unwrap(),
-                "stats" => {
+                "stats" | "stats-at-budget" | "stats-after-sleep" => {
                     reply(&mut connection, "200 OK", INFO).await;
                     request(
                         &mut connection,
@@ -376,6 +383,14 @@ async fn incomplete_responses_expire_and_optional_timeout_keeps_only_info() {
                     *time.lock().unwrap() = at(5001);
                     reply(&mut connection, "200 OK", INFO).await;
                 }
+            }
+            if mode == "stats-at-budget" {
+                *time.lock().unwrap() = at(5001);
+            }
+            if mode == "stats-after-sleep" {
+                // Both the active-time deadline and the boot-time deadline
+                // have passed when the collector next gets to run.
+                *time.lock().unwrap() = at(55_001);
             }
             sent.store(1, Ordering::Relaxed);
             // Dropping a socket with unread bytes can signal reset instead of EOF.
@@ -395,9 +410,11 @@ async fn incomplete_responses_expire_and_optional_timeout_keeps_only_info() {
         };
         let begin = Instant::now();
         let (result, (), ()) = tokio::join!(profile.observe(&clock), server, wait);
-        if mode == "stats" {
+        if mode == "stats" || mode == "stats-at-budget" {
             assert!(result.unwrap().point.is_none());
-            assert!(begin.elapsed() < Duration::from_secs(3));
+            if mode == "stats" {
+                assert!(begin.elapsed() < Duration::from_secs(3));
+            }
         } else {
             assert_eq!(result.err(), Some(Failure::Offline));
         }

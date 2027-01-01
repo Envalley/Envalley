@@ -47,10 +47,11 @@ impl Profile {
     }
 
     async fn probe(&self, clock: &Clock, stats: Option<&str>) -> Result<Sample> {
+        let start = Instant::now();
         let cycle = Cycle {
             clock,
             started: clock.read().boot,
-            deadline: Instant::now() + BUDGET,
+            deadline: start + BUDGET,
             stats,
         };
         match &self.endpoint {
@@ -129,9 +130,11 @@ impl Profile {
             let deadline = cycle.deadline.min(Instant::now() + stats_budget);
             let stats = timeout_at(deadline, get(client, host, &path)).await;
             let end = cycle.clock.read();
-            // The async timer does not include suspend time. A cycle that
-            // crossed its budget during sleep cannot restore freshness.
-            if expired() && Instant::now() < cycle.deadline {
+            // The monotonic reads bracket both boot-time reads. An ordinary
+            // stats timeout keeps verified info. A longer boot interval means
+            // suspend also elapsed, even if both deadlines have now passed.
+            let elapsed = end.boot.saturating_sub(cycle.started);
+            if elapsed >= BUDGET && elapsed > (cycle.deadline - BUDGET).elapsed() {
                 return Err(Failure::Offline);
             }
             if let Ok(Ok(bytes)) = stats
