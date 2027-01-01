@@ -82,8 +82,11 @@ finally:
 
 Compare the two IDs with the Web page. Try again with an automation token from
 the same shared space. The space ID stays the same and the actor changes. After
-revocation the same request returns `401`. These tokens only support reads of `/api/me`,
-`/api/spaces` and `/api/spaces/{spaceId}`. Requests for another space return
+revocation the same request returns `401`. These tokens support GET and HEAD
+on `/api/me`, `/api/spaces`, `/api/spaces/{spaceId}` and
+`/api/spaces/{spaceId}/sites`. They can also [check a selection](sites.md#check-a-selection-by-api)
+with POST on `/api/spaces/{spaceId}/sites/{siteId}/validate`. Include the
+exact `Origin` and `X-Envalley-Request: 1` on that POST. Requests for another space return
 `404`. Use the bearer token alone. Sending it alongside this installation's
 session cookie gives `400`.
 
@@ -93,8 +96,8 @@ See [OpenAPI](openapi.yaml) for all operations. The page uses a single origin,
 a host-only `Secure`, `HttpOnly`, `SameSite=Lax` cookie named
 `__Host-envalley-<storeId>` and an in-memory CSRF token. Use `GET /api/session`
 to establish the current context. Send `X-CSRF-Token` with that cookie on
-other private reads and session changes. All writes, including sign-in and
-accepting an invitation, require the exact `Origin` and `X-Envalley-Request: 1`.
+other private reads and session changes. Every POST, PUT and DELETE, including
+sign-in and accepting an invitation, requires the exact `Origin` and `X-Envalley-Request: 1`.
 For sign-in and invitation acceptance, also send `X-Envalley-Store` once
 with the `storeId` from the form's `GET /api/status` response. A missing,
 repeated or mismatched ID gives `403 forbidden`. If the installation changed,

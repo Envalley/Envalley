@@ -1,4 +1,5 @@
 mod observations;
+mod selection;
 
 use std::{
     fs::{self, DirBuilder, Permissions},

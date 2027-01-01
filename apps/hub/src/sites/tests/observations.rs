@@ -195,7 +195,7 @@ async fn stats_never_reconnect_or_precede_a_verified_linux_info() {
             reply(&mut connection, "200 OK", &info).await;
             match mode {
                 "wrong" | "windows" => assert_eq!(connection.read(&mut [0]).await.unwrap(), 0),
-                "closed" => return,
+                "closed" => (),
                 _ => {
                     request(
                         &mut connection,

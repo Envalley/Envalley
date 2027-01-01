@@ -290,6 +290,8 @@ const CREDENTIALS: &[&str] = &["session", "token", "automation", "ssh_key", "inv
 const ACTIONS: &[&str] = &[
     "initialize",
     "register_site",
+    "list_sites",
+    "validate_site",
     "reset_password",
     "sign_in",
     "sign_out",
@@ -343,6 +345,7 @@ const REASONS: &[&str] = &[
     "session_active",
     "key_unavailable",
     "stale_access",
+    "release_changed",
     "account_exists",
     "already_member",
     "login_reserved",

@@ -2,7 +2,10 @@
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::security::Hash;
+use crate::{
+    security::Hash,
+    sites::{Selection, SiteList},
+};
 pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,6 +58,7 @@ impl From<anyhow::Error> for Error {
 
 pub enum Response {
     Ok(Value),
+    Sites(SiteList),
     Created(Value),
     Done,
     Session {
@@ -141,6 +145,8 @@ pub enum Command {
     Me,
     Spaces,
     Read(String),
+    ListSites(String),
+    ValidateSite(String, String, Selection),
     Tokens,
     Issue(Token),
     Revoke(String),
@@ -174,6 +180,9 @@ impl Command {
     }
 
     pub fn accepts_bearer(&self) -> bool {
-        matches!(self, Self::Me | Self::Spaces | Self::Read(_))
+        matches!(
+            self,
+            Self::Me | Self::Spaces | Self::Read(_) | Self::ListSites(_) | Self::ValidateSite(..)
+        )
     }
 }

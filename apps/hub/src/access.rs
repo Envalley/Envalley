@@ -12,6 +12,7 @@ pub(crate) mod contract;
 mod credentials;
 mod identity;
 mod passwords;
+mod sites;
 mod spaces;
 mod worker;
 
@@ -252,6 +253,10 @@ impl Owner {
                 )),
                 Command::Spaces => spaces::list(&owner.db, &user),
                 Command::Read(space) => spaces::read(&owner.db, &user, &space, event),
+                Command::ListSites(space) => owner.list_sites(&user, space, event),
+                Command::ValidateSite(space, site, request) => {
+                    owner.validate_site(&user, &space, &site, request, event)
+                }
                 Command::Teams | Command::Create(_) | Command::Team(_, _) => {
                     spaces::manage(owner, &user, command, event, now)
                 }

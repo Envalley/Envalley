@@ -139,3 +139,325 @@ async fn shutdown_cancels_engine_io_even_without_another_server_poll() {
         .unwrap();
     assert_eq!(count, 2);
 }
+
+fn validation(list: &Value) -> Value {
+    let mut body =
+        json!({"releaseId":list["release"]["releaseId"],"presetId":null,"parameters":{}});
+    if let Some(id) = list.get("membershipId") {
+        body["membershipId"] = id.clone()
+    }
+    body
+}
+
+#[tokio::test]
+async fn validation_checks_exact_scope_and_current_membership_without_polling() {
+    let store = Installation::new();
+    let hub = store.start();
+    let visitor = Client::new(&hub);
+    let admin = visitor.login("admin", &store.password).await;
+    let team = admin.team("Studio").await;
+    let personal = id(&admin.get("/spaces").await["items"][0]).to_owned();
+    let invite = admin.invite(&team, "member", 1).await;
+    let password = secret();
+    visitor
+        .create(
+            "/invitations/accept",
+            json!({"token":invite_code(&invite),"password":password}),
+        )
+        .await;
+    let automation = admin
+        .create(
+            &format!("/admin/spaces/{team}/automations"),
+            json!({"name":"Job","revision":3}),
+        )
+        .await;
+    hub.shutdown().await.unwrap();
+
+    let (a, first) = register(&store, &team, "first").await;
+    let (b, second) = register(&store, &team, "second").await;
+    let (p, private) = register(&store, &personal, "private").await;
+    let (hub, clock) = store.timed();
+    let mut hanging = info(&second).await;
+    answer(&mut info(&first).await, "first").await;
+    answer(&mut info(&private).await, "private").await;
+
+    let visitor = Client::new(&hub);
+    let admin = visitor.login("admin", &store.password).await;
+    let member = visitor.login("member", &password).await;
+    let token = member
+        .issue(&member.get(&format!("/spaces/{team}")).await, "check")
+        .await;
+    let client = visitor.bearer(field(&token, "token"));
+    let machine = visitor.bearer(field(&automation, "token"));
+    let list = format!("/spaces/{team}/sites");
+    let path = format!("{list}/{a}/validate");
+    let mine = format!("/spaces/{personal}/sites");
+    let other = format!("{mine}/{p}/validate");
+    let hidden = format!("{list}/{p}/validate");
+    let absent = format!("{list}/{}/validate", "a".repeat(32));
+    let mine_list = admin.get(&mine).await;
+    assert_eq!(mine_list["items"][0]["id"], p);
+    visitor
+        .call("POST", &path, validation(&mine_list), 401)
+        .await;
+    let mut expected = vec![a.as_str(), b.as_str()];
+    expected.sort();
+    for (actor, browser) in [
+        (&admin, true),
+        (&member, true),
+        (&client, false),
+        (&machine, false),
+    ] {
+        let data = actor.get(&list).await;
+        assert_eq!(data.get("membershipId").is_some(), browser);
+        assert!(data["spaceId"] == team && data["runId"] == hub.status().run_id);
+        let items = data["items"].as_array().unwrap();
+        assert_eq!(items.iter().map(id).collect::<Vec<_>>(), expected);
+        assert!(!data.to_string().contains("synthetic-private-marker"));
+        assert!(!data.to_string().contains(&p));
+        let body = validation(&data);
+        actor.call("HEAD", &list, Value::Null, 200).await;
+        let success = actor.call("POST", &path, body.clone(), 200).await;
+        assert_eq!(success["compatible"], true);
+        assert_eq!(success["sequence"], 1);
+        assert_eq!(success["membershipId"], data["membershipId"]);
+        let pending = actor
+            .call("POST", &format!("{list}/{b}/validate"), body.clone(), 200)
+            .await;
+        assert!(pending["compatible"] == false && pending["blockers"] == json!(["pending"]));
+        for target in [&hidden, &absent] {
+            let mut invalid = body.clone();
+            invalid["releaseId"] = json!(format!("sha256:{}", "e".repeat(64)));
+            assert_eq!(
+                actor.call("POST", target, invalid, 404).await,
+                json!({"error":"not_found"})
+            );
+        }
+    }
+    for actor in [&member, &client, &machine] {
+        actor.call("GET", &mine, Value::Null, 404).await;
+        actor
+            .call("POST", &other, validation(&mine_list), 404)
+            .await;
+    }
+    let old = member.get(&list).await;
+    let body = validation(&old);
+    let validation_api = validation(&client.get(&list).await);
+    for marker in ["origin", MARKER] {
+        let mut req = client.request("POST", &path, validation_api.clone());
+        req.headers_mut().remove(marker);
+        client.send(req, 403).await;
+    }
+    let mut req = member.request("POST", &path, body.clone());
+    req.headers_mut().remove(CSRF);
+    assert_eq!(member.send(req, 403).await.1["error"], "stale_session");
+    let mut mixed = member.request("POST", &path, body.clone());
+    mixed.headers_mut().insert(
+        header::AUTHORIZATION,
+        client.headers[header::AUTHORIZATION].clone(),
+    );
+    assert_eq!(
+        member.send(mixed, 400).await.1["error"],
+        "ambiguous_credentials"
+    );
+    member
+        .call("POST", &path, validation_api.clone(), 400)
+        .await;
+    client.call("POST", &path, body.clone(), 400).await;
+    // Changes in the public clock do not refresh old observations.
+    clock.advance(-100, 45);
+    let stale = member.call("POST", &path, body.clone(), 200).await;
+    assert!(
+        stale["compatible"] == false
+            && stale["sequence"] == 1
+            && stale["blockers"] == json!(["stale"])
+    );
+    let items = member.get(&list).await;
+    let card = items["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| id(item) == a)
+        .unwrap();
+    assert_eq!(card["state"], "stale");
+    assert_eq!(card["snapshot"]["ageMs"], 45000);
+    let membership = field(&old, "membershipId");
+    let members = format!("/admin/spaces/{team}/members");
+    timeout(LIMIT, admin.delete(&format!("{members}/{membership}")))
+        .await
+        .unwrap();
+    member.call("GET", &list, Value::Null, 404).await;
+    client.call("GET", &list, Value::Null, 401).await;
+    client
+        .call("POST", &path, validation_api.clone(), 401)
+        .await;
+    machine.get(&list).await;
+    admin
+        .create(&members, json!({"login":"member","revision":5}))
+        .await;
+    member.call("POST", &path, body, 404).await;
+    let new = member.get(&list).await;
+    assert_ne!(new["membershipId"], membership);
+    member.call("POST", &path, validation(&new), 200).await;
+    let own = admin.get(&list).await;
+    admin
+        .delete(&format!("{members}/{}", field(&own, "membershipId")))
+        .await;
+    admin.call("GET", &list, Value::Null, 404).await;
+    admin.call("POST", &path, validation(&own), 404).await;
+    machine.get(&list).await;
+    for listener in [&first, &second, &private] {
+        assert!(
+            timeout(Duration::from_millis(20), listener.accept())
+                .await
+                .is_err()
+        );
+    }
+    hub.shutdown().await.unwrap();
+    assert_eq!(hanging.read(&mut [0]).await.unwrap(), 0);
+    let db = store.read_only();
+    assert!(
+        db.prepare(
+            "SELECT 1 FROM access_events WHERE action='validate_site' AND result='allowed'
+        AND space_id=? AND target_id=? AND grant_id=?"
+        )
+        .unwrap()
+        .exists([&team, &a, membership])
+        .unwrap()
+    );
+    assert!(!db.prepare("SELECT 1 FROM access_events WHERE action='validate_site' AND space_id=? AND target_id=?")
+        .unwrap().exists([&team,&p]).unwrap());
+    drop(db);
+    let (ok, text) = Store::inspect(&store.root.path().join("data")).unwrap();
+    assert!(ok && !text.contains("synthetic-private-marker"));
+}
+
+#[tokio::test]
+async fn strict_validation_requests_and_audit_outcomes() {
+    let store = Installation::new();
+    let space: String = store
+        .read_only()
+        .query_one("SELECT id FROM spaces", [], |row| row.get(0))
+        .unwrap();
+    let (site, engine) = register(&store, &space, "engine").await;
+    let hub = store.start();
+    answer(&mut info(&engine).await, "engine").await;
+    let admin = Client::new(&hub).login("admin", &store.password).await;
+    let list = format!("/spaces/{space}/sites");
+    let path = format!("{list}/{site}/validate");
+    let data = admin.get(&list).await;
+    let mut body = validation(&data);
+    for (preset, parameters, cpu, memory) in [
+        (Value::Null, json!({}), 1, 1024),
+        (json!("development"), json!({}), 2, 2048),
+        (json!("development"), json!({"cpu":1}), 1, 2048),
+        (Value::Null, json!({"memoryMiB":512}), 1, 512),
+        (
+            json!("development"),
+            json!({"cpu":4,"memoryMiB":4096}),
+            4,
+            4096,
+        ),
+    ] {
+        body["presetId"] = preset;
+        body["parameters"] = parameters;
+        let result = admin.call("POST", &path, body.clone(), 200).await;
+        assert_eq!(result["effective"], json!({"cpu":cpu,"memoryMiB":memory}));
+        assert_eq!(result["compatible"], cpu <= 2);
+        if cpu > 2 {
+            assert_eq!(
+                result["blockers"],
+                json!(["cpuExceedsTotal", "memoryExceedsTotal"])
+            )
+        }
+    }
+    let good = validation(&data);
+    for parameters in [
+        json!({"cpu":null}),
+        json!({"cpu":0}),
+        json!({"cpu":"2"}),
+        json!({"cpu":1.0}),
+        json!({"cpu":true}),
+        json!({"cpu":3}),
+        json!({"memoryMiB":123}),
+        json!({"network":"host"}),
+        json!({"image":"changed"}),
+        json!({"Cpu":1}),
+        json!({"cpu":u64::MAX}),
+        json!([1, 1024]),
+        json!([]),
+        Value::Null,
+    ] {
+        let mut body = good.clone();
+        body["parameters"] = parameters;
+        admin.call("POST", &path, body, 400).await;
+    }
+    for (field, value) in [
+        ("spaceId", json!(space)),
+        ("siteId", json!(site)),
+        ("releaseId", json!("wrong")),
+        ("presetId", json!("Development")),
+        ("membershipId", Value::Null),
+        ("compatible", json!(true)),
+    ] {
+        let mut body = good.clone();
+        body[field] = value;
+        admin.call("POST", &path, body, 400).await;
+    }
+    for field in ["releaseId", "membershipId", "presetId", "parameters"] {
+        let mut body = good.clone();
+        body.as_object_mut().unwrap().remove(field);
+        admin.call("POST", &path, body, 400).await;
+    }
+    let mut old = good.clone();
+    old["releaseId"] = json!(format!("sha256:{}", "f".repeat(64)));
+    assert_eq!(
+        admin.call("POST", &path, old, 409).await["error"],
+        "release_changed"
+    );
+    let raw = good.to_string();
+    for invalid in [
+        raw.replacen('{', r#"{"presetId":null,"#, 1),
+        raw.replace("{}", r#"{"cpu":1,"cpu":1}"#),
+        raw.replace("{}", r#"{"cpu":1e300}"#),
+        json!([good["releaseId"], null, {}, good["membershipId"]]).to_string(),
+    ] {
+        let mut req = admin.request("POST", &path, good.clone());
+        *req.body_mut() = Body::from(invalid);
+        admin.send(req, 400).await;
+    }
+    let mut req = admin.request("POST", &path, good.clone());
+    *req.body_mut() = Body::from(" ".repeat(16385));
+    admin.send(req, 413).await;
+    let mut req = admin.request("POST", &path, good.clone());
+    req.headers_mut().remove(header::CONTENT_TYPE);
+    admin.send(req, 415).await;
+    hub.access
+        .call(false, |owner| {
+            owner.db.pragma_update(None, "query_only", true)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    admin.call("GET", &list, Value::Null, 503).await;
+    admin.call("POST", &path, good.clone(), 503).await;
+    admin
+        .call(
+            "POST",
+            &format!("{list}/{}/validate", "b".repeat(32)),
+            good.clone(),
+            404,
+        )
+        .await;
+    hub.access
+        .call(false, |owner| {
+            owner.db.pragma_update(None, "query_only", false)?;
+            owner.lose_commit_result = true;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    admin.call("POST", &path, good, 503).await;
+    hub.shutdown().await.unwrap();
+    assert!(Store::inspect(&store.root.path().join("data")).unwrap().0);
+}

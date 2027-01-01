@@ -215,6 +215,7 @@ impl Client {
                             | "account_exists"
                             | "login_reserved"
                             | "already_member"
+                            | "release_changed"
                             | "key_unavailable"
                     ),
                     413 => code == "payload_too_large",

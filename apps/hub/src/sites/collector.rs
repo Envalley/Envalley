@@ -28,7 +28,7 @@ const PERIOD: Duration = Duration::from_secs(15);
 
 pub(crate) struct Fleet {
     pub(crate) run_id: String,
-    slots: HashMap<String, Arc<Slot>>,
+    pub(super) slots: HashMap<String, Arc<Slot>>,
 }
 
 impl Fleet {

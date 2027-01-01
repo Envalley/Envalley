@@ -106,6 +106,27 @@ pub(crate) fn routes(hub: &Hub) -> Router {
             get("read_space", |r| Ok(Command::Read(r.id()))),
         )
         .route(
+            "/api/spaces/{space}/sites",
+            get("list_sites", |r| {
+                Ok(Command::ListSites(
+                    r.path.split('/').nth(3).unwrap().to_owned(),
+                ))
+            }),
+        )
+        .route(
+            "/api/spaces/{space}/sites/{site}/validate",
+            post("validate_site", |r| {
+                let mut segments = r.path.split('/');
+                let space = segments.nth(3).unwrap();
+                let site = segments.nth(1).unwrap();
+                Ok(Command::ValidateSite(
+                    space.to_owned(),
+                    site.to_owned(),
+                    r.json()?,
+                ))
+            }),
+        )
+        .route(
             "/api/admin/spaces",
             get("list_teams", |_| Ok(Command::Teams))
                 .merge(post("create_team", |r| Ok(Command::Create(r.json()?)))),
@@ -270,6 +291,7 @@ impl App {
         };
         match result {
             Ok(api::Response::Ok(value)) => Json(value).into_response(),
+            Ok(api::Response::Sites(list)) => Json(list).into_response(),
             Ok(api::Response::Done) => StatusCode::NO_CONTENT.into_response(),
             Ok(api::Response::Created(value)) => (StatusCode::CREATED, Json(value)).into_response(),
             Ok(api::Response::Session {

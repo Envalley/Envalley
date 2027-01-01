@@ -23,7 +23,7 @@ use tokio_rustls::{
     },
 };
 
-use super::engine::Failure;
+use super::{engine::Failure, present};
 use crate::{
     security::Hash,
     store::{DirectoryLock, ProfileDir},
@@ -54,11 +54,6 @@ struct Settings {
     guest_route_provided: bool,
     #[serde(default, deserialize_with = "present")]
     stats_container_id: Option<String>,
-}
-
-// An omitted field is distinct from an explicit null.
-fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
-    String::deserialize(d).map(Some)
 }
 
 pub(crate) struct Profile {

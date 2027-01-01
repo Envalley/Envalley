@@ -3,6 +3,11 @@ mod collector;
 mod engine;
 mod observation;
 mod profile;
+mod selection;
+mod view;
+
+pub(crate) use selection::Selection;
+pub(crate) use view::SiteList;
 
 pub(crate) use collector::{Collector, Fleet};
 
@@ -10,6 +15,13 @@ pub(crate) use profile::{Profile, valid_profile};
 
 #[cfg(test)]
 mod tests;
+
+// An omitted field is distinct from an explicit null.
+fn present<'de, D: serde::Deserializer<'de>, T: serde::Deserialize<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
 
 // Derived structs accept positional arrays too. Nested provider and
 // selection objects must be maps, retaining duplicate-field detection.
