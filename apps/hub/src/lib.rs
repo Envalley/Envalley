@@ -2,12 +2,14 @@
 
 mod access;
 mod audit;
+mod files;
 mod http;
 pub mod input;
 mod security;
 mod server;
 mod sites;
 pub mod store;
+pub mod targets;
 
 #[cfg(test)]
 #[path = "../tests/support/mod.rs"]
@@ -61,7 +63,35 @@ pub(crate) fn json_object<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Optio
     serde_json::from_str(text).ok()
 }
 
-pub use access::Hub;
+/// An omitted field is distinct from an explicit `null`.
+pub(crate) fn present<'de, D: serde::Deserializer<'de>, T: serde::Deserialize<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
+/// Derived structs accept positional arrays too. Nested objects must be JSON
+/// maps, retaining duplicate-field detection.
+pub(crate) fn object<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    use serde::de::{MapAccess, Visitor, value::MapAccessDeserializer};
+    struct Object<T>(std::marker::PhantomData<T>);
+    impl<'de, T: serde::Deserialize<'de>> Visitor<'de> for Object<T> {
+        type Value = T;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a JSON object")
+        }
+        fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+            T::deserialize(MapAccessDeserializer::new(map))
+        }
+    }
+    deserializer.deserialize_map(Object(std::marker::PhantomData))
+}
+
+pub use access::{Hub, TargetControl};
 pub use server::serve;
 
 use axum::{

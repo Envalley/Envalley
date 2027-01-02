@@ -65,6 +65,10 @@ impl Drop for DirectoryLock {
 pub(crate) struct ProfileDir(File);
 
 impl DirectoryLock {
+    #[cfg(test)]
+    pub(crate) fn test_dummy() -> Self {
+        Self(tempfile::tempfile().unwrap())
+    }
     pub(crate) fn profile(&self, name: &str) -> Option<ProfileDir> {
         if !crate::sites::valid_profile(name) {
             return None;

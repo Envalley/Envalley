@@ -128,18 +128,18 @@ pub(crate) struct Selection {
     // Required, even when null.
     #[serde(deserialize_with = "Option::deserialize")]
     pub(super) preset_id: Option<String>,
-    #[serde(deserialize_with = "super::object")]
+    #[serde(deserialize_with = "crate::object")]
     parameters: Overrides,
-    #[serde(default, deserialize_with = "super::present")]
+    #[serde(default, deserialize_with = "crate::present")]
     pub(crate) membership_id: Option<String>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Overrides {
-    #[serde(default, deserialize_with = "super::present")]
+    #[serde(default, deserialize_with = "crate::present")]
     cpu: Option<u32>,
-    #[serde(default, rename = "memoryMiB", deserialize_with = "super::present")]
+    #[serde(default, rename = "memoryMiB", deserialize_with = "crate::present")]
     memory: Option<u32>,
 }
 

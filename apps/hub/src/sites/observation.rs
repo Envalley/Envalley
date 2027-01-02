@@ -204,12 +204,12 @@ impl Point {
             id: String,
             os_type: String,
             read: String,
-            #[serde(deserialize_with = "super::object")]
+            #[serde(deserialize_with = "crate::object")]
             cpu_stats: CpuStats,
         }
         #[derive(Deserialize)]
         struct CpuStats {
-            #[serde(deserialize_with = "super::object")]
+            #[serde(deserialize_with = "crate::object")]
             cpu_usage: Usage,
         }
         #[derive(Deserialize)]

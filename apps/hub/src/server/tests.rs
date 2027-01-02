@@ -21,6 +21,24 @@ use crate::{
     support::{self, Process},
 };
 
+use std::{
+    collections::HashMap,
+    sync::{LazyLock, Mutex},
+};
+
+static NEXT_PAUSE: LazyLock<Mutex<HashMap<SocketAddr, super::FirstWritePause>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+pub(crate) fn set_next_first_write_pause(addr: SocketAddr, pause: super::FirstWritePause) {
+    NEXT_PAUSE.lock().unwrap().insert(addr, pause);
+}
+
+pub(super) fn attach_pause(addr: SocketAddr, gate: &super::ConnGate) {
+    if let Some(pause) = NEXT_PAUSE.lock().unwrap().remove(&addr) {
+        gate.pause_first_write(pause);
+    }
+}
+
 pub(super) fn check_network_wait(elapsed: Duration) {
     if matches!(env::var("HUB_DRAIN_TEST").as_deref(), Ok("read" | "write")) {
         println!("Network tasks stopped after {elapsed:?}");
@@ -42,7 +60,7 @@ async fn stalled_response_releases_the_connection_while_serving() {
     };
 
     let root = tempfile::tempdir().unwrap();
-    // 1. Default serve() configures the listener with TCP_USER_TIMEOUT = 30_000 ms BEFORE on_ready.
+    // 1. Default serve() configures the listener with TCP_USER_TIMEOUT = 45_000 ms BEFORE on_ready.
     let default_dir = root.path().join("default");
     Store::init(&default_dir, "admin", &crate::security::secret()).unwrap();
     let default_hub =
@@ -66,7 +84,7 @@ async fn stalled_response_releases_the_connection_while_serving() {
             Ok(())
         },
     ));
-    assert_eq!(default_ready.await.unwrap(), 30_000);
+    assert_eq!(default_ready.await.unwrap(), 45_000);
     default_stop.send(()).unwrap();
     timeout(Duration::from_secs(2), default_task)
         .await
@@ -268,6 +286,159 @@ async fn connection_task_panic_during_shutdown_drain_fails_serve() {
         .unwrap()
         .unwrap();
     assert!(result.is_err());
+    assert!(Store::open(&dir).is_ok());
+
+    // An HTTP connection panic must STILL fail `serve_with_limit` even when an SSH
+    // task outlives `drain_timeout` (no swallowed panic on drain timeout).
+    let dir2 = root.path().join("store-ssh-stuck");
+    Store::init(&dir2, "admin", &crate::security::secret()).unwrap();
+    let hub2 = Hub::start(Store::open(&dir2).unwrap(), "http://localhost:9000").unwrap();
+    let stuck_ssh_guard = hub2.access.tasks.guard();
+    let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address2 = listener2.local_addr().unwrap();
+    let entered2 = Arc::new(Notify::new());
+    let release2 = Arc::new(Notify::new());
+    let e2 = entered2.clone();
+    let r2 = release2.clone();
+    let (stop2, closed2) = tokio::sync::oneshot::channel();
+    let routes2 = router(&hub2).route("/boom", get(move || boom(e2, r2)));
+    let task2 = tokio::spawn(super::serve_with_limit(
+        listener2,
+        routes2,
+        hub2,
+        async move {
+            let _ = closed2.await;
+        },
+        || Ok(()),
+        super::MAX_CONNECTIONS,
+        Duration::from_millis(150),
+        super::TCP_USER_TIMEOUT_MS,
+    ));
+    let mut client2 = TcpStream::connect(address2).await.unwrap();
+    client2
+        .write_all(b"GET /boom HTTP/1.1\r\nHost: localhost:9000\r\n\r\n")
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(2), entered2.notified())
+        .await
+        .unwrap();
+    stop2.send(()).unwrap();
+    tokio::task::yield_now().await;
+    release2.notify_one();
+    let result2 = timeout(Duration::from_secs(5), task2)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        result2.is_err(),
+        "HTTP connection panic must not be swallowed when SSH drain times out"
+    );
+    drop(stuck_ssh_guard);
+    assert!(Store::open(&dir2).is_ok());
+}
+
+#[tokio::test]
+async fn http_upgrade_101_works_through_conn_gate_and_gated_tcp_stream() {
+    use axum::http::{StatusCode, header};
+    use hyper_util::rt::TokioIo;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpStream,
+        time::timeout,
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("store-upgrade");
+    Store::init(&dir, "admin", &crate::security::secret()).unwrap();
+    let hub = Hub::start(Store::open(&dir).unwrap(), "http://localhost:9000").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (stop, closed) = tokio::sync::oneshot::channel();
+    let (upgraded_tx, upgraded_rx) = tokio::sync::oneshot::channel();
+    let upgraded_slot = Arc::new(Mutex::new(Some(upgraded_tx)));
+
+    let routes = router(&hub).route(
+        "/upgrade",
+        get(move |req: Request| {
+            let slot = upgraded_slot.clone();
+            async move {
+                let on_upgrade = hyper::upgrade::on(req);
+                tokio::spawn(async move {
+                    let upgraded = on_upgrade.await.unwrap();
+                    let mut io = TokioIo::new(upgraded);
+                    let mut buf = [0u8; 4];
+                    io.read_exact(&mut buf).await.unwrap();
+                    io.write_all(b"pong").await.unwrap();
+                    io.flush().await.unwrap();
+                    if let Some(tx) = slot.lock().unwrap().take() {
+                        let _ = tx.send(buf);
+                    }
+                });
+                axum::http::Response::builder()
+                    .status(StatusCode::SWITCHING_PROTOCOLS)
+                    .header(header::CONNECTION, "upgrade")
+                    .header(header::UPGRADE, "envalley-test")
+                    .body(Body::empty())
+                    .unwrap()
+            }
+        }),
+    );
+
+    let task = tokio::spawn(super::serve(
+        listener,
+        routes,
+        hub,
+        async move {
+            let _ = closed.await;
+        },
+        || Ok(()),
+    ));
+
+    let mut client = TcpStream::connect(address).await.unwrap();
+    client
+        .write_all(
+            b"GET /upgrade HTTP/1.1\r\nHost: localhost:9000\r\nConnection: Upgrade\r\nUpgrade: envalley-test\r\n\r\n",
+        )
+        .await
+        .unwrap();
+
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        timeout(Duration::from_secs(2), client.read_exact(&mut byte))
+            .await
+            .unwrap()
+            .unwrap();
+        head.push(byte[0]);
+    }
+    let head_str = String::from_utf8_lossy(&head);
+    assert!(
+        head_str.starts_with("HTTP/1.1 101"),
+        "expected 101 Switching Protocols, got {head_str:?}"
+    );
+
+    client.write_all(b"ping").await.unwrap();
+    let mut reply = [0u8; 4];
+    timeout(Duration::from_secs(2), client.read_exact(&mut reply))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&reply, b"pong");
+    assert_eq!(
+        &timeout(Duration::from_secs(2), upgraded_rx)
+            .await
+            .unwrap()
+            .unwrap(),
+        b"ping"
+    );
+    drop(client);
+
+    stop.send(()).unwrap();
+    timeout(Duration::from_secs(2), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
     assert!(Store::open(&dir).is_ok());
 }
 

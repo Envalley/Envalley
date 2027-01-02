@@ -125,8 +125,11 @@ out of all sessions while preserving tokens, SSH keys and invitations.
 ## HTTP contract
 
 The [OpenAPI document](docs/openapi.yaml) specifies the routes, request bodies,
-authorization and errors. See [access and API examples](docs/access.md) for
-team setup, one-time secrets, client requests and recovery after lost replies.
+authorization and errors, including the environment file-reading endpoints
+(`POST /api/spaces/{spaceId}/environments/{environmentId}/files/{probe,list,read}`).
+See [access and API examples](docs/access.md) for team setup, one-time secrets,
+client requests (including the independent Python file client), Nginx TLS
+configuration and recovery after lost replies.
 
 `GET /api/status` is public. It returns uncached JSON with two public IDs.
 

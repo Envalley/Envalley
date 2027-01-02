@@ -318,6 +318,9 @@ const ACTIONS: &[&str] = &[
     "create_automation",
     "revoke_automation",
     "ssh_proof",
+    "probe_files",
+    "list_files",
+    "read_file",
     "pending",
     "open",
     "stop",
@@ -352,7 +355,25 @@ const REASONS: &[&str] = &[
     "rate_limited",
     "payload_too_large",
     "unsupported_media_type",
+    "stale_target",
+    "path_not_found",
+    "path_forbidden",
+    "unsupported_path",
+    "source_changed",
+    "directory_too_large",
+    "files_unavailable",
+    "guest_not_running",
+    "source_failed",
+    "source_timeout",
+    "guest_identity",
+    "completed",
+    "disconnected",
 ];
+
+#[cfg(test)]
+pub(crate) fn is_known_reason(value: &str) -> bool {
+    REASONS.contains(&value)
+}
 
 #[test]
 fn unavailable_denial_summaries_keep_count_and_back_off_until_the_next_window() {

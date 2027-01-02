@@ -1,3 +1,5 @@
+mod gate;
+
 use std::{future::Future, io::ErrorKind, time::Duration};
 
 use anyhow::Result;
@@ -17,9 +19,20 @@ use tokio::{
 
 use crate::Hub;
 
+#[cfg(test)]
+pub(crate) use gate::FirstWritePause;
+use gate::GatedTcpStream;
+pub(crate) use gate::{BindError, BoundConn, CUMULATIVE_WRITE_TIMEOUT, ConnGate};
+#[cfg(test)]
+pub(crate) use tests::set_next_first_write_pause;
+
 // Bound sockets and parser buffers separately from the decision queue.
 const MAX_CONNECTIONS: usize = 256;
-const TCP_USER_TIMEOUT_MS: u32 = 30_000;
+// Exceeds the 30s userspace write-stall watchdog on GatedTcpStream so Hub
+// records a deterministic userspace timeout before the kernel aborts the socket.
+const TCP_USER_TIMEOUT_MS: u32 = 45_000;
+const HTTP_MAX_BUF_SIZE: usize = 64 * 1024;
+const HTTP_MAX_HEADERS: usize = 64;
 
 fn backoff_accept_error(error: &std::io::Error) -> bool {
     matches!(
@@ -56,18 +69,65 @@ async fn abort_connections(connections: &mut JoinSet<()>) -> Result<()> {
     }
 }
 
-async fn handle_connection(stream: TcpStream, routes: Router, mut closing: watch::Receiver<()>) {
-    let service = TowerToHyperService::new(routes);
+struct ConnGateService {
+    inner: TowerToHyperService<Router>,
+    conn_gate: ConnGate,
+}
+
+impl hyper::service::Service<axum::http::Request<hyper::body::Incoming>> for ConnGateService {
+    type Response = <TowerToHyperService<Router> as hyper::service::Service<
+        axum::http::Request<hyper::body::Incoming>,
+    >>::Response;
+    type Error = <TowerToHyperService<Router> as hyper::service::Service<
+        axum::http::Request<hyper::body::Incoming>,
+    >>::Error;
+    type Future = <TowerToHyperService<Router> as hyper::service::Service<
+        axum::http::Request<hyper::body::Incoming>,
+    >>::Future;
+
+    fn call(&self, mut req: axum::http::Request<hyper::body::Incoming>) -> Self::Future {
+        req.extensions_mut().insert(self.conn_gate.clone());
+        self.inner.call(req)
+    }
+}
+
+async fn handle_connection(
+    stream: TcpStream,
+    routes: Router,
+    mut closing: watch::Receiver<()>,
+    conn_gate: ConnGate,
+) {
+    let gated = GatedTcpStream::new(stream, conn_gate.clone());
+    let service = ConnGateService {
+        inner: TowerToHyperService::new(routes),
+        conn_gate: conn_gate.clone(),
+    };
     let connection = http1::Builder::new()
         .timer(TokioTimer::new())
         .header_read_timeout(Duration::from_secs(30))
-        .serve_connection(TokioIo::new(stream), service);
+        .max_buf_size(HTTP_MAX_BUF_SIZE)
+        .max_headers(HTTP_MAX_HEADERS)
+        .half_close(false)
+        .serve_connection(TokioIo::new(gated), service)
+        .with_upgrades();
     tokio::pin!(connection);
+    let mut aborted = conn_gate.subscribe_abort();
     tokio::select! {
-        _ = &mut connection => {}
+        biased;
+        _ = async { let _ = aborted.wait_for(|&v| v).await; } => {
+            // Bound file connection aborted (revocation, target change, timeout):
+            // drop immediately without graceful_shutdown().
+        }
+        res = &mut connection => {
+            if res.is_ok() {
+                conn_gate.mark_connection_complete();
+            }
+        }
         _ = closing.changed() => {
-            connection.as_mut().graceful_shutdown();
-            let _ = connection.await;
+            if !conn_gate.is_bound() {
+                connection.as_mut().graceful_shutdown();
+                let _ = connection.await;
+            }
         }
     }
 }
@@ -140,7 +200,18 @@ async fn serve_with_limit(
                     {
                         continue;
                     }
-                    connections.spawn(handle_connection(stream, routes.clone(), closing.subscribe()));
+                    let _ = stream.set_nodelay(true);
+                    let conn_gate = ConnGate::new();
+                    #[cfg(test)]
+                    if let Ok(local_addr) = listener.local_addr() {
+                        tests::attach_pause(local_addr, &conn_gate);
+                    }
+                    connections.spawn(handle_connection(
+                        stream,
+                        routes.clone(),
+                        closing.subscribe(),
+                        conn_gate,
+                    ));
                 }
                 Err(error) if matches!(error.kind(),
                     ErrorKind::ConnectionAborted | ErrorKind::ConnectionReset | ErrorKind::Interrupted
@@ -158,23 +229,43 @@ async fn serve_with_limit(
     #[cfg(test)]
     let started = Instant::now();
     drop(closing);
+    let drain_deadline = Instant::now() + drain_timeout;
     let mut result = result;
     if result.is_ok() {
         let drained = timeout(drain_timeout, async {
-            while let Some(joined) = connections.join_next().await {
-                if joined.is_err() {
-                    result = Err(anyhow::anyhow!("HTTP connection task failed"));
-                    break;
+            let http_drain = async {
+                while let Some(joined) = connections.join_next().await {
+                    if joined.is_err() {
+                        return Err(anyhow::anyhow!("HTTP connection task failed"));
+                    }
                 }
-            }
+                Ok(())
+            };
+            tokio::try_join!(http_drain, async {
+                hub.wait_ssh_drained().await;
+                Ok::<(), anyhow::Error>(())
+            })
+            .map(|((), ())| ())
         })
         .await;
-        if drained.is_err() || result.is_err() {
-            let aborted = abort_connections(&mut connections).await;
-            result = result.and(aborted);
+        match drained {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                result = Err(err);
+                let _ = abort_connections(&mut connections).await;
+                let remaining = drain_deadline.saturating_duration_since(Instant::now());
+                if !remaining.is_zero() {
+                    let _ = timeout(remaining, hub.wait_ssh_drained()).await;
+                }
+            }
+            Err(_) => {
+                let aborted = abort_connections(&mut connections).await;
+                result = result.and(aborted);
+            }
         }
     } else {
         let _ = abort_connections(&mut connections).await;
+        let _ = timeout(drain_timeout, hub.wait_ssh_drained()).await;
     }
     #[cfg(test)]
     tests::check_network_wait(started.elapsed());
