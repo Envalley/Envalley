@@ -2,7 +2,17 @@
 resolver = "3"
 members = ["apps/hub"]
 
-# The distributed binary uses this profile. Keep the memory-hard password
-# calculation at its full work factor without debug-build overhead.
+# The distributed binary uses this profile. Keep memory-hard password
+# hashing and SSH transport crypto fast without debug-build overhead.
 [profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.aws-lc-rs]
+opt-level = 3
+[profile.dev.package.aws-lc-sys]
+opt-level = 3
+[profile.dev.package.curve25519-dalek]
+opt-level = 3
+[profile.dev.package.ed25519-dalek]
+opt-level = 3
+[profile.dev.package.sha2]
 opt-level = 3

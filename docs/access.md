@@ -85,10 +85,163 @@ the same shared space. The space ID stays the same and the actor changes. After
 revocation the same request returns `401`. These tokens support GET and HEAD
 on `/api/me`, `/api/spaces`, `/api/spaces/{spaceId}` and
 `/api/spaces/{spaceId}/sites`. They can also [check a selection](sites.md#check-a-selection-by-api)
-with POST on `/api/spaces/{spaceId}/sites/{siteId}/validate`. Include the
-exact `Origin` and `X-Envalley-Request: 1` on that POST. Requests for another space return
-`404`. Use the bearer token alone. Sending it alongside this installation's
-session cookie gives `400`.
+with POST on `/api/spaces/{spaceId}/sites/{siteId}/validate` and read files
+from a prepared environment with POST on
+`/api/spaces/{spaceId}/environments/{environmentId}/files/probe`, `/list` and
+`/read`. Include the exact `Origin` and `X-Envalley-Request: 1` on those POST
+requests. Requests for another space return `404`. Use the bearer token alone.
+Sending it alongside this installation's session cookie gives `400`.
+
+### Read environment files by API
+
+To list and download files from a prepared environment, use a personal or
+automation token for its space. Call `POST .../files/probe` first to obtain the
+current `binding` and allowed `roots`, then pass that exact `binding` to
+`POST .../files/list` and `POST .../files/read`. Relative Linux paths and entry
+names travel in canonical unpadded base64url (`pathB64`, `nameB64`), up to 4095
+decoded bytes for paths (255 bytes per path segment or entry name).
+
+Clients must follow [RFC 9112 section 8](https://www.rfc-editor.org/rfc/rfc9112#section-8):
+require HTTP `200`, the expected `Content-Type`, one canonical `Content-Length`,
+no `Transfer-Encoding` or `Content-Encoding`, and independently verify that the
+received byte count equals `Content-Length` before publishing the downloaded
+file. Python's `http.client.HTTPResponse.read(65536)` returns `b""` on a
+premature EOF without raising `IncompleteRead`, so checking `received == length`
+is mandatory. Do not follow redirects or retry automatically.
+
+```python
+import base64
+import getpass
+import http.client
+import json
+import os
+import tempfile
+
+ORIGIN = "https://hub.example.test"
+HOST = "hub.example.test"
+SPACE_ID = "0123456789abcdef0123456789abcdef"
+ENVIRONMENT_ID = "fedcba9876543210fedcba9876543210"
+TARGET_FILE = b"hello.txt"
+DEST_PATH = "./hello.txt"
+
+token = getpass.getpass("API token: ")
+headers = {
+    "Authorization": "Bearer " + token,
+    "Origin": ORIGIN,
+    "X-Envalley-Request": "1",
+    "Content-Type": "application/json",
+}
+base = f"/api/spaces/{SPACE_ID}/environments/{ENVIRONMENT_ID}/files"
+
+
+def b64url(raw: bytes) -> str:
+    if len(raw) > 4095:
+        raise SystemExit("path exceeds 4095 bytes")
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+def parse_length(resp: http.client.HTTPResponse) -> int:
+    if resp.getheader("Transfer-Encoding") is not None:
+        raise SystemExit("unexpected Transfer-Encoding")
+    if resp.getheader("Content-Encoding") is not None:
+        raise SystemExit("unexpected Content-Encoding")
+    values = resp.headers.get_all("Content-Length") or []
+    if len(values) != 1:
+        raise SystemExit("missing or duplicate Content-Length")
+    raw = values[0].strip()
+    if raw != "0" and (not (raw.isascii() and raw.isdigit()) or raw.startswith("0")):
+        raise SystemExit("invalid Content-Length")
+    return int(raw)
+
+
+def read_error(resp: http.client.HTTPResponse) -> str:
+    raw = resp.read(16384)
+    try:
+        err = json.loads(raw.decode("utf-8"))
+        if isinstance(err, dict) and "error" in err:
+            return f"HTTP {resp.status} {err['error']}"
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        pass
+    return f"HTTP {resp.status}"
+
+
+def post_json(path: str, payload: dict) -> dict:
+    body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    conn = http.client.HTTPSConnection(HOST, timeout=150)
+    try:
+        conn.request("POST", path, body=body, headers=headers)
+        resp = conn.getresponse()
+        if resp.status != 200:
+            raise SystemExit(read_error(resp))
+        if resp.getheader("Content-Type") != "application/json":
+            raise SystemExit("unexpected Content-Type")
+        expected = parse_length(resp)
+        if expected > 1_048_576:
+            raise SystemExit("JSON response exceeds 1 MiB limit")
+        chunks = []
+        received = 0
+        while True:
+            chunk = resp.read(65536)
+            if not chunk:
+                break
+            received += len(chunk)
+            if received > expected:
+                raise SystemExit("response exceeded Content-Length")
+            chunks.append(chunk)
+        if received != expected:
+            raise SystemExit("truncated JSON response")
+        return json.loads(b"".join(chunks).decode("utf-8"))
+    finally:
+        conn.close()
+
+
+probe = post_json(f"{base}/probe", {})
+if probe["state"] != "prepared":
+    raise SystemExit(f"unavailable: {probe['reason']}")
+binding = probe["binding"]
+root_id = probe["roots"][0]["id"]
+
+listing = post_json(
+    f"{base}/list",
+    {"binding": binding, "rootId": root_id, "pathB64": ""},
+)
+print(f"entries: {len(listing['items'])}")
+
+req_body = json.dumps(
+    {"binding": binding, "rootId": root_id, "pathB64": b64url(TARGET_FILE)},
+    separators=(",", ":"),
+).encode("utf-8")
+conn = http.client.HTTPSConnection(HOST, timeout=150)
+tmp_path = None
+try:
+    conn.request("POST", f"{base}/read", body=req_body, headers=headers)
+    resp = conn.getresponse()
+    if resp.status != 200:
+        raise SystemExit(read_error(resp))
+    if resp.getheader("Content-Type") != "application/octet-stream":
+        raise SystemExit("unexpected Content-Type")
+    expected = parse_length(resp)
+    parent = os.path.dirname(os.path.abspath(DEST_PATH))
+    fd, tmp_path = tempfile.mkstemp(prefix=".envalley-", dir=parent)
+    received = 0
+    with os.fdopen(fd, "wb") as out:
+        while True:
+            chunk = resp.read(65536)
+            if not chunk:
+                break
+            received += len(chunk)
+            if received > expected:
+                raise SystemExit("response exceeded Content-Length")
+            out.write(chunk)
+    if received != expected:
+        raise SystemExit(f"truncated file: {received} != {expected}")
+    os.replace(tmp_path, DEST_PATH)
+    tmp_path = None
+finally:
+    conn.close()
+    if tmp_path is not None:
+        os.unlink(tmp_path)
+```
 
 ### Browser requests
 
@@ -149,11 +302,13 @@ ENVALLEY_PUBLIC_ORIGIN=https://hub.example.test HOST=127.0.0.1 PORT=8080 \
   ./envalley-hub serve ./hub-data
 ```
 
-Use a dedicated Nginx server in the `http` context. This example keeps the
-canonical Host and browser Origin, removes forwarding hints, disables proxy
-caching and avoids writing request details to proxy logs. Keep request
-tracing and body capture disabled at every hop. Keep the Hub's own operator
-diagnostics available. See the [Nginx proxy module](https://nginx.org/en/docs/http/ngx_http_proxy_module.html)
+Use a dedicated Nginx server in the `http` context (tested with Nginx 1.22.1 on
+Debian 12). Keep HTTP/1.1 on TLS (`listen 443 ssl;` without `http2`). This
+example keeps the canonical Host and browser Origin, removes forwarding hints,
+disables proxy caching, buffering and response transformations on file routes,
+and avoids writing request details to proxy logs. Keep request tracing and body
+capture disabled at every hop. Keep the Hub's own operator diagnostics
+available. See the [Nginx proxy module](https://nginx.org/en/docs/http/ngx_http_proxy_module.html)
 and [log module](https://nginx.org/en/docs/http/ngx_http_log_module.html).
 
 ```nginx
@@ -167,6 +322,7 @@ server {
     error_log /dev/null crit;
     client_max_body_size 32k;
     client_body_buffer_size 32k;
+    send_timeout 60s;
     error_page 413 = @too_large;
     if ($http_host != "hub.example.test") { return 421; }
 
@@ -174,6 +330,32 @@ server {
         default_type application/json;
         add_header Cache-Control no-store always;
         return 413 '{"error":"payload_too_large"}';
+    }
+
+    location ~ "^/api/spaces/[0-9a-f]{32}/environments/[0-9a-f]{32}/files/(probe|list|read)$" {
+        proxy_pass http://127.0.0.1:8080;
+        proxy_pass_header Date;
+        proxy_http_version 1.1;
+        proxy_set_header Host $http_host;
+        proxy_set_header Connection "";
+        proxy_set_header Forwarded "";
+        proxy_set_header X-Forwarded-For "";
+        proxy_set_header X-Forwarded-Host "";
+        proxy_set_header X-Forwarded-Port "";
+        proxy_set_header X-Forwarded-Proto "";
+        proxy_set_header X-Real-IP "";
+        proxy_set_header Accept-Encoding "";
+        proxy_buffering off;
+        proxy_request_buffering off;
+        proxy_cache off;
+        proxy_next_upstream off;
+        proxy_intercept_errors off;
+        proxy_ignore_client_abort off;
+        gzip off;
+        ssi off;
+        charset off;
+        proxy_read_timeout 120s;
+        send_timeout 60s;
     }
 
     location / {
@@ -195,8 +377,11 @@ server {
 }
 ```
 
-Check the configuration with `nginx -t`. Open the HTTPS address in a new
-profile. Confirm that sign-in works and that a freshly created invitation
-opens on that same public origin in a second profile. The Hub builds links
-from its configured origin. Changing forwarded headers cannot select another
+Check the configuration with `nginx -t`. Verify that file downloads through the
+proxy preserve the Hub's exact `Content-Length`, pass JSON error bodies
+unchanged, never compress responses, and never complete when the Hub aborts a
+transfer before the final byte. Open the HTTPS address in a new profile.
+Confirm that sign-in works and that a freshly created invitation opens on that
+same public origin in a second profile. The Hub builds links from its
+configured origin. Changing forwarded headers cannot select another
 installation address.

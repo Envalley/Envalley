@@ -1,6 +1,6 @@
 use rusqlite::{OptionalExtension, params};
+use russh::keys::{Algorithm, HashAlg, PublicKey};
 use serde_json::json;
-use ssh_key::{Algorithm, HashAlg, PublicKey};
 
 use super::{
     Owner, Revoke,

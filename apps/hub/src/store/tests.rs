@@ -225,15 +225,22 @@ fn assert_initialized(dir: &Path) {
     assert!(security::verify(ORIGINAL, &phc).unwrap());
 }
 
+fn test_ed25519_key() -> russh::keys::PrivateKey {
+    let mut seed = [0u8; 32];
+    getrandom::fill(&mut seed).unwrap();
+    russh::keys::PrivateKey::from(russh::keys::ssh_key::private::Ed25519Keypair::from_seed(
+        &seed,
+    ))
+}
+
 fn seed_reset(dir: &Path) -> Vec<String> {
     Store::init(dir, "admin", ORIGINAL).unwrap();
     let store = Store::open(dir).unwrap();
-    let key =
-        ssh_key::PrivateKey::random(&mut rand_core::OsRng, ssh_key::Algorithm::Ed25519).unwrap();
+    let key = test_ed25519_key();
     let public = key.public_key().to_openssh().unwrap();
     let fingerprint = key
         .public_key()
-        .fingerprint(ssh_key::HashAlg::Sha256)
+        .fingerprint(russh::keys::HashAlg::Sha256)
         .to_string();
     store.db.execute(
         "INSERT INTO ssh_keys SELECT lower(hex(randomblob(16))), actor_id, ?1, ?2, unixepoch(), NULL FROM accounts",
@@ -506,8 +513,7 @@ fn corrupted_ssh_key_fingerprint_or_control_char_name_fails_consistency() {
     Store::init(&bad_key_dir, "admin", ORIGINAL).unwrap();
     {
         let store = Store::open(&bad_key_dir).unwrap();
-        let key = ssh_key::PrivateKey::random(&mut rand_core::OsRng, ssh_key::Algorithm::Ed25519)
-            .unwrap();
+        let key = test_ed25519_key();
         let public = key.public_key().to_openssh().unwrap();
         store
             .db

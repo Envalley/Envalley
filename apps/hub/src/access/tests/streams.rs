@@ -1,19 +1,30 @@
-//! The only transport adapter in these tests uses paired in-memory streams.
-//! All access changes travel through the actual HTTP service.
+//! Exercises channel gates, revocation, expiry, capacity, and audit invariants
+//! against the in-memory target directory.
 use std::{
+    collections::BTreeMap,
     io,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     pin::Pin,
+    sync::Arc,
     task::{Context, Poll},
     time::Instant,
 };
 
 use super::*;
-use crate::access::{
-    channels::{Closed, Ends, Evidence, Pending, Target},
-    contract::{self, NOT_FOUND, UNAVAILABLE},
+use crate::{
+    access::{
+        Access,
+        channels::{ActiveChannel, ChannelKind, ClosedReceipt, Evidence, GatedIo, PendingChannel},
+        contract::{self, NOT_FOUND, UNAVAILABLE},
+    },
+    security,
+    targets::{FilePolicy, RunningGuest, TargetInput},
 };
-use crate::security;
 use rusqlite::{OptionalExtension, params};
+use russh::keys::{
+    HashAlg, PrivateKey, PublicKey,
+    ssh_key::{SshSig, private::Ed25519Keypair},
+};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf, duplex},
     sync::oneshot,
@@ -22,43 +33,112 @@ use tokio::{
 
 const DEADLINE: Duration = Duration::from_secs(5);
 
-fn lookup(db: &Connection, id: &str) -> rusqlite::Result<Option<Target>> {
-    db.query_row(
-        "SELECT space,version FROM objects WHERE id=?",
-        [id],
-        |row| {
-            Ok(Target {
-                id: id.into(),
-                space: row.get(0)?,
-                version: row.get::<_, u32>(1)? as u64,
-            })
-        },
-    )
-    .optional()
+trait TestStream: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> TestStream for T {}
+type Ends = [Box<dyn TestStream>; 2];
+
+#[derive(Clone)]
+struct TestTarget {
+    id: String,
+    space: String,
+    binding_id: String,
+    instance_id: String,
+    generation: u64,
+    host_key: PublicKey,
+    service_key: Arc<PrivateKey>,
 }
 
-async fn object(hub: &Hub, space: &str) -> Target {
-    let target = Target {
-        id: security::id(),
+fn gen_ed25519_key() -> PrivateKey {
+    let mut seed = [0u8; 32];
+    getrandom::fill(&mut seed).unwrap();
+    PrivateKey::from(Ed25519Keypair::from_seed(&seed))
+}
+
+fn make_running_guest(
+    instance_id: String,
+    generation: u64,
+    host_key: PublicKey,
+    service_key: Arc<PrivateKey>,
+) -> RunningGuest {
+    let mut roots = BTreeMap::new();
+    roots.insert("work".into(), "/home/dev".into());
+    RunningGuest {
+        instance_id,
+        generation,
+        address: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 2222),
+        os_user: "dev".into(),
+        guest_host_key: host_key,
+        service_key,
+        files: Some(FilePolicy { uid: 1000, roots }),
+        start_marker: None,
+    }
+}
+
+async fn object(hub: &Hub, space: &str) -> TestTarget {
+    let env_id = security::id();
+    let instance_id = security::id();
+    let host_key = gen_ed25519_key().public_key().clone();
+    let service_key = Arc::new(gen_ed25519_key());
+    let guest = make_running_guest(
+        instance_id.clone(),
+        1,
+        host_key.clone(),
+        service_key.clone(),
+    );
+    let binding_id = hub
+        .set_target(
+            space.into(),
+            env_id.clone(),
+            TargetInput::Running(Box::new(guest)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    TestTarget {
+        id: env_id,
         space: space.into(),
-        version: 1,
-    };
-    let copy = target.clone();
-    hub.access.call(false,move|owner|{
-        owner.db.execute_batch("CREATE TEMP TABLE IF NOT EXISTS objects(id TEXT PRIMARY KEY, space TEXT, version INTEGER)")?;
-        owner.db.execute("INSERT INTO objects VALUES (?,?,1)",params![copy.id,copy.space])?;
-        Ok(())
-    }).await.unwrap();
-    target
+        binding_id,
+        instance_id,
+        generation: 1,
+        host_key,
+        service_key,
+    }
 }
 
-async fn pending(hub: &Hub, client: &Client, target: &Target) -> contract::Result<Pending> {
-    hub.access
-        .pending(
-            Evidence::Request(client.credentials()),
+async fn bump_target(hub: &Hub, target: &mut TestTarget) {
+    target.generation += 1;
+    let new_host_key = gen_ed25519_key().public_key().clone();
+    target.host_key = new_host_key.clone();
+    let guest = make_running_guest(
+        target.instance_id.clone(),
+        target.generation,
+        new_host_key,
+        target.service_key.clone(),
+    );
+    target.binding_id = hub
+        .set_target(
             target.space.clone(),
             target.id.clone(),
-            lookup,
+            TargetInput::Running(Box::new(guest)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+async fn pending(
+    hub: &Hub,
+    client: &Client,
+    target: &TestTarget,
+) -> contract::Result<PendingChannel> {
+    hub.access
+        .pending_in_space(
+            Evidence::Request {
+                credentials: client.credentials(),
+                membership_id: None,
+            },
+            target.space.clone(),
+            target.id.clone(),
         )
         .await
 }
@@ -66,27 +146,120 @@ async fn pending(hub: &Hub, client: &Client, target: &Target) -> contract::Resul
 struct Link {
     source: DuplexStream,
     peer: DuplexStream,
-    task: tokio::task::JoinHandle<(io::Result<()>, Closed)>,
+    task: tokio::task::JoinHandle<(io::Result<()>, ClosedReceipt)>,
     attempt: String,
 }
 
-async fn opening(hub: &Hub, pending: Pending, target: &Target) -> Link {
+async fn relay_one<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    mut reader: R,
+    mut writer: W,
+) -> io::Result<()> {
+    let mut buffer = [0u8; 4096];
+    loop {
+        tokio::task::consume_budget().await;
+        let n = reader.read(&mut buffer).await?;
+        if n == 0 {
+            return Ok(());
+        }
+        let mut remaining = &buffer[..n];
+        while !remaining.is_empty() {
+            tokio::task::consume_budget().await;
+            let written = writer.write(remaining).await?;
+            if written == 0 {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+            remaining = &remaining[written..];
+        }
+        tokio::task::consume_budget().await;
+        writer.flush().await?;
+    }
+}
+
+async fn run_gated_relay(active: ActiveChannel, [a, b]: Ends) -> (io::Result<()>, ClosedReceipt) {
+    let receipt = active.receipt();
+    let gate = active.gate().clone();
+    let holder = active.holder().clone();
+    let (a_read, a_write) =
+        tokio::io::split(GatedIo::for_active(a, gate.clone(), holder.clone(), None));
+    let (b_read, b_write) = tokio::io::split(GatedIo::for_active(b, gate.clone(), holder, None));
+    let mut stopped_fut = std::pin::pin!(gate.stopped());
+    let result = tokio::select! {
+        biased;
+        _ = &mut stopped_fut => Ok(()),
+        result = async {
+            tokio::select! {
+                res = relay_one(a_read, b_write) => res,
+                res = relay_one(b_read, a_write) => res,
+            }
+        } => result,
+    };
+    (result, receipt)
+}
+
+fn activate_with_ends(
+    pending: PendingChannel,
+    access: &Access,
+    observed: PublicKey,
+    ends: Ends,
+) -> impl Future<Output = contract::Result<(ActiveChannel, Ends)>> + use<'_> {
+    let gate = pending.gate().clone();
+    // Tie the pre-opened endpoints to the gate immediately at the call site,
+    // before the future is polled, so expiry/stop/drop closes both ends right away.
+    let owned = Arc::new(Mutex::new(gate.is_alive().then_some(ends)));
+    let watcher_ends = owned.clone();
+    let watcher_gate = gate.clone();
+    let watcher = tokio::spawn(async move {
+        watcher_gate.stopped().await;
+        watcher_ends.lock().unwrap().take();
+    });
+    struct CancelDrop {
+        gate: Arc<crate::access::channels::Gate>,
+        owned: Arc<Mutex<Option<Ends>>>,
+        watcher: tokio::task::JoinHandle<()>,
+    }
+    impl Drop for CancelDrop {
+        fn drop(&mut self) {
+            self.watcher.abort();
+            if let Some(ends) = self.owned.lock().unwrap().take() {
+                self.gate.stop("cancelled");
+                drop(ends);
+            }
+        }
+    }
+    let guard = CancelDrop {
+        gate,
+        owned: owned.clone(),
+        watcher,
+    };
+    async move {
+        let active = pending.activate(access, observed).await?;
+        let ends = guard.owned.lock().unwrap().take().ok_or(NOT_FOUND)?;
+        guard.watcher.abort();
+        Ok((active, ends))
+    }
+}
+
+async fn opening(hub: &Hub, pending: PendingChannel, target: &TestTarget) -> Link {
     let (a, source) = duplex(64);
     let (b, peer) = duplex(64);
-    let attempt = pending.attempt_id();
-    let active = pending
-        .activate(&hub.access, target.clone(), [Box::new(a), Box::new(b)])
-        .await
-        .unwrap();
+    let attempt = pending.attempt().to_owned();
+    let (active, ends) = activate_with_ends(
+        pending,
+        &hub.access,
+        target.host_key.clone(),
+        [Box::new(a), Box::new(b)],
+    )
+    .await
+    .unwrap();
     Link {
         source,
         peer,
-        task: tokio::spawn(active.run()),
+        task: tokio::spawn(run_gated_relay(active, ends)),
         attempt,
     }
 }
 
-async fn link(hub: &Hub, user: &Client, target: &Target) -> Link {
+async fn link(hub: &Hub, user: &Client, target: &TestTarget) -> Link {
     opening(hub, pending(hub, user, target).await.unwrap(), target).await
 }
 
@@ -104,7 +277,7 @@ impl Link {
         .await
         .unwrap()
     }
-    async fn closed(mut self) -> Closed {
+    async fn closed(mut self) -> ClosedReceipt {
         timeout(DEADLINE, async {
             let (_, receipt) = self.task.await.unwrap();
             for side in [&mut self.source, &mut self.peer] {
@@ -136,10 +309,15 @@ async fn expect_eof(peers: [DuplexStream; 2]) {
     }
 }
 
-async fn refused(hub: &Hub, pending: Pending, target: &Target, expected: contract::Error) {
+async fn refused(
+    hub: &Hub,
+    pending: PendingChannel,
+    target: &TestTarget,
+    expected: contract::Error,
+) {
     let (ends, peers) = endpoints();
-    let result = pending.activate(&hub.access, target.clone(), ends).await;
-    assert!(matches!(result,Err(error) if error==expected));
+    let result = activate_with_ends(pending, &hub.access, target.host_key.clone(), ends).await;
+    assert!(matches!(result, Err(error) if error == expected));
     expect_eof(peers).await;
 }
 
@@ -198,11 +376,11 @@ impl AsyncWrite for Slow {
 async fn slow(
     hub: &Hub,
     user: &Client,
-    target: &Target,
+    target: &TestTarget,
     prefix: usize,
 ) -> (Link, oneshot::Sender<()>) {
     let opening = pending(hub, user, target).await.unwrap();
-    let attempt = opening.attempt_id();
+    let attempt = opening.attempt().to_owned();
     let (a, mut source) = duplex(64);
     let (b, peer) = duplex(64);
     let (paused, blocked) = oneshot::channel();
@@ -213,11 +391,15 @@ async fn slow(
         paused: Some(paused),
         ready: Some(ready),
     };
-    let active = opening
-        .activate(&hub.access, target.clone(), [Box::new(a), Box::new(slow)])
-        .await
-        .unwrap();
-    let task = tokio::spawn(active.run());
+    let (active, ends) = activate_with_ends(
+        opening,
+        &hub.access,
+        target.host_key.clone(),
+        [Box::new(a), Box::new(slow)],
+    )
+    .await
+    .unwrap();
+    let task = tokio::spawn(run_gated_relay(active, ends));
     source.write_all(b"marked payload").await.unwrap();
     timeout(DEADLINE, blocked).await.unwrap().unwrap();
     // Fill the upstream window while the marker is out of the local buffer.
@@ -308,11 +490,13 @@ async fn exclusion_under_backpressure_stops_exact_grants_before_acknowledgement(
     for user in [&a, &b, &t1] {
         assert!(matches!(
             hub.access
-                .pending(
-                    Evidence::Request(user.credentials()),
+                .pending_in_space(
+                    Evidence::Request {
+                        credentials: user.credentials(),
+                        membership_id: None,
+                    },
                     team.clone(),
                     secondary.id.clone(),
-                    lookup
                 )
                 .await,
             Err(NOT_FOUND)
@@ -337,7 +521,7 @@ async fn exclusion_under_backpressure_stops_exact_grants_before_acknowledgement(
     // Create the pending attempt immediately before DELETE so its 30s open timer
     // cannot expire during the latency measurement loop above.
     let opening = pending(&hub, &b, &primary).await.unwrap();
-    let pending_id = opening.attempt_id();
+    let pending_id = opening.attempt().to_owned();
     assert!(!opening.is_stopped());
     let start = Instant::now();
     let attempts = [
@@ -350,6 +534,7 @@ async fn exclusion_under_backpressure_stops_exact_grants_before_acknowledgement(
         a.delete(&format!("{route}/{membership}")).await;
         let ack = start.elapsed();
         assert!(opening.is_stopped());
+        tokio::task::yield_now().await;
         assert!(live.source.write_all(b"after").await.is_err());
         // Both stalled streams must close independently of resuming their sinks.
         held.closed().await;
@@ -415,10 +600,10 @@ async fn exclusion_under_backpressure_stops_exact_grants_before_acknowledgement(
     let db = store.read_only();
     let admin_id = admin_id.as_str().unwrap();
     let actor = actor.as_str().unwrap();
-    // A wrong parent and an out-of-scope token are separate denials. Both
-    // must identify the actual target without borrowing the token's grant.
+    // A wrong parent is attributed to the authoritative target without a grant.
+    // An out-of-scope token on a foreign space fails at space-grant check before target lookup.
     for (who, kind, expected) in [
-        (actor, "token", 2),
+        (actor, "token", 1),
         (actor, "session", 1),
         (admin_id, "session", 1),
     ] {
@@ -433,10 +618,20 @@ async fn exclusion_under_backpressure_stops_exact_grants_before_acknowledgement(
             .unwrap();
         assert_eq!(denied, expected);
     }
+    let out_of_scope_token: i64 = db
+        .query_one(
+            "SELECT count(*) FROM access_events WHERE action='pending' AND result='denied'
+         AND reason='not_found' AND initiator=? AND credential_kind='token'
+         AND space_id=? AND target_id IS NULL AND grant_id IS NULL",
+            params![actor, secondary.space],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(out_of_scope_token, 1);
     assert!(db.prepare(
         "SELECT 1 FROM access_events WHERE action='pending' AND result='denied'
-         AND reason='not_found' AND initiator=? AND space_id=? AND target_id=? AND grant_id IS NULL"
-    ).unwrap().exists(params![actor, primary.space, primary.id]).unwrap());
+         AND reason='not_found' AND initiator=? AND space_id=? AND target_id IS NULL AND grant_id IS NULL"
+    ).unwrap().exists(params![actor, primary.space]).unwrap());
     assert!(
         db.prepare(
             "SELECT 1 FROM access_events WHERE action='remove_member' AND initiator=?
@@ -495,8 +690,6 @@ async fn exclusion_under_backpressure_stops_exact_grants_before_acknowledgement(
     }
 }
 
-use ssh_key::{HashAlg, PrivateKey, PublicKey, SshSig};
-
 struct Challenge {
     registration: String,
     key: PublicKey,
@@ -538,8 +731,8 @@ impl Challenge {
         self,
         hub: &Hub,
         signature: SshSig,
-        target: &Target,
-    ) -> contract::Result<Pending> {
+        target: &TestTarget,
+    ) -> contract::Result<PendingChannel> {
         if self
             .key
             .verify("access-test", self.message.as_bytes(), &signature)
@@ -555,12 +748,12 @@ impl Challenge {
             key: self.key.to_openssh().unwrap(),
         };
         hub.access
-            .pending(proof, target.space.clone(), target.id.clone(), lookup)
+            .pending_by_binding(proof, target.binding_id.clone(), ChannelKind::Stream)
             .await
     }
 }
 
-async fn signed(hub: &Hub, key: &PrivateKey, target: &Target) -> Pending {
+async fn signed(hub: &Hub, key: &PrivateKey, target: &TestTarget) -> PendingChannel {
     let challenge = Challenge::start(hub, key.public_key()).await.unwrap();
     let signature = challenge.sign(key);
     challenge.prove(hub, signature, target).await.unwrap()
@@ -576,9 +769,7 @@ async fn key_proofs_and_token_revocations_are_registration_specific() {
     let private = object(&hub, id(&personal)).await;
     let shared = object(&hub, &team).await;
     let actor = b.get("/me").await;
-    let generate =
-        || PrivateKey::random(&mut rand_core::OsRng, ssh_key::Algorithm::Ed25519).unwrap();
-    let (first, second) = (generate(), generate());
+    let (first, second) = (gen_ed25519_key(), gen_ed25519_key());
     let register = |key: &PrivateKey| {
         b.create(
             "/me/ssh-keys",
@@ -718,7 +909,12 @@ async fn opening_timeout_covers_both_undelivered_replies() {
     let ticket = pending(&hub, &user, &target).await.unwrap();
     let release = pause(&hub).await;
     let (ends, peers) = endpoints();
-    let opening = enqueue(ticket.activate(&hub.access, target.clone(), ends));
+    let opening = enqueue(activate_with_ends(
+        ticket,
+        &hub.access,
+        target.host_key.clone(),
+        ends,
+    ));
     release.send(()).unwrap();
     assert_eq!(
         hub.access
@@ -735,7 +931,12 @@ async fn opening_timeout_covers_both_undelivered_replies() {
     let ticket = pending(&hub, &user, &target).await.unwrap();
     let release = pause(&hub).await;
     let (ends, peers) = endpoints();
-    let opening = enqueue(ticket.activate(&hub.access, target, ends));
+    let opening = enqueue(activate_with_ends(
+        ticket,
+        &hub.access,
+        target.host_key.clone(),
+        ends,
+    ));
     release.send(()).unwrap();
     let resume = pause(&hub).await;
     time.advance(30, 30);
@@ -756,7 +957,12 @@ async fn cancellation_owns_both_ends_before_poll_and_during_the_opening_decision
     let ticket = pending(&hub, &user, &target).await.unwrap();
     let (ends, peers) = endpoints();
     let release = pause(&hub).await;
-    disconnect(ticket.activate(&hub.access, target.clone(), ends));
+    disconnect(activate_with_ends(
+        ticket,
+        &hub.access,
+        target.host_key.clone(),
+        ends,
+    ));
     expect_eof(peers).await;
     release.send(()).unwrap();
 
@@ -771,7 +977,12 @@ async fn cancellation_owns_both_ends_before_poll_and_during_the_opening_decision
         .await
         .unwrap();
     let (ends, peers) = endpoints();
-    let opening = enqueue(ticket.activate(&hub.access, target.clone(), ends));
+    let opening = enqueue(activate_with_ends(
+        ticket,
+        &hub.access,
+        target.host_key.clone(),
+        ends,
+    ));
     timeout(DEADLINE, point).await.unwrap().unwrap();
     drop(opening);
     expect_eof(peers).await;
@@ -779,7 +990,7 @@ async fn cancellation_owns_both_ends_before_poll_and_during_the_opening_decision
 
     let ticket = pending(&hub, &user, &target).await.unwrap();
     let (ends, peers) = endpoints();
-    let not_polled = ticket.activate(&hub.access, target, ends);
+    let not_polled = activate_with_ends(ticket, &hub.access, target.host_key.clone(), ends);
     hub.stop();
     expect_eof(peers).await;
     drop(not_polled);
@@ -790,6 +1001,20 @@ async fn cancellation_owns_both_ends_before_poll_and_during_the_opening_decision
             .unwrap()
             .exists([])
             .unwrap()
+    );
+    // Terminal `close` must always have the maximum sequence for its attempt_id
+    // (no queued `open (denied, not_found)` may appear after `close`).
+    assert!(
+        !db.prepare(
+            "SELECT 1 FROM access_events c
+             JOIN access_events later
+               ON later.attempt_id = c.attempt_id AND later.sequence > c.sequence
+             WHERE c.action = 'close'"
+        )
+        .unwrap()
+        .exists([])
+        .unwrap(),
+        "close event must remain strictly terminal for every attempt_id"
     );
 }
 
@@ -805,7 +1030,7 @@ async fn a_simultaneous_opening_timeout_still_expires_the_whole_session() {
     let resume = pause(&hub).await;
     time.advance(43200, 30);
     let (ends, peers) = endpoints();
-    let opening = ticket.activate(&hub.access, target, ends);
+    let opening = activate_with_ends(ticket, &hub.access, target.host_key.clone(), ends);
     time.advance(-43200, 0);
     release.send(()).unwrap();
     channel.closed().await;
@@ -935,41 +1160,18 @@ async fn pending_timeout_target_replacement_and_idle_expiry() {
     timeout(DEADLINE, late.stopped()).await.unwrap();
     refused(&hub, late, &target, NOT_FOUND).await;
     let replaced = pending(&hub, &user, &target).await.unwrap();
-    let current_id = target.id.clone();
-    hub.access
-        .call(false, move |owner| {
-            owner.db.execute(
-                "UPDATE objects SET version=version+1 WHERE id=?",
-                [current_id],
-            )?;
-            Ok(())
-        })
-        .await
-        .unwrap();
-    assert!(!replaced.is_stopped());
+    bump_target(&hub, &mut target).await;
+    assert!(replaced.is_stopped());
     refused(&hub, replaced, &target, NOT_FOUND).await;
-    target.version += 1;
     let outdated = pending(&hub, &user, &target).await.unwrap();
     let old = link(&hub, &user, &target).await;
     let mismatch = pending(&hub, &user, &target).await.unwrap();
     let other = object(&hub, &team).await;
     refused(&hub, mismatch, &other, NOT_FOUND).await;
-    let retired = target.clone();
-    hub.access
-        .call(true, move |owner| {
-            owner.db.execute(
-                "UPDATE objects SET version=version+1 WHERE id=?",
-                [&retired.id],
-            )?;
-            owner.channels.retire(&retired);
-            Ok(())
-        })
-        .await
-        .unwrap();
+    bump_target(&hub, &mut target).await;
     assert!(outdated.is_stopped());
     old.closed().await;
     refused(&hub, outdated, &target, NOT_FOUND).await;
-    target.version += 1;
     let mut current = link(&hub, &user, &target).await;
     current.exchange().await;
     time.advance(43170, 43170);
@@ -1111,7 +1313,7 @@ async fn password_change_stops_all_session_channels_but_not_tokens_or_keys() {
     let personal = &first.get("/spaces").await["items"][0];
     let target = object(&hub, id(personal)).await;
     let token = first.issue(personal, "cli").await;
-    let key = PrivateKey::random(&mut rand_core::OsRng, ssh_key::Algorithm::Ed25519).unwrap();
+    let key = gen_ed25519_key();
     first
         .create(
             "/me/ssh-keys",
@@ -1159,7 +1361,7 @@ async fn expiry_during_open_audit_yields_a_single_denial_and_no_transport() {
             time.advance(43169, 43169);
         }
         let ticket = pending(&hub, &client, &target).await.unwrap();
-        attempts.push(ticket.attempt_id());
+        attempts.push(ticket.attempt().to_owned());
         let (ready, point) = oneshot::channel();
         let (release, resume) = std::sync::mpsc::channel();
         hub.access
@@ -1170,8 +1372,12 @@ async fn expiry_during_open_audit_yields_a_single_denial_and_no_transport() {
             .await
             .unwrap();
         let (ends, peers) = endpoints();
-        let (access, observed) = (hub.access.clone(), target.clone());
-        let opened = tokio::spawn(async move { ticket.activate(&access, observed, ends).await });
+        let (access, observed) = (hub.access.clone(), target.host_key.clone());
+        let opened = tokio::spawn(async move {
+            activate_with_ends(ticket, &access, observed, ends)
+                .await
+                .map(|_| ())
+        });
         timeout(DEADLINE, point).await.unwrap().unwrap();
         time.advance(delay, delay as u64);
         release.send(()).unwrap();
@@ -1200,7 +1406,7 @@ async fn queued_open_owns_no_transport_after_a_priority_logout() {
     let team = client.team("Studio").await;
     let target = object(&hub, &team).await;
     let pending = pending(&hub, &client, &target).await.unwrap();
-    let attempt = pending.attempt_id();
+    let attempt = pending.attempt().to_owned();
     let (ends, peers) = endpoints();
     let release = pause(&hub).await;
     // The first pass picks up logout and a normal job. Stop the next
@@ -1212,12 +1418,17 @@ async fn queued_open_owns_no_transport_after_a_priority_logout() {
         Pause { ready, resume }.wait();
         Ok(())
     }));
-    let opening = enqueue(pending.activate(&hub.access, target, ends));
+    let opening = enqueue(activate_with_ends(
+        pending,
+        &hub.access,
+        target.host_key.clone(),
+        ends,
+    ));
     disconnect(client.delete("/session"));
     release.send(()).unwrap();
     timeout(DEADLINE, point).await.unwrap().unwrap();
     assert!(store.read_only().prepare(
-        "SELECT 1 FROM access_events WHERE attempt_id=? AND action='close' AND reason='revoked'"
+        "SELECT 1 FROM access_events WHERE attempt_id=? AND action='stop' AND reason='revoked'"
     ).unwrap().exists([attempt]).unwrap());
     expect_eof(peers).await;
     proceed.send(()).unwrap();
@@ -1396,7 +1607,12 @@ async fn revocation_stops_late_and_live_handoffs_before_commit() {
     let ticket = pending(&hub, &bearer, &target).await.unwrap();
     let (ends, peers) = endpoints();
     let resume = pause(&hub).await;
-    let opening = enqueue(ticket.activate(&hub.access, target, ends));
+    let opening = enqueue(activate_with_ends(
+        ticket,
+        &hub.access,
+        target.host_key.clone(),
+        ends,
+    ));
     resume.send(()).unwrap();
 
     // This ordinary command runs after the opening reply was sent. Leave
@@ -1467,12 +1683,14 @@ async fn short_ready_writes_yield_to_other_work_within_one_chunk() {
     peer.write_all(&[1; 4096]).await.unwrap();
     let bytes = Arc::new(AtomicUsize::new(0));
     let ends: Ends = [Box::new(source), Box::new(ByteSink(bytes.clone()))];
-    let relay = ticket.activate(&hub.access, target, ends).await.unwrap();
+    let (relay, ends) = activate_with_ends(ticket, &hub.access, target.host_key.clone(), ends)
+        .await
+        .unwrap();
     // Start with a fresh task budget. The second branch must be polled
     // after the writer starts but before all 4096 ready writes finish.
     let task = tokio::spawn(async move {
         let ((result, _), progress) = tokio::join!(biased;
-            relay.run(),
+            run_gated_relay(relay, ends),
             async {
                 let progress = bytes.load(Ordering::Relaxed);
                 drop(peer);
@@ -1577,11 +1795,15 @@ async fn continuous_forward_stream_does_not_starve_reverse_direction() {
         reads: reads.clone(),
     };
     let end1 = AlwaysSinkForward { reverse_src };
-    let relay = ticket
-        .activate(&hub.access, target, [Box::new(end0), Box::new(end1)])
-        .await
-        .unwrap();
-    let run = tokio::spawn(relay.run());
+    let (relay, ends) = activate_with_ends(
+        ticket,
+        &hub.access,
+        target.host_key.clone(),
+        [Box::new(end0), Box::new(end1)],
+    )
+    .await
+    .unwrap();
+    let run = tokio::spawn(run_gated_relay(relay, ends));
     let mut got = [0u8; 10];
     timeout(DEADLINE, peer0.read_exact(&mut got))
         .await
@@ -1677,18 +1899,26 @@ async fn pending_audit_failure_and_rejected_activate_leave_no_phantom_events_or_
         .await
         .unwrap();
 
-    // 3. Rejected activate closes attached ends and frees the slot before the opener polls its reply.
+    // 3. Rejected activate closes attached ends immediately and frees the slot once the holder drops.
     let ticket = pending(&hub, &user, &target).await.unwrap();
+    let held_slot = ticket.holder().clone();
     let (ends, peers) = endpoints();
-    let wrong = Target {
-        version: target.version + 1,
-        ..target.clone()
-    };
+    let wrong_key = gen_ed25519_key().public_key().clone();
     let resume = pause(&hub).await;
-    let opening = enqueue(ticket.activate(&hub.access, wrong, ends));
+    let opening = enqueue(activate_with_ends(ticket, &hub.access, wrong_key, ends));
     resume.send(()).unwrap();
-    // Force a subsequent owner turn so activate and cleanup both complete
-    // while the opener has not polled `opening` yet.
+    // While the local SlotHolder is still alive, endpoints are already closed
+    // (stop emitted), and the slot remains accounted until the holder drops.
+    expect_eof(peers).await;
+    assert!(matches!(opening.await, Err(NOT_FOUND)));
+    hub.access
+        .call(false, |owner| {
+            assert_eq!(owner.channels.len(), 1);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    drop(held_slot);
     hub.access
         .call(false, |owner| {
             assert_eq!(owner.channels.len(), 0);
@@ -1696,8 +1926,6 @@ async fn pending_audit_failure_and_rejected_activate_leave_no_phantom_events_or_
         })
         .await
         .unwrap();
-    expect_eof(peers).await;
-    assert!(matches!(opening.await, Err(NOT_FOUND)));
     hub.shutdown().await.unwrap();
 }
 
@@ -1775,15 +2003,15 @@ async fn buffered_stream_flushes_short_messages_and_stops_during_pending_flush()
         buf: Vec::new(),
         block_flush: None,
     };
-    let relay = ticket
-        .activate(
-            &hub.access,
-            target.clone(),
-            [Box::new(end0), Box::new(buffered)],
-        )
-        .await
-        .unwrap();
-    let run = tokio::spawn(relay.run());
+    let (relay, ends) = activate_with_ends(
+        ticket,
+        &hub.access,
+        target.host_key.clone(),
+        [Box::new(end0), Box::new(buffered)],
+    )
+    .await
+    .unwrap();
+    let run = tokio::spawn(run_gated_relay(relay, ends));
     peer0.write_all(b"ping").await.unwrap();
     let mut got = [0u8; 4];
     timeout(DEADLINE, peer1.read_exact(&mut got))
@@ -1816,11 +2044,15 @@ async fn buffered_stream_flushes_short_messages_and_stops_during_pending_flush()
         buf: Vec::new(),
         block_flush: Some(flush_entered.clone()),
     };
-    let relay2 = ticket2
-        .activate(&hub.access, target, [Box::new(end0), Box::new(blocked)])
-        .await
-        .unwrap();
-    let run2 = tokio::spawn(relay2.run());
+    let (relay2, ends2) = activate_with_ends(
+        ticket2,
+        &hub.access,
+        target.host_key.clone(),
+        [Box::new(end0), Box::new(blocked)],
+    )
+    .await
+    .unwrap();
+    let run2 = tokio::spawn(run_gated_relay(relay2, ends2));
     peer0.write_all(b"wait").await.unwrap();
     timeout(DEADLINE, flush_entered.notified()).await.unwrap();
     let (result, _) = timeout(DEADLINE, async {
@@ -1861,7 +2093,7 @@ async fn full_channel_capacity_preserves_audit_attribution_and_auth_precedence()
         })
         .await
         .unwrap();
-    // Authenticated caller gets 503 with full actor/credential/space/target attribution.
+    // Authenticated caller gets 503 BEFORE target lookup (no target oracle), preserving actor/credential/space attribution.
     assert!(matches!(
         pending(&hub, &admin, &target).await,
         Err(UNAVAILABLE)
@@ -1901,7 +2133,7 @@ async fn full_channel_capacity_preserves_audit_attribution_and_auth_precedence()
             actor,
             Some("session".to_owned()),
             Some(team),
-            Some(target.id),
+            None,
             "denied".to_owned(),
             "unavailable".to_owned(),
         )
@@ -1968,7 +2200,7 @@ async fn same_iteration_revoke_and_activate_preserves_grant_id_on_open_denial() 
     .to_owned();
     let target = object(&hub, &team).await;
     let ticket = pending(&hub, &member, &target).await.unwrap();
-    let attempt_id = ticket.attempt_id().to_owned();
+    let attempt_id = ticket.attempt().to_owned();
 
     // Pause the worker so priority DELETE and ordinary activate arrive in the same iteration.
     let resume = pause(&hub).await;
@@ -1976,9 +2208,10 @@ async fn same_iteration_revoke_and_activate_preserves_grant_id_on_open_denial() 
     let (hub_other, mut other_peer) = tokio::io::duplex(64);
     let remove_path = format!("/admin/spaces/{team}/members/{membership_id}");
     let delete_task = enqueue(admin.call("DELETE", &remove_path, Value::Null, 204));
-    let activate_task = enqueue(ticket.activate(
+    let activate_task = enqueue(activate_with_ends(
+        ticket,
         &hub.access,
-        target.clone(),
+        target.host_key.clone(),
         [Box::new(hub_end), Box::new(hub_other)],
     ));
     resume.send(()).unwrap();
@@ -2027,7 +2260,7 @@ async fn same_iteration_revoke_and_activate_preserves_grant_id_on_open_denial() 
     let team_a = admin_a.team("TeamA").await;
     let target_a = object(&hub_a, &team_a).await;
     let foreign_ticket = pending(&hub_a, &admin_a, &target_a).await.unwrap();
-    let foreign_attempt = foreign_ticket.attempt_id().to_owned();
+    let foreign_attempt = foreign_ticket.attempt().to_owned();
     hub_a.shutdown().await.unwrap();
     refused(&hub_b, foreign_ticket, &target_a, NOT_FOUND).await;
     let leaked: i64 = hub_b
@@ -2043,4 +2276,164 @@ async fn same_iteration_revoke_and_activate_preserves_grant_id_on_open_denial() 
         .unwrap();
     assert_eq!(leaked, 0);
     hub_b.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn admit_by_binding_denial_matrix_and_file_kind_capacity() {
+    let store = Installation::new();
+    let hub = store.start();
+    let (admin, member, team) = enrolled(&hub, &store.password).await;
+    let other = admin.team("OtherOnlyAdmin").await;
+    let team_view = member.get(&format!("/spaces/{team}")).await;
+    let member_m1 = field(&team_view, "membershipId").to_owned();
+
+    let mut target = object(&hub, &team).await;
+    let foreign_target = object(&hub, &other).await;
+    let initial_binding = target.binding_id.clone();
+
+    let req_evidence = |client: &Client, membership_id: Option<String>| Evidence::Request {
+        credentials: client.credentials(),
+        membership_id,
+    };
+
+    // 1. Unknown bindingId -> NOT_FOUND.
+    assert!(matches!(
+        hub.access
+            .pending_by_binding(
+                req_evidence(&member, Some(member_m1.clone())),
+                security::id(),
+                ChannelKind::Stream,
+            )
+            .await,
+        Err(NOT_FOUND)
+    ));
+
+    // 2. Foreign space binding (member is not in `other`) -> NOT_FOUND.
+    assert!(matches!(
+        hub.access
+            .pending_by_binding(
+                req_evidence(&member, Some(member_m1.clone())),
+                foreign_target.binding_id.clone(),
+                ChannelKind::Stream,
+            )
+            .await,
+        Err(NOT_FOUND)
+    ));
+
+    // 3. Session with mismatched membershipId -> NOT_FOUND.
+    assert!(matches!(
+        hub.access
+            .pending_by_binding(
+                req_evidence(&member, Some(security::id())),
+                initial_binding.clone(),
+                ChannelKind::Stream,
+            )
+            .await,
+        Err(NOT_FOUND)
+    ));
+
+    // 4. Retired binding after bump_target -> NOT_FOUND; new binding succeeds.
+    bump_target(&hub, &mut target).await;
+    assert!(matches!(
+        hub.access
+            .pending_by_binding(
+                req_evidence(&member, Some(member_m1.clone())),
+                initial_binding,
+                ChannelKind::Stream,
+            )
+            .await,
+        Err(NOT_FOUND)
+    ));
+
+    // 5. File-kind capacity cap (8) is enforced independently from Stream slots.
+    let mut held_files = Vec::new();
+    for _ in 0..8 {
+        held_files.push(
+            hub.access
+                .pending_by_binding(
+                    req_evidence(&member, Some(member_m1.clone())),
+                    target.binding_id.clone(),
+                    ChannelKind::File,
+                )
+                .await
+                .unwrap(),
+        );
+    }
+    assert!(matches!(
+        hub.access
+            .pending_by_binding(
+                req_evidence(&member, Some(member_m1.clone())),
+                target.binding_id.clone(),
+                ChannelKind::File,
+            )
+            .await,
+        Err(UNAVAILABLE)
+    ));
+    // A Stream channel still fits in the remaining 120 overall channel slots.
+    let stream_ticket = hub
+        .access
+        .pending_by_binding(
+            req_evidence(&member, Some(member_m1.clone())),
+            target.binding_id.clone(),
+            ChannelKind::Stream,
+        )
+        .await
+        .unwrap();
+    drop(stream_ticket);
+    drop(held_files);
+
+    // 6. Stopped target's bindingId -> NOT_FOUND.
+    let stopped_binding = target.binding_id.clone();
+    hub.set_target(team.clone(), target.id.clone(), TargetInput::Stopped)
+        .await
+        .unwrap();
+    assert!(matches!(
+        hub.access
+            .pending_by_binding(
+                req_evidence(&member, Some(member_m1)),
+                stopped_binding,
+                ChannelKind::Stream,
+            )
+            .await,
+        Err(NOT_FOUND)
+    ));
+
+    hub.shutdown().await.unwrap();
+    let dir = store.root.path().join("data");
+    let (ok, report) = Store::inspect(&dir).unwrap();
+    assert!(ok, "Store::inspect failed:\n{report}");
+}
+
+#[tokio::test]
+async fn directory_lock_stays_held_by_slot_holder_after_hub_shutdown_and_drop() {
+    for via_drop in [false, true] {
+        let store = Installation::new();
+        let dir = store.root.path().join("data");
+        let hub = store.start();
+        let admin = Client::new(&hub).login("admin", &store.password).await;
+        let team = admin.team("LockTeam").await;
+        let target = object(&hub, &team).await;
+
+        let ticket = pending(&hub, &admin, &target).await.unwrap();
+        let held_slot = ticket.holder().clone();
+        drop(ticket);
+
+        if via_drop {
+            drop(hub);
+        } else {
+            hub.shutdown().await.unwrap();
+        }
+
+        let err = Store::open(&dir).err().expect("lock must stay held");
+        assert!(
+            err.to_string().contains("already in use"),
+            "unexpected error while SlotHolder is alive: {err}"
+        );
+
+        drop(held_slot);
+        let reopened = Store::open(&dir).unwrap();
+        drop(reopened);
+        let (ok, report) = Store::inspect(&dir).unwrap();
+        assert!(ok, "Store::inspect failed:\n{report}");
+    }
 }

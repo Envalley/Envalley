@@ -14,6 +14,7 @@ use tower::ServiceExt;
 
 mod browser;
 mod credentials;
+mod files;
 mod passwords;
 mod recovery;
 mod sites;
@@ -24,6 +25,28 @@ const ORIGIN: &str = "http://localhost:9000";
 const CSRF: &str = "x-csrf-token";
 const MARKER: &str = "x-envalley-request";
 const STORE: &str = "x-envalley-store";
+
+fn is_bearer_route(path: &str) -> bool {
+    let segs: Vec<_> = path.split('/').collect();
+    matches!(
+        segs.as_slice(),
+        ["", "api", "me"]
+            | ["", "api", "spaces"]
+            | ["", "api", "spaces", _]
+            | ["", "api", "spaces", _, "sites"]
+            | ["", "api", "spaces", _, "sites", _, "validate"]
+            | [
+                "",
+                "api",
+                "spaces",
+                _,
+                "environments",
+                _,
+                "files",
+                "probe" | "list" | "read"
+            ]
+    )
+}
 
 fn secret() -> String {
     let mut bytes = [0; 32];
@@ -142,6 +165,7 @@ impl Client {
         {
             request = request.header(STORE, self.store_id.as_str());
         }
+        let request = request.extension(crate::server::ConnGate::new());
         if data.is_null() {
             request.body(Body::empty()).unwrap()
         } else {
@@ -164,12 +188,11 @@ impl Client {
         assert_eq!(headers[header::CACHE_CONTROL], "no-store");
         assert!(!headers.contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
         if status == 401 {
-            let challenge =
-                if path == "/api/me" || path == "/api/spaces" || path.starts_with("/api/spaces/") {
-                    "Bearer"
-                } else {
-                    "Session realm=\"Envalley\""
-                };
+            let challenge = if is_bearer_route(&path) {
+                "Bearer"
+            } else {
+                "Session realm=\"Envalley\""
+            };
             assert_eq!(
                 headers[header::WWW_AUTHENTICATE],
                 challenge,
@@ -204,8 +227,11 @@ impl Client {
                         "invalid_request" | "invalid_invitation" | "ambiguous_credentials"
                     ),
                     401 => matches!(code, "unauthenticated" | "invalid_credentials"),
-                    403 => matches!(code, "forbidden" | "stale_session" | "invalid_password"),
-                    404 => code == "not_found",
+                    403 => matches!(
+                        code,
+                        "forbidden" | "stale_session" | "invalid_password" | "path_forbidden"
+                    ),
+                    404 => matches!(code, "not_found" | "path_not_found"),
                     405 => code == "method_not_allowed",
                     409 => matches!(
                         code,
@@ -217,11 +243,16 @@ impl Client {
                             | "already_member"
                             | "release_changed"
                             | "key_unavailable"
+                            | "stale_target"
+                            | "source_changed"
                     ),
                     413 => code == "payload_too_large",
                     415 => code == "unsupported_media_type",
+                    422 => matches!(code, "unsupported_path" | "directory_too_large"),
                     429 => code == "rate_limited",
-                    503 => code == "unavailable",
+                    502 => code == "source_failed",
+                    503 => matches!(code, "unavailable" | "files_unavailable"),
+                    504 => code == "source_timeout",
                     _ => false,
                 };
                 assert!(known, "unexpected error code for {method} {path}");

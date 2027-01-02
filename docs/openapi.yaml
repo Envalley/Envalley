@@ -17,14 +17,16 @@ info:
     current session before taking a new action. Alternatively, a personal
     or automation bearer token allows GET and HEAD on /me, /spaces,
     /spaces/{spaceId} and /spaces/{spaceId}/sites plus POST on
-    /spaces/{spaceId}/sites/{siteId}/validate. Send it alone in
-    Authorization. Combining it with
+    /spaces/{spaceId}/sites/{siteId}/validate and
+    /spaces/{spaceId}/environments/{environmentId}/files/{probe,list,read}.
+    Send it alone in Authorization. Combining it with
     this installation's session cookie gives 400 ambiguous_credentials.
 
     POST and PUT require a JSON object. Send GET, HEAD and DELETE without a
     body. Except on /status, a body over 16384 bytes gives 413 payload_too_large
     even on methods that require an empty body. Unexpected bodies, read errors,
     body timeouts, duplicate fields and unknown fields give 400 invalid_request.
+    Range headers are ignored on POST operations.
 
     All API responses carry `Cache-Control: no-store`. HEAD checks the same
     permissions and returns the same headers as GET without a body, including
@@ -48,6 +50,8 @@ tags:
     description: Identity and spaces accessible with the presented credential.
   - name: Sites
     description: Compare observed Docker capabilities and check an explicit selection.
+  - name: Files
+    description: Probe readiness, list directories and read files from a prepared environment.
   - name: Account
     description: A signed-in person's own password, personal tokens and SSH keys.
   - name: Administration
@@ -428,6 +432,155 @@ paths:
         '413': { $ref: '#/components/responses/TooLarge' }
         '415': { $ref: '#/components/responses/NotJson' }
         '503': { $ref: '#/components/responses/Unavailable' }
+  /spaces/{spaceId}/environments/{environmentId}/files/probe:
+    post:
+      operationId: probeFiles
+      tags: [Files]
+      summary: Actively verify file-reading readiness for one environment
+      description: |
+        Contacts the prepared guest over verified SSH without disclosing a
+        path or file bytes. Supply membershipId with the session cookie and
+        CSRF token. Omit membershipId for bearer authorization; an explicit
+        null gives 400 invalid_request. Both forms require Origin and
+        X-Envalley-Request. Returns 200 for prepared, files_unavailable and
+        guest_not_running outcomes. A positive result describes the instant of
+        the check and confers no lasting authority.
+      security:
+        - Session: []
+          CSRF: []
+        - Bearer: []
+      parameters:
+        - { $ref: '#/components/parameters/SpaceId' }
+        - { $ref: '#/components/parameters/EnvironmentId' }
+        - { $ref: '#/components/parameters/Origin' }
+        - { $ref: '#/components/parameters/WebRequest' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/FileProbeRequest' }
+      responses:
+        '200':
+          description: Current readiness and binding for this environment.
+          headers:
+            Cache-Control: { $ref: '#/components/headers/NoStore' }
+            Content-Length: { $ref: '#/components/headers/ContentLength' }
+            X-Content-Type-Options: { $ref: '#/components/headers/NoSniff' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/FileProbeResult' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/BearerRequired' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '413': { $ref: '#/components/responses/TooLarge' }
+        '415': { $ref: '#/components/responses/NotJson' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /spaces/{spaceId}/environments/{environmentId}/files/list:
+    post:
+      operationId: listFiles
+      tags: [Files]
+      summary: List one directory level under an allowed root
+      description: |
+        Requires the exact binding returned by POST .../files/probe. Supply
+        membershipId for a Web session and omit it for bearer authorization.
+        pathB64 is unpadded base64url of the relative Linux path bytes; the
+        empty string selects the root directory. Entries exclude . and .., are
+        sorted by raw unsigned name bytes and are capped at 4096 entries and
+        1048576 bytes of JSON. Nested mount points encountered as direct
+        children are reported with kind "other" without crossing the mount;
+        listing or reading the mount point or paths beneath it returns 422
+        unsupported_path.
+      security:
+        - Session: []
+          CSRF: []
+        - Bearer: []
+      parameters:
+        - { $ref: '#/components/parameters/SpaceId' }
+        - { $ref: '#/components/parameters/EnvironmentId' }
+        - { $ref: '#/components/parameters/Origin' }
+        - { $ref: '#/components/parameters/WebRequest' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/FileListRequest' }
+      responses:
+        '200':
+          description: Confirmed single-level directory listing.
+          headers:
+            Cache-Control: { $ref: '#/components/headers/NoStore' }
+            Content-Length: { $ref: '#/components/headers/ContentLength' }
+            X-Content-Type-Options: { $ref: '#/components/headers/NoSniff' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/FileList' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/BearerRequired' }
+        '403': { $ref: '#/components/responses/FileForbidden' }
+        '404': { $ref: '#/components/responses/FileNotFound' }
+        '409': { $ref: '#/components/responses/FileConflict' }
+        '413': { $ref: '#/components/responses/TooLarge' }
+        '415': { $ref: '#/components/responses/NotJson' }
+        '422': { $ref: '#/components/responses/UnprocessablePath' }
+        '502': { $ref: '#/components/responses/SourceFailed' }
+        '503': { $ref: '#/components/responses/FileUnavailable' }
+        '504': { $ref: '#/components/responses/SourceTimeout' }
+  /spaces/{spaceId}/environments/{environmentId}/files/read:
+    post:
+      operationId: readFile
+      tags: [Files]
+      summary: Stream the exact bytes of one regular file
+      description: |
+        Requires the exact binding returned by POST .../files/probe. Supply
+        membershipId for a Web session and omit it for bearer authorization.
+        pathB64 must be non-empty unpadded base64url of the relative Linux path
+        bytes (at most 4095 decoded bytes). Range headers are ignored. No
+        compression or Transfer-Encoding is applied. Clients must verify that
+        the received byte count equals the single Content-Length header without
+        transport error before accepting the file.
+      security:
+        - Session: []
+          CSRF: []
+        - Bearer: []
+      parameters:
+        - { $ref: '#/components/parameters/SpaceId' }
+        - { $ref: '#/components/parameters/EnvironmentId' }
+        - { $ref: '#/components/parameters/Origin' }
+        - { $ref: '#/components/parameters/WebRequest' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/FileReadRequest' }
+      responses:
+        '200':
+          description: |
+            Raw file bytes with an exact Content-Length. For files larger than
+            65536 bytes, the Hub holds the final 65536 bytes until the guest
+            confirms clean completion and aborts the connection on any failure
+            or revocation.
+          headers:
+            Cache-Control: { $ref: '#/components/headers/NoStore' }
+            Content-Length: { $ref: '#/components/headers/ContentLength' }
+            Content-Disposition: { $ref: '#/components/headers/AttachmentDisposition' }
+            X-Content-Type-Options: { $ref: '#/components/headers/NoSniff' }
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/BearerRequired' }
+        '403': { $ref: '#/components/responses/FileForbidden' }
+        '404': { $ref: '#/components/responses/FileNotFound' }
+        '409': { $ref: '#/components/responses/FileConflict' }
+        '413': { $ref: '#/components/responses/TooLarge' }
+        '415': { $ref: '#/components/responses/NotJson' }
+        '422': { $ref: '#/components/responses/UnprocessableReadPath' }
+        '502': { $ref: '#/components/responses/SourceFailed' }
+        '503': { $ref: '#/components/responses/FileUnavailable' }
+        '504': { $ref: '#/components/responses/SourceTimeout' }
   /me/password:
     put:
       tags: [Account]
@@ -993,6 +1146,12 @@ components:
       required: true
       description: Space ID. Administration paths accept only shared spaces.
       schema: { $ref: '#/components/schemas/Id' }
+    EnvironmentId:
+      name: environmentId
+      in: path
+      required: true
+      description: Environment ID within the space.
+      schema: { $ref: '#/components/schemas/Id' }
     MembershipId:
       name: membershipId
       in: path
@@ -1055,6 +1214,17 @@ components:
       required: true
       description: Seconds to wait before trying again.
       schema: { type: integer, minimum: 1 }
+    ContentLength:
+      required: true
+      description: Exact response byte length without Transfer-Encoding or Content-Encoding.
+      schema: { type: integer, minimum: 0 }
+    NoSniff:
+      required: true
+      schema: { type: string, const: nosniff }
+    AttachmentDisposition:
+      required: true
+      description: Generic attachment header without an embedded filename.
+      schema: { type: string, const: attachment }
   responses:
     Head:
       description: The corresponding GET is authorized. No body.
@@ -1167,6 +1337,78 @@ components:
       content:
         application/json:
           schema: { $ref: '#/components/schemas/Error' }
+    FileForbidden:
+      description: |
+        Request origin/header failure gives forbidden, CSRF mismatch gives
+        stale_session, and OS permission refusal inside the guest gives
+        path_forbidden.
+      headers:
+        Cache-Control: { $ref: '#/components/headers/NoStore' }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    FileNotFound:
+      description: |
+        Unknown or hidden space, environment, root or former membership gives
+        not_found. A missing object under a valid root gives path_not_found.
+      headers:
+        Cache-Control: { $ref: '#/components/headers/NoStore' }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    FileConflict:
+      description: |
+        A changed target binding, generation, guest run or stopped guest gives
+        stale_target. A detected filesystem race or source modification before
+        commit gives source_changed.
+      headers:
+        Cache-Control: { $ref: '#/components/headers/NoStore' }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    UnprocessablePath:
+      description: |
+        A symlink, mount boundary crossing, non-directory path prefix or
+        unsupported object type gives unsupported_path. Exceeding 4096 entries
+        or 1048576 bytes of JSON gives directory_too_large.
+      headers:
+        Cache-Control: { $ref: '#/components/headers/NoStore' }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    UnprocessableReadPath:
+      description: |
+        A symlink, mount boundary crossing, non-directory path prefix or
+        non-regular object type gives unsupported_path.
+      headers:
+        Cache-Control: { $ref: '#/components/headers/NoStore' }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    SourceFailed:
+      description: Guest reader protocol violation, stderr output or premature close (source_failed).
+      headers:
+        Cache-Control: { $ref: '#/components/headers/NoStore' }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    FileUnavailable:
+      description: |
+        Hub overload, capacity exhaustion or audit failure gives unavailable.
+        An unverified guest, unreachable SSH endpoint, host-key mismatch,
+        disabled reader or unavailable guest root gives files_unavailable.
+      headers:
+        Cache-Control: { $ref: '#/components/headers/NoStore' }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    SourceTimeout:
+      description: Guest connection, response or pre-commit deadline elapsed (source_timeout).
+      headers:
+        Cache-Control: { $ref: '#/components/headers/NoStore' }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
   schemas:
     Id:
       type: string
@@ -1224,20 +1466,29 @@ components:
             - forbidden
             - stale_session
             - invalid_password
+            - path_forbidden
             - not_found
+            - path_not_found
             - method_not_allowed
             - conflict
             - session_active
             - stale_access
             - release_changed
+            - stale_target
+            - source_changed
             - already_member
             - account_exists
             - login_reserved
             - key_unavailable
             - payload_too_large
             - unsupported_media_type
+            - unsupported_path
+            - directory_too_large
             - rate_limited
+            - source_failed
             - unavailable
+            - files_unavailable
+            - source_timeout
     Status:
       type: object
       additionalProperties: false
@@ -1784,3 +2035,140 @@ components:
         - properties:
             compatible: { const: false }
             blockers: { minItems: 1 }
+    GuestRunId:
+      type: string
+      minLength: 1
+      maxLength: 128
+      pattern: '^[A-Za-z0-9:+/_.-]{1,128}$'
+      description: |
+        Opaque bounded ASCII identifier for one verified guest boot. Compared
+        for exact equality; clients must treat the value as opaque.
+    FileRootId:
+      type: string
+      minLength: 1
+      maxLength: 63
+      pattern: '^[a-z][a-z0-9_-]{0,62}$'
+      description: Stable logical root name published by the release.
+    FilePathB64:
+      type: string
+      maxLength: 5460
+      pattern: '^[A-Za-z0-9_-]*$'
+      description: |
+        Canonical unpadded base64url encoding of relative Linux path bytes
+        (at most 4095 decoded bytes, 1 to 255 bytes per segment separated by
+        single /, no NUL, empty, . or .. segments). Empty string selects the
+        root directory on list only and is rejected on read.
+    FileNameB64:
+      type: string
+      minLength: 2
+      maxLength: 340
+      pattern: '^[A-Za-z0-9_-]+$'
+      description: Canonical unpadded base64url encoding of one directory entry name (1 to 255 bytes).
+    FileSize:
+      type: string
+      pattern: '^(0|[1-9][0-9]{0,18})$'
+      description: Canonical unsigned decimal byte count in 0..=9223372036854775807.
+    FileBinding:
+      type: object
+      additionalProperties: false
+      required: [bindingId, generation, guestRunId]
+      properties:
+        bindingId: { $ref: '#/components/schemas/Id' }
+        generation:
+          type: integer
+          minimum: 1
+          maximum: 9007199254740991
+        guestRunId: { $ref: '#/components/schemas/GuestRunId' }
+    FileRoot:
+      type: object
+      additionalProperties: false
+      required: [id]
+      properties:
+        id: { $ref: '#/components/schemas/FileRootId' }
+    FileProbeRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        membershipId:
+          description: Required for Web sessions and forbidden with bearer authorization.
+          $ref: '#/components/schemas/Id'
+    FileProbeResult:
+      type: object
+      additionalProperties: false
+      required: [state, reason, binding, roots]
+      properties:
+        state: { enum: [prepared, unavailable] }
+        reason: { enum: [null, files_unavailable, guest_not_running] }
+        binding:
+          oneOf:
+            - { type: 'null' }
+            - { $ref: '#/components/schemas/FileBinding' }
+        roots:
+          type: array
+          uniqueItems: true
+          maxItems: 64
+          description: Configured root identifiers sorted in ascending byte order.
+          items: { $ref: '#/components/schemas/FileRoot' }
+      oneOf:
+        - properties:
+            state: { const: prepared }
+            reason: { type: 'null' }
+            binding: { $ref: '#/components/schemas/FileBinding' }
+            roots: { minItems: 1 }
+        - properties:
+            state: { const: unavailable }
+            reason: { enum: [files_unavailable, guest_not_running] }
+            binding: { type: 'null' }
+            roots: { maxItems: 0 }
+    FileListRequest:
+      type: object
+      additionalProperties: false
+      required: [binding, rootId, pathB64]
+      properties:
+        binding: { $ref: '#/components/schemas/FileBinding' }
+        rootId: { $ref: '#/components/schemas/FileRootId' }
+        pathB64: { $ref: '#/components/schemas/FilePathB64' }
+        membershipId:
+          description: Required for Web sessions and forbidden with bearer authorization.
+          $ref: '#/components/schemas/Id'
+    FileReadRequest:
+      type: object
+      additionalProperties: false
+      required: [binding, rootId, pathB64]
+      properties:
+        binding: { $ref: '#/components/schemas/FileBinding' }
+        rootId: { $ref: '#/components/schemas/FileRootId' }
+        pathB64:
+          $ref: '#/components/schemas/FilePathB64'
+          minLength: 2
+        membershipId:
+          description: Required for Web sessions and forbidden with bearer authorization.
+          $ref: '#/components/schemas/Id'
+    FileEntry:
+      type: object
+      additionalProperties: false
+      required: [nameB64, kind]
+      properties:
+        nameB64: { $ref: '#/components/schemas/FileNameB64' }
+        kind:
+          enum: [file, directory, symlink, fifo, socket, block, character, other]
+        size: { $ref: '#/components/schemas/FileSize' }
+      oneOf:
+        - required: [nameB64, kind, size]
+          properties:
+            kind: { const: file }
+            size: { $ref: '#/components/schemas/FileSize' }
+        - properties:
+            kind: { enum: [directory, symlink, fifo, socket, block, character, other] }
+          not:
+            required: [size]
+    FileList:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items:
+          type: array
+          uniqueItems: true
+          maxItems: 4096
+          items: { $ref: '#/components/schemas/FileEntry' }

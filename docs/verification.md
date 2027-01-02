@@ -336,6 +336,84 @@ the same bindings, a new run ID and fresh observations. Stop the test Hub
 and relays, revoke test credentials and retire only the dedicated test
 resources after reconciliation.
 
+## Environment files
+
+`make test app=hub` covers the HTTP contract, request validation and
+authorization precedence, `envalley-reader` Linux boundary checks, mock SSH
+failure injections, capacity limits, first-write pause (`0` OS bytes sent) and
+held-tail revocation, write-stall / cumulative deadlines, and shutdown audit
+latches.
+
+For an autonomous end-to-end stand against real OpenSSH inside a disposable
+Debian 12 guest container and Debian 12 Nginx 1.22.1 TLS proxy:
+
+1. Run `make build` first so `apps/web/dist` is present for `apps/hub/build.rs`.
+   Then build release guest helpers (`target/release/envalley-reader`,
+   `target/release/envalley-shell`) and the `#[ignore]` autonomous stand runner
+   (`target/debug/deps/file_stand-*`) without changing `dist/envalley-hub`:
+   `make exec app=hub write=1 command='sh -c "cargo build --release --locked --offline --bin envalley-reader --bin envalley-shell && cargo test --locked --offline --test file_stand --no-run"'`
+   followed by `make setup`. Check `readelf -d` on both guest binaries for
+   standard Linux system libraries only.
+2. Validate the [Nginx configuration](access.md#network-access) on Debian 12
+   with `nginx -t`.
+3. Initialize a disposable store with `dist/envalley-hub init`, prepare a
+   disposable Debian 12 guest container with `openssh-server` (`UsePAM no`,
+   unlocked pubkey-only `*` shadow entry for `dev`),
+   `/usr/libexec/envalley-reader`, `/usr/libexec/envalley-shell` (as the
+   non-root login shell listed in `/etc/shells`), an ephemeral per-boot Ed25519
+   host key under `/run/sshd`, and `/etc/envalley/reader.json`:
+   - `/etc` and `/etc/envalley` must be `root:root` with mode `0755` (no
+     group/world write bits, traversable by `dev`).
+   - `/etc/envalley/reader.json` must be a regular root-owned file (`nlink == 1`,
+     `root:root` `0644` or `root:dev` `0640`, `<= 16 KiB`) with the exact JSON
+     shape: `{"uid":1000,"gid":1000,"roots":{"work":"/home/dev"}}`.
+   - Start the compiled `file_stand` test binary with
+     `run_file_stand --ignored --exact --nocapture` behind the Debian 12 Nginx
+     TLS proxy, setting `ENVALLEY_STAND_DATA_DIR`, `ENVALLEY_STAND_BIND`,
+     `ENVALLEY_STAND_PUBLIC_ORIGIN`, `ENVALLEY_STAND_TARGETS_FILE`, and
+     optional `ENVALLEY_STAND_READY_FILE`. `ENVALLEY_STAND_TARGETS_FILE` is a
+     strict JSON object reloaded on file change or `SIGHUP`:
+     `{"targets":[{"spaceId":"<32-hex>","environmentId":"<32-hex>","state":"running","generation":1,"instanceId":"<32-hex>","startMarker":"boot-1","address":"127.0.0.1:2222","osUser":"dev","hostKeyPath":"/path/host.pub","serviceKeyPath":"/path/svc.key","files":{"uid":1000,"roots":{"work":"/home/dev"}}}]}`
+     (`state` is `"running"`, `"stopped"`, or `"unverified"`). Verify:
+   - **Access and order:** anonymous `401` (`WWW-Authenticate: Bearer`), `405`
+     with `Allow: POST`, session `membershipId` vs bearer omission, no-oracle
+     `404` on absent/foreign environments, `probe` `200 unavailable` for
+     stopped guests or disabled readers, and clean `access_events` attribution.
+   - **Guest filesystem boundaries:** mixed entry kinds, `0`/`1`/`65535`/`65536`/`65537`-byte
+     files, `4095`/`4096`-byte path limits, `4096`-entry and `1 MiB` list
+     ceilings, multi-link regular files, `.bashrc`/`.pam_environment` bypass,
+     execute-only (`0111`) roots, `ENOTDIR`, `0640` group checks, refusal of
+     symlinks, FIFOs, and sockets, and nested mount points (`EXDEV`: listed in
+     their parent as `"other"` without `size`, returning `422 unsupported_path`
+     on direct `list`/`read`).
+   - **Restarts and pinning:** restarting the container without rebuilding
+     rotates the ephemeral host key; old bindings return `409 stale_target`,
+     active transfers abort, stale host-key observations return `503` until
+     reconciled, and restarting the Hub invalidates `bindingId` alone.
+   - **Proxy completion and timeouts:** run the [independent Python client](access.md#read-environment-files-by-api)
+     through Nginx TLS while injecting failures before length, stderr, at
+     `N - 1`, after `N` before `exit-status`, on `N = 0`, and (pointing an
+     entry in `ENVALLEY_STAND_TARGETS_FILE` at a fault-injecting SSH target,
+     since stock `openssh-server` always sends `CHANNEL_CLOSE`) after `EOF` +
+     `exit-status=0` before server `SSH_MSG_CHANNEL_CLOSE` in both orders.
+     Confirm the client never publishes a truncated file, preserves JSON
+     `504 source_timeout` on stalls beyond 30 seconds, and completes slow
+     transfers under the per-step and 75-second cumulative deadlines.
+   - **Budgets, cancellation and shutdown:** measure a 20-request control
+     baseline (target <= 50 ms), stream 16 MiB and 128 MiB files (1 and 8
+     concurrent slow readers) while issuing >= 100 control requests (p95 <= 1 s),
+     confirm RSS plateaus within bounded user buffers, verify the 9th file
+     request returns `503 unavailable` before target lookup, verify KEX and
+     pre-close cancellation release slots within 5 seconds, and send `SIGTERM`
+     during active transfers verifying single `stop` + `close` and clean
+     `Store::inspect`.
+   - **Revocation:** revoke a personal token, automation, session, membership
+     (including readmission `M1 -> M2`), and target binding during partial
+     writes, held 64 KiB tail, and pending opens while unrelated transfers
+     finish intact.
+4. Joint verification with managed workspace creation and terminal panels runs
+   separately once those features are integrated into the same branch.
+
 ## Rebuild and failure checks
 
 Use a single disposable checkout throughout, with no manual cache or build

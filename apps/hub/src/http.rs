@@ -9,14 +9,18 @@ use axum::{
 };
 use serde::de::DeserializeOwned;
 use serde_json::json;
+use tokio::time::Instant;
 
 use crate::{
     Hub,
     access::{
         Access,
+        channels::FileOp,
         contract::{self as api, *},
     },
+    files::{self, FileResponse},
     security::Purpose,
+    server::ConnGate,
 };
 
 const SESSION: &str = "/api/session";
@@ -48,39 +52,66 @@ impl Input<'_> {
         let id = self.path.split('/').nth(4).unwrap().to_owned();
         Command::Team(id, change)
     }
+
+    fn space_and_env(&self) -> (String, String) {
+        let mut segments = self.path.split('/');
+        let space = segments.nth(3).unwrap().to_owned();
+        let env = segments.nth(1).unwrap().to_owned();
+        (space, env)
+    }
 }
 
 type Parse = fn(&Input<'_>) -> Result<Command>;
+type ParseFile = fn(&Input<'_>) -> Result<(String, String, FileOp)>;
 
-fn route(method: MethodFilter, action: &'static str, parse: Parse) -> MethodRouter<App> {
+fn route(
+    method: MethodFilter,
+    action: &'static str,
+    bearer: bool,
+    parse: Parse,
+) -> MethodRouter<App> {
     on(
         method,
-        move |State(app): State<App>, req: Request| async move { app.answer(req, action, parse).await },
+        move |State(app): State<App>, req: Request| async move {
+            app.answer(req, action, bearer, parse).await
+        },
+    )
+}
+
+fn file_route(action: &'static str, parse: ParseFile) -> MethodRouter<App> {
+    on(
+        MethodFilter::POST,
+        move |State(app): State<App>, req: Request| async move {
+            app.answer_file(req, action, parse).await
+        },
     )
 }
 
 pub(crate) fn routes(hub: &Hub) -> Router {
-    let get = |action, f: Parse| route(MethodFilter::GET, action, f);
-    let post = |action, f: Parse| route(MethodFilter::POST, action, f);
-    let delete = |action, f: Parse| route(MethodFilter::DELETE, action, f);
+    let get = |action, bearer, f: Parse| route(MethodFilter::GET, action, bearer, f);
+    let post = |action, bearer, f: Parse| route(MethodFilter::POST, action, bearer, f);
+    let delete = |action, f: Parse| route(MethodFilter::DELETE, action, false, f);
     Router::new()
         .route(
             SESSION,
-            get("get_session", |_| Ok(Command::Session))
-                .merge(post("sign_in", |r| Ok(Command::SignIn(r.json()?))))
+            get("get_session", false, |_| Ok(Command::Session))
+                .merge(post("sign_in", false, |r| Ok(Command::SignIn(r.json()?))))
                 .merge(delete("sign_out", |_| Ok(Command::SignOut))),
         )
-        .route("/api/me", get("get_actor", |_| Ok(Command::Me)))
+        .route("/api/me", get("get_actor", true, |_| Ok(Command::Me)))
         .route(
             "/api/me/password",
-            route(MethodFilter::PUT, "change_password", |r| {
+            route(MethodFilter::PUT, "change_password", false, |r| {
                 Ok(Command::ChangePassword(r.json()?))
             }),
         )
         .route(
             "/api/me/tokens",
-            get("list_tokens", |_| Ok(Command::Tokens))
-                .merge(post("issue_token", |r| Ok(Command::Issue(r.json()?)))),
+            get("list_tokens", false, |_| Ok(Command::Tokens)).merge(post(
+                "issue_token",
+                false,
+                |r| Ok(Command::Issue(r.json()?)),
+            )),
         )
         .route(
             "/api/me/tokens/{id}",
@@ -88,21 +119,27 @@ pub(crate) fn routes(hub: &Hub) -> Router {
         )
         .route(
             "/api/me/ssh-keys",
-            get("list_keys", |_| Ok(Command::Keys))
-                .merge(post("register_key", |r| Ok(Command::Register(r.json()?)))),
+            get("list_keys", false, |_| Ok(Command::Keys)).merge(post(
+                "register_key",
+                false,
+                |r| Ok(Command::Register(r.json()?)),
+            )),
         )
         .route(
             "/api/me/ssh-keys/{id}",
             delete("remove_key", |r| Ok(Command::RemoveKey(r.id()))),
         )
-        .route("/api/spaces", get("list_spaces", |_| Ok(Command::Spaces)))
+        .route(
+            "/api/spaces",
+            get("list_spaces", true, |_| Ok(Command::Spaces)),
+        )
         .route(
             "/api/spaces/{space}",
-            get("read_space", |r| Ok(Command::Read(r.id()))),
+            get("read_space", true, |r| Ok(Command::Read(r.id()))),
         )
         .route(
             "/api/spaces/{space}/sites",
-            get("list_sites", |r| {
+            get("list_sites", true, |r| {
                 Ok(Command::ListSites(
                     r.path.split('/').nth(3).unwrap().to_owned(),
                 ))
@@ -110,7 +147,7 @@ pub(crate) fn routes(hub: &Hub) -> Router {
         )
         .route(
             "/api/spaces/{space}/sites/{site}/validate",
-            post("validate_site", |r| {
+            post("validate_site", true, |r| {
                 let mut segments = r.path.split('/');
                 let space = segments.nth(3).unwrap();
                 let site = segments.nth(1).unwrap();
@@ -122,17 +159,68 @@ pub(crate) fn routes(hub: &Hub) -> Router {
             }),
         )
         .route(
+            "/api/spaces/{space}/environments/{environment}/files/probe",
+            file_route("probe_files", |r| {
+                let (space, env) = r.space_and_env();
+                let body: FileProbeInput = r.json()?;
+                Ok((
+                    space,
+                    env,
+                    FileOp::Probe {
+                        membership_id: body.membership_id,
+                    },
+                ))
+            }),
+        )
+        .route(
+            "/api/spaces/{space}/environments/{environment}/files/list",
+            file_route("list_files", |r| {
+                let (space, env) = r.space_and_env();
+                let body: FilePathInput = r.json()?;
+                Ok((
+                    space,
+                    env,
+                    FileOp::List {
+                        binding: body.binding,
+                        root_id: body.root_id,
+                        path_b64: body.path_b64,
+                        membership_id: body.membership_id,
+                    },
+                ))
+            }),
+        )
+        .route(
+            "/api/spaces/{space}/environments/{environment}/files/read",
+            file_route("read_file", |r| {
+                let (space, env) = r.space_and_env();
+                let body: FilePathInput = r.json()?;
+                Ok((
+                    space,
+                    env,
+                    FileOp::Read {
+                        binding: body.binding,
+                        root_id: body.root_id,
+                        path_b64: body.path_b64,
+                        membership_id: body.membership_id,
+                    },
+                ))
+            }),
+        )
+        .route(
             "/api/admin/spaces",
-            get("list_teams", |_| Ok(Command::Teams))
-                .merge(post("create_team", |r| Ok(Command::Create(r.json()?)))),
+            get("list_teams", false, |_| Ok(Command::Teams)).merge(post(
+                "create_team",
+                false,
+                |r| Ok(Command::Create(r.json()?)),
+            )),
         )
         .route(
             "/api/admin/spaces/{space}/access",
-            get("read_access", |r| Ok(r.team(Team::Access))),
+            get("read_access", false, |r| Ok(r.team(Team::Access))),
         )
         .route(
             "/api/admin/spaces/{space}/members",
-            post("add_member", |r| Ok(r.team(Team::Add(r.json()?)))),
+            post("add_member", false, |r| Ok(r.team(Team::Add(r.json()?)))),
         )
         .route(
             "/api/admin/spaces/{space}/members/{id}",
@@ -140,7 +228,7 @@ pub(crate) fn routes(hub: &Hub) -> Router {
         )
         .route(
             "/api/admin/spaces/{space}/invitations",
-            post("invite", |r| Ok(r.team(Team::Invite(r.json()?)))),
+            post("invite", false, |r| Ok(r.team(Team::Invite(r.json()?)))),
         )
         .route(
             "/api/admin/spaces/{space}/invitations/{id}",
@@ -148,7 +236,7 @@ pub(crate) fn routes(hub: &Hub) -> Router {
         )
         .route(
             "/api/admin/spaces/{space}/automations",
-            post("create_automation", |r| {
+            post("create_automation", false, |r| {
                 Ok(r.team(Team::Automate(r.json()?)))
             }),
         )
@@ -158,7 +246,9 @@ pub(crate) fn routes(hub: &Hub) -> Router {
         )
         .route(
             ACCEPT_INVITATION,
-            post("accept_invitation", |r| Ok(Command::Accept(r.json()?))),
+            post("accept_invitation", false, |r| {
+                Ok(Command::Accept(r.json()?))
+            }),
         )
         .layer(DefaultBodyLimit::max(16 * 1024))
         .layer(map_response(|mut response: Response| async move {
@@ -242,7 +332,12 @@ impl App {
         })
     }
 
-    async fn parse(&self, req: Request, parse: Parse) -> Result<(Credentials, Command)> {
+    async fn read_body<T>(
+        &self,
+        req: Request,
+        parse: fn(&Input<'_>) -> Result<T>,
+    ) -> Result<(Credentials, T, Option<ConnGate>)> {
+        let conn_gate = req.extensions().get::<ConnGate>().cloned();
         let credentials = self.credentials(&req)?;
         let json = matches!(*req.method(), Method::POST | Method::PUT);
         if json
@@ -274,14 +369,42 @@ impl App {
             path: uri.path(),
             bytes: &bytes,
         };
-        Ok((credentials, parse(&input)?))
+        Ok((credentials, parse(&input)?, conn_gate))
     }
 
-    async fn answer(&self, req: Request, action: &'static str, parse: Parse) -> Response {
-        let path = req.uri().path();
-        let bearer = matches!(path, "/api/me" | "/api/spaces") || path.starts_with("/api/spaces/");
-        let result = match self.parse(req, parse).await {
-            Ok((credentials, command)) => self.access.execute(action, credentials, command).await,
+    fn error_response(&self, bearer: bool, error: Error) -> Response {
+        let status = StatusCode::from_u16(error.status).unwrap();
+        let mut reply = (status, Json(json!({"error": error.code}))).into_response();
+        if status == StatusCode::UNAUTHORIZED {
+            let scheme = if bearer {
+                "Bearer"
+            } else {
+                r#"Session realm="Envalley""#
+            };
+            reply.headers_mut().insert(
+                header::WWW_AUTHENTICATE,
+                header::HeaderValue::from_static(scheme),
+            );
+        }
+        if let Some(retry) = error.retry {
+            reply
+                .headers_mut()
+                .insert(header::RETRY_AFTER, retry.into());
+        }
+        reply
+    }
+
+    async fn answer(
+        &self,
+        req: Request,
+        action: &'static str,
+        bearer: bool,
+        parse: Parse,
+    ) -> Response {
+        let result = match self.read_body(req, parse).await {
+            Ok((credentials, command, _)) => {
+                self.access.execute(action, credentials, command).await
+            }
             Err(error) => Err(self.access.rejected(action, error).await),
         };
         match result {
@@ -315,27 +438,39 @@ impl App {
                 [(header::SET_COOKIE, self.set_cookie("", 0))],
             )
                 .into_response(),
+            Err(error) => self.error_response(bearer, error),
+        }
+    }
+
+    async fn answer_file(&self, req: Request, action: &'static str, parse: ParseFile) -> Response {
+        let parsed = self.read_body(req, parse).await;
+        let request_received_at = Instant::now();
+        let (credentials, (space_id, environment_id, op), conn_gate) = match parsed {
+            Ok(ok) => ok,
             Err(error) => {
-                let status = StatusCode::from_u16(error.status).unwrap();
-                let mut reply = (status, Json(json!({"error":error.code}))).into_response();
-                if status == StatusCode::UNAUTHORIZED {
-                    let scheme = if bearer {
-                        "Bearer"
-                    } else {
-                        r#"Session realm="Envalley""#
-                    };
-                    reply.headers_mut().insert(
-                        header::WWW_AUTHENTICATE,
-                        header::HeaderValue::from_static(scheme),
-                    );
-                }
-                if let Some(retry) = error.retry {
-                    reply
-                        .headers_mut()
-                        .insert(header::RETRY_AFTER, retry.into());
-                }
-                reply
+                let error = self.access.rejected(action, error).await;
+                return self.error_response(true, error);
             }
+        };
+        let Some(conn_gate) = conn_gate else {
+            return self.error_response(true, UNAVAILABLE);
+        };
+        match files::execute(
+            &self.access,
+            credentials,
+            space_id,
+            environment_id,
+            op,
+            conn_gate,
+            request_received_at,
+        )
+        .await
+        {
+            Ok(FileResponse::Probe(result)) => {
+                ([(header::X_CONTENT_TYPE_OPTIONS, "nosniff")], Json(result)).into_response()
+            }
+            Ok(FileResponse::Stream(response)) => response,
+            Err(error) => self.error_response(true, error),
         }
     }
 

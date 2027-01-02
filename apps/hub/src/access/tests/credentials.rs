@@ -1,10 +1,11 @@
-use rand_core::OsRng;
-use ssh_key::{Algorithm, HashAlg, PrivateKey};
+use russh::keys::{HashAlg, PrivateKey, ssh_key::private::Ed25519Keypair};
 
 use super::*;
 
 fn public_key() -> (String, String) {
-    let pair = PrivateKey::random(&mut OsRng, Algorithm::Ed25519).unwrap();
+    let mut seed = [0u8; 32];
+    getrandom::fill(&mut seed).unwrap();
+    let pair = PrivateKey::from(Ed25519Keypair::from_seed(&seed));
     let key = pair.public_key();
     (
         key.to_openssh().unwrap(),

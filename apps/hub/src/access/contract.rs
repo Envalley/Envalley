@@ -1,5 +1,5 @@
 //! Requests crossing from HTTP into the single owner. No caller-supplied actor IDs.
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
@@ -39,10 +39,19 @@ pub const UNAUTHENTICATED: Error = Error::new(401, "unauthenticated");
 pub const INVALID_CREDENTIALS: Error = Error::new(401, "invalid_credentials");
 pub const FORBIDDEN: Error = Error::new(403, "forbidden");
 pub const STALE_SESSION: Error = Error::new(403, "stale_session");
+pub const PATH_FORBIDDEN: Error = Error::new(403, "path_forbidden");
 pub const NOT_FOUND: Error = Error::new(404, "not_found");
+pub const PATH_NOT_FOUND: Error = Error::new(404, "path_not_found");
 pub const CONFLICT: Error = Error::new(409, "conflict");
 pub const SESSION_ACTIVE: Error = Error::new(409, "session_active");
+pub const STALE_TARGET: Error = Error::new(409, "stale_target");
+pub const SOURCE_CHANGED: Error = Error::new(409, "source_changed");
+pub const UNSUPPORTED_PATH: Error = Error::new(422, "unsupported_path");
+pub const DIRECTORY_TOO_LARGE: Error = Error::new(422, "directory_too_large");
+pub const SOURCE_FAILED: Error = Error::new(502, "source_failed");
 pub const UNAVAILABLE: Error = Error::new(503, "unavailable");
+pub const FILES_UNAVAILABLE: Error = Error::new(503, "files_unavailable");
+pub const SOURCE_TIMEOUT: Error = Error::new(504, "source_timeout");
 
 impl From<rusqlite::Error> for Error {
     fn from(_: rusqlite::Error) -> Self {
@@ -68,6 +77,103 @@ pub enum Response {
         cookie: Option<(String, super::clock::Expiry)>,
     },
     SignedOut,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeUnavailableReason {
+    FilesUnavailable,
+    GuestNotRunning,
+}
+
+impl ProbeUnavailableReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::FilesUnavailable => "files_unavailable",
+            Self::GuestNotRunning => "guest_not_running",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileBindingView {
+    pub binding_id: String,
+    pub generation: u64,
+    pub guest_run_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileRootView {
+    pub id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileProbeResult {
+    Prepared {
+        binding: FileBindingView,
+        roots: Vec<FileRootView>,
+    },
+    Unavailable(ProbeUnavailableReason),
+}
+
+impl FileProbeResult {
+    pub fn prepared(
+        binding_id: String,
+        generation: u64,
+        guest_run_id: String,
+        root_ids: impl IntoIterator<Item = String>,
+    ) -> Self {
+        Self::Prepared {
+            binding: FileBindingView {
+                binding_id,
+                generation,
+                guest_run_id,
+            },
+            roots: root_ids.into_iter().map(|id| FileRootView { id }).collect(),
+        }
+    }
+
+    pub const fn unavailable(reason: ProbeUnavailableReason) -> Self {
+        Self::Unavailable(reason)
+    }
+
+    pub const fn stop_reason(&self) -> &'static str {
+        match self {
+            Self::Prepared { .. } => "completed",
+            Self::Unavailable(reason) => reason.as_str(),
+        }
+    }
+}
+
+impl Serialize for FileProbeResult {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Wire<'a> {
+            state: &'static str,
+            reason: Option<&'static str>,
+            binding: Option<&'a FileBindingView>,
+            roots: &'a [FileRootView],
+        }
+        let wire = match self {
+            Self::Prepared { binding, roots } => Wire {
+                state: "prepared",
+                reason: None,
+                binding: Some(binding),
+                roots,
+            },
+            Self::Unavailable(reason) => Wire {
+                state: "unavailable",
+                reason: Some(reason.as_str()),
+                binding: None,
+                roots: &[],
+            },
+        };
+        wire.serialize(serializer)
+    }
 }
 
 #[derive(Clone)]
@@ -135,6 +241,32 @@ pub struct Token {
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Key {
     pub public_key: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct FileProbeInput {
+    #[serde(default, deserialize_with = "crate::present")]
+    pub membership_id: Option<String>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct FileBindingInput {
+    pub binding_id: String,
+    pub generation: u64,
+    pub guest_run_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct FilePathInput {
+    #[serde(deserialize_with = "crate::object")]
+    pub binding: FileBindingInput,
+    pub root_id: String,
+    pub path_b64: String,
+    #[serde(default, deserialize_with = "crate::present")]
+    pub membership_id: Option<String>,
 }
 
 pub enum Command {
